@@ -280,15 +280,17 @@ export function scanTree(workingDir, { maxDepth = 4, maxEntries = 600, showHidde
 }
 
 const DOC_EXTS = new Set(['.docx', '.md', '.markdown']);
+const REPO_DOC_NAME_RE =
+  /^(readme(\.[a-z-]+)?|agents|claude|changelog|license|third_party_notices|contributing|security|code_of_conduct|testing|glossary|locale_notes|mobile-parity-checklist)\.md$/i;
 
-export function listDocuments(workingDir, { maxDepth = 3, limit = 60 } = {}) {
+export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
   const realRoot = resolveWorkspaceRoot(workingDir);
   const docs = [];
-  const queue = [{ dirAbs: realRoot, depth: 0 }];
+  const queue = [{ dirAbs: realRoot, depth: 0, inNestedRepo: false }];
   let scannedDirs = 0;
 
-  while (queue.length > 0 && scannedDirs < 200) {
-    const { dirAbs, depth } = queue.shift();
+  while (queue.length > 0 && scannedDirs < 320) {
+    const { dirAbs, depth, inNestedRepo } = queue.shift();
     scannedDirs++;
     let entries;
     try {
@@ -296,22 +298,39 @@ export function listDocuments(workingDir, { maxDepth = 3, limit = 60 } = {}) {
     } catch {
       continue;
     }
+
+    // Detect nested git repositories or plugin/package subprojects so internal dev docs
+    // don't drown out the user's actual documents.
+    const isNestedProjectRoot =
+      depth > 0 &&
+      entries.some((e) => e.name === '.git' || e.name === 'package.json' || e.name === 'ghost.json');
+    const nextInNestedRepo = inNestedRepo || isNestedProjectRoot;
+
     for (const ent of entries) {
       if (ent.name.startsWith('.') || DEFAULT_IGNORED_DIRS.has(ent.name)) continue;
       if (ent.isSymbolicLink()) continue;
       const abs = path.join(dirAbs, ent.name);
       if (ent.isDirectory()) {
-        if (depth < maxDepth) queue.push({ dirAbs: abs, depth: depth + 1 });
+        // Keep scanning nested repos shallowly so they don't exhaust directory budget
+        const branchMaxDepth = nextInNestedRepo ? Math.min(maxDepth, depth + 1) : maxDepth;
+        if (depth < branchMaxDepth) {
+          queue.push({ dirAbs: abs, depth: depth + 1, inNestedRepo: nextInNestedRepo });
+        }
       } else if (ent.isFile()) {
         const ext = path.extname(ent.name).toLowerCase();
         if (!DOC_EXTS.has(ext)) continue;
         try {
           const st = fs.statSync(abs);
+          const relPath = path.relative(realRoot, abs).replace(/\\/g, '/');
+          const kind = ext === '.docx' ? 'docx' : 'markdown';
+          const isRepoDoc = kind === 'markdown' && (nextInNestedRepo || REPO_DOC_NAME_RE.test(ent.name));
           docs.push({
             name: ent.name,
-            path: path.relative(realRoot, abs).replace(/\\/g, '/'),
-            kind: ext === '.docx' ? 'docx' : 'markdown',
+            path: relPath,
+            folder: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '',
+            kind,
             ext,
+            isRepoDoc,
             size: st.size,
             mtimeMs: st.mtimeMs,
           });
@@ -320,26 +339,16 @@ export function listDocuments(workingDir, { maxDepth = 3, limit = 60 } = {}) {
     }
   }
 
-  const isBoilerplateMd = (name) =>
-    /^(readme(\.[a-z-]+)?|changelog|license|third_party_notices|contributing|security|code_of_conduct)\.md$/i.test(name);
-
-  const rankDoc = (d) => {
-    if (d.kind === 'docx') return 0;
-    if (!isBoilerplateMd(d.name)) return 1;
-    return 2;
-  };
-
-  docs.sort((a, b) => {
-    const ra = rankDoc(a);
-    const rb = rankDoc(b);
-    if (ra !== rb) return ra - rb;
-    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
-    return a.name.localeCompare(b.name);
-  });
+  // Keep newest-modified first within both user docs and repo docs,
+  // ensuring nested code-repo docs never crowd out real user documents.
+  const byNewest = (a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.name.localeCompare(b.name));
+  const userDocs = docs.filter((d) => !d.isRepoDoc).sort(byNewest);
+  const repoDocs = docs.filter((d) => d.isRepoDoc).sort(byNewest);
+  const merged = [...userDocs.slice(0, limit), ...repoDocs.slice(0, Math.max(30, limit - userDocs.length))].sort(byNewest);
 
   return {
     rootName: path.basename(realRoot),
     workingDir: realRoot,
-    docs: docs.slice(0, limit),
+    docs: merged,
   };
 }

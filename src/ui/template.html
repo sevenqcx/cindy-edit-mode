@@ -10,76 +10,88 @@
 </head>
 <body>
   <div id="app" class="editor-shell">
-    <!-- Minimal Clean Topbar -->
+    <!-- Refined Minimal Topbar -->
     <header class="topbar">
       <div class="topbar-left">
-        <div class="doc-picker-wrap">
-          <span class="doc-icon" id="doc-icon">📄</span>
-          <select id="doc-select" class="doc-select" aria-label="选择文档"></select>
-        </div>
+        <button id="doc-picker-btn" class="doc-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+          <span id="doc-kind-badge" class="kind-badge docx">DOCX</span>
+          <span id="doc-trigger-name" class="doc-trigger-name">加载文档中…</span>
+          <span class="doc-chevron" aria-hidden="true">▾</span>
+        </button>
         <span id="dirty-badge" class="status-pill warn" hidden>未保存</span>
         <span id="ai-busy-pill" class="status-pill ai" hidden>🤖 智能修改中…</span>
       </div>
       <div class="topbar-right">
-        <button id="btn-undo" class="btn subtle small" type="button" hidden title="撤销上一次修改">↩ 撤销</button>
-        <button id="btn-save" class="btn primary" hidden>保存</button>
-        <button id="btn-save-md" class="btn subtle" hidden>另存为 .md</button>
-        <button id="btn-refresh" class="icon-btn" title="刷新文档" aria-label="刷新文档">↻</button>
+        <button id="btn-undo" class="btn subtle small" type="button" hidden title="撤销上一次修改">↩&#xFE0E; 撤销</button>
+        <button id="btn-save" class="btn primary small" type="button" hidden>保存</button>
+        <button id="btn-save-md" class="btn subtle small" type="button" hidden>保存为 .md</button>
+        <button id="btn-open-local" class="btn subtle small" type="button" hidden title="用本机默认应用打开（按住 Option / Alt 在文件夹中定位）">↗ 本地打开</button>
       </div>
     </header>
 
-    <!-- Main Reading & Editing Stage + Right-Side Mode & Stash Rail -->
+    <!-- Custom Categorized Document Picker Popover -->
+    <div id="doc-popover" class="doc-popover" role="dialog" aria-label="选择文档" hidden>
+      <div class="doc-pop-head">
+        <input id="doc-search" class="doc-search" type="search" placeholder="搜索文档名…" autocomplete="off">
+        <div id="doc-filters" class="doc-filters" role="tablist">
+          <button class="filter-pill active" data-filter="session" type="button" id="filter-session-btn">本对话</button>
+          <button class="filter-pill" data-filter="docx" type="button">Word</button>
+          <button class="filter-pill" data-filter="md" type="button">MD</button>
+          <button class="filter-pill" data-filter="all" type="button">全部</button>
+        </div>
+      </div>
+      <div id="doc-list" class="doc-list" role="listbox"></div>
+      <div id="doc-repo-footer" class="doc-repo-footer" hidden>
+        <button id="btn-toggle-repo" class="repo-toggle-btn" type="button"></button>
+      </div>
+    </div>
+
+    <!-- Main Reading & Editing Stage + Calm Right Utility Rail -->
     <div class="stage-container">
       <main id="doc-scroll" class="doc-scroll">
         <div id="doc-stage" class="doc-stage"></div>
       </main>
 
-      <!-- Right-side Mode Switch + Stash Queue Rail -->
+      <!-- Clean Hairline-Separated Right Rail -->
       <aside id="right-rail" class="right-rail" hidden>
-        <div class="rail-card mode-card">
-          <div class="rail-title" id="rail-mode-title">排版模式</div>
-          <button id="opt-word" class="mode-option active" type="button">
-            <span class="mode-dot"></span>
-            <span class="mode-copy">
-              <strong id="opt-word-title">保持 Word 排版</strong>
-              <small id="opt-word-desc">保留原格式，双击段落或改表格</small>
-            </span>
-          </button>
-          <button id="opt-md" class="mode-option" type="button">
-            <span class="mode-dot"></span>
-            <span class="mode-copy">
-              <strong id="opt-md-title">转为 MD 文档</strong>
-              <small id="opt-md-desc">清爽排版，方便划词修改</small>
-            </span>
-          </button>
-
-          <div id="md-submode" class="md-submode" hidden>
-            <button id="sub-md-read" class="sub-pill active" type="button">划词润色</button>
-            <button id="sub-md-source" class="sub-pill" type="button">源码直编</button>
+        <div class="rail-section">
+          <div class="rail-label">排版模式</div>
+          <div class="seg-control">
+            <button id="opt-word" class="seg-btn active" type="button">Word 排版</button>
+            <button id="opt-md" class="seg-btn" type="button">MD 文档</button>
+          </div>
+          <div id="opt-mode-hint" class="rail-hint">保留原格式，双击段落或改表格</div>
+          <div id="md-submode" class="sub-seg" hidden>
+            <button id="sub-md-read" class="sub-seg-btn active" type="button">划词润色</button>
+            <button id="sub-md-source" class="sub-seg-btn" type="button">源码直编</button>
           </div>
         </div>
 
-        <div class="rail-card engine-card" aria-label="AI 修改方式">
-          <div class="rail-title">AI 修改方式（静默原地改）</div>
-          <div class="engine-segment">
-            <button id="eng-session" class="eng-pill active" type="button">💬 带对话上下文</button>
-            <button id="eng-fast" class="eng-pill" type="button">⚡ 纯局部速改</button>
+        <div class="rail-divider"></div>
+
+        <div class="rail-section">
+          <div class="rail-label">智能修改</div>
+          <div class="seg-control">
+            <button id="eng-session" class="seg-btn active" type="button">💬 对话上下文</button>
+            <button id="eng-fast" class="seg-btn" type="button">⚡ 纯局部</button>
           </div>
-          <div id="engine-desc" class="engine-desc">静默读取当前对话上下文，原地局部替换，不发主对话</div>
+          <div id="engine-desc" class="rail-hint">静默参考当前对话语境，不发主对话</div>
         </div>
 
-        <section class="rail-card stash-card" aria-label="待改清单">
-          <div class="stash-card-head">
-            <div class="stash-card-title">
+        <div class="rail-divider"></div>
+
+        <section class="rail-stash" aria-label="待改清单">
+          <div class="stash-head">
+            <div class="stash-title">
               <span>📬</span>
-              <span id="rail-stash-label">待改清单</span>
+              <span>待改清单</span>
               <span id="rail-stash-count" class="count-badge">0</span>
             </div>
-            <button id="btn-stash-clear" class="btn ghost small" type="button" hidden>清空</button>
+            <button id="btn-stash-clear" class="link-btn" type="button" hidden>清空</button>
           </div>
 
           <div id="stash-empty" class="stash-empty">
-            划选左侧文字后点击 <strong>📬 暂存待改</strong>（⌘↵），可攒多处修改一次性智能修改。
+            划选左侧文字后点 <strong>📬 暂存待改</strong>（⌘↵），可攒多处修改一次性智能修改。
           </div>
 
           <div id="stash-body" class="stash-body" hidden>
@@ -104,8 +116,14 @@
         <form id="sel-form" class="sel-form">
           <input id="sel-note-input" class="text-input" type="text" autocomplete="off" placeholder="输入修改要求（可选）：Enter 智能修改 / ⌘↵ 暂存…">
           <div class="sel-btn-row">
-            <button type="submit" id="sel-btn-ai" class="btn primary small" title="快捷键：Enter">🤖 智能修改</button>
-            <button type="button" id="sel-btn-stash" class="btn subtle small" title="快捷键：⌘ + Enter">📬 暂存待改</button>
+            <button type="submit" id="sel-btn-ai" class="btn primary small" title="快捷键：Enter">
+              <span>🤖 智能修改</span>
+              <kbd class="kbd-hint light">↵</kbd>
+            </button>
+            <button type="button" id="sel-btn-stash" class="btn subtle small" title="快捷键：⌘ + Enter">
+              <span>📬 暂存待改</span>
+              <kbd class="kbd-hint">⌘↵</kbd>
+            </button>
             <button type="button" id="sel-cancel-btn" class="btn ghost small sel-cancel">取消</button>
           </div>
         </form>

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import {
   atomicWriteFile,
   classifyFile,
@@ -17,6 +18,44 @@ import { readPptx, savePptx } from './pptxHandler.js';
 const MAX_STDOUT_BYTES = 920_000; // Strictly under Cindy's 1MB JSON-RPC stdout line limit
 const DEFAULT_CHUNK_BYTES = 360_000; // ~480KB base64, safely under 920KB JSON envelope
 const MAX_INLINE_TEXT_BYTES = 520_000;
+const SAFE_LOCAL_OPEN_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.pdf', '.xlsx', '.pptx', '.csv']);
+
+function openFileLocally(absPath, mode = 'open') {
+  const reveal = mode === 'reveal';
+  let cmd;
+  let args;
+  if (process.platform === 'darwin') {
+    cmd = '/usr/bin/open';
+    args = reveal ? ['-R', absPath] : [absPath];
+  } else if (process.platform === 'win32') {
+    if (reveal) {
+      cmd = 'explorer.exe';
+      args = [`/select,${absPath}`];
+    } else {
+      cmd = 'rundll32.exe';
+      args = ['url.dll,FileProtocolHandler', absPath];
+    }
+  } else {
+    cmd = 'xdg-open';
+    args = [reveal ? path.dirname(absPath) : absPath];
+  }
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', shell: false });
+    let settled = false;
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolve();
+    });
+  });
+}
 
 const uploadSessions = new Map();
 const textUndoHistory = new Map(); // absPath -> string[]
@@ -344,6 +383,19 @@ async function handleMethod(method, params = {}) {
       atomicWriteFile(absPath, content);
       const st = fs.statSync(absPath);
       return { ok: true, path: relPath, bytes: st.size, mtimeMs: st.mtimeMs };
+    }
+
+    case 'fs/openLocal': {
+      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const st = fs.statSync(absPath);
+      if (!st.isFile()) throw new Error('Target is not a regular file');
+      const mode = params.mode === 'reveal' ? 'reveal' : 'open';
+      const ext = path.extname(absPath).toLowerCase();
+      if (mode === 'open' && !SAFE_LOCAL_OPEN_EXTS.has(ext)) {
+        throw new Error(`Unsupported file type for local open: ${ext || '(none)'}`);
+      }
+      await openFileLocally(absPath, mode);
+      return { ok: true, path: relPath, name: path.basename(absPath), mode };
     }
 
     default:

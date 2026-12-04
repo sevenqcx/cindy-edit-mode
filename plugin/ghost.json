@@ -5,8 +5,8 @@
   "name": "Edit Mode",
   "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
   "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
-  "version": "2.2.3",
-  "releaseNotes": "Renamed buttons to 🤖 智能修改 and 📬 暂存待改, and added Cmd+Enter shortcut for stashing selections.",
+  "version": "2.4.0",
+  "releaseNotes": "Minimalist editorial redesign, categorized newest-first document picker defaulting to current-session docs (with one-click workspace view and collapsed code-repo docs), top-right Local Open button (Option/Alt+click to reveal in Finder/Explorer), automatic silent sync without a manual refresh button, and a cleaner top bar.",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -54,7 +54,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["resolveSession", "listDocs", "open", "stat"]
+            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat"]
           },
           "payload": {
             "type": "object"
@@ -172,17 +172,11 @@
       ],
       "contributions": [
         {
-          "id": "header-editor",
-          "title": "编辑模式",
-          "position": "session.header",
-          "view": "studio"
-        },
-        {
           "id": "titlebar-editor",
           "title": "编辑模式",
           "position": "window.titlebar",
           "view": "studio",
-          "icon": "puzzle"
+          "icon": "chart-column"
         }
       ],
       "commands": [

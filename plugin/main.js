@@ -145,8 +145,62 @@ cindy.onHostMessage(async (msg) => {
         const data = await callWorker('fs/listDocs', {
           workingDir: p.workingDir,
           maxDepth: p.maxDepth || 4,
-          limit: p.limit || 80,
+          limit: p.limit || 120,
         });
+
+        // Tag documents referenced or edited in the current conversation so they surface first
+        const sessionId =
+          (typeof p.sessionId === 'string' && p.sessionId.trim()) ||
+          (typeof args.session_context?.session_id === 'string' && args.session_context.session_id.trim()) ||
+          '';
+        if (sessionId && Array.isArray(data.docs) && data.docs.length > 0 && cindy.host && typeof cindy.host.call === 'function') {
+          try {
+            const [rawConv, rawTools] = await Promise.all([
+              cindy.host.call('cindy_helper', 'get_chat_history', {
+                session_ids: [sessionId],
+                roles: ['user', 'assistant'],
+                order: 'desc',
+                limit: 120,
+              }),
+              cindy.host.call('cindy_helper', 'get_chat_history', {
+                session_ids: [sessionId],
+                roles: ['tool_use'],
+                order: 'desc',
+                limit: 80,
+              }),
+            ]);
+            const convMsgs = Array.isArray(parseMcpJson(rawConv)?.messages) ? parseMcpJson(rawConv).messages : [];
+            const toolMsgs = Array.isArray(parseMcpJson(rawTools)?.messages) ? parseMcpJson(rawTools).messages : [];
+            const rawCorpus = [...convMsgs, ...toolMsgs]
+              .map((m) => {
+                if (typeof m.content === 'string') return m.content;
+                try { return JSON.stringify(m.content || m); } catch { return ''; }
+              })
+              .join('\n');
+
+            // Also decode percent-encoded file:// URLs (e.g. Chinese filenames)
+            let decodedCorpus = rawCorpus;
+            if (rawCorpus.includes('%')) {
+              decodedCorpus = rawCorpus.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seg) => {
+                try { return decodeURIComponent(seg); } catch { return seg; }
+              });
+            }
+
+            if (decodedCorpus) {
+              for (const doc of data.docs) {
+                if (
+                  decodedCorpus.includes(doc.path) ||
+                  (!doc.isRepoDoc && doc.name.length >= 4 && decodedCorpus.includes(doc.name))
+                ) {
+                  doc.inSession = true;
+                }
+              }
+            }
+          } catch {
+            // Non-fatal: still return full categorized workspace docs
+          }
+        }
+
         await replyOk(callId, data, `Found ${data.docs.length} documents.`);
         return;
       }
@@ -170,6 +224,20 @@ cindy.onHostMessage(async (msg) => {
           rowOffset: p.rowOffset || 0,
         }, 60000);
         await replyOk(callId, data, `Opened ${data.path}`);
+        return;
+      }
+
+      if (op === 'openLocal') {
+        const data = await callWorker('fs/openLocal', {
+          workingDir: p.workingDir,
+          path: p.path,
+          mode: p.mode === 'reveal' ? 'reveal' : 'open',
+        }, 15000);
+        await replyOk(
+          callId,
+          data,
+          data.mode === 'reveal' ? `Revealed ${data.path} in file manager.` : `Opened ${data.path} with local app.`
+        );
         return;
       }
 
@@ -472,4 +540,27 @@ cindy.onHostMessage(async (msg) => {
   }
 });
 
-void cindy.ping();
+function syncTitlebarVisibility(consumers) {
+  if (!Array.isArray(consumers) || !cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
+  for (const c of consumers) {
+    if (c?.id !== 'titlebar-editor') continue;
+    const hasSession = typeof c.sessionId === 'string' && c.sessionId.length > 0;
+    void cindy.ui.updateContribution(
+      'titlebar-editor',
+      () => ({ visible: hasSession }),
+      { sessionId: c.sessionId ?? null }
+    ).catch(() => {});
+  }
+}
+
+cindy.onHostMessage((msg) => {
+  if (msg?.type === 'ui-consumers' && Array.isArray(msg.consumers)) {
+    syncTitlebarVisibility(msg.consumers);
+  }
+});
+
+void cindy.ping().then((res) => {
+  if (res && Array.isArray(res.nativeUiConsumers)) {
+    syncTitlebarVisibility(res.nativeUiConsumers);
+  }
+}).catch(() => {});
