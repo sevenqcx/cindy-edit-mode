@@ -1,22 +1,22 @@
 # Edit Mode
 
-A minimalist editorial right-sidebar document editor for Cindy that lets you read, polish, and surgically edit Word (`.docx`) and Markdown (`.md`) documents without leaving your task or cluttering the main chat.
+A minimalist editorial right-sidebar document editor for Cindy that lets you read, polish, and edit Word (`.docx`) and Markdown (`.md`) documents seamlessly without leaving your conversation.
 
 ## Key Features
 
-- **Minimalist Right-Sidebar Workflow**: Open directly from the top-right titlebar icon or `Cmd/Ctrl + Alt + Shift + E` with a calm paper reading stage and zero bottom-bar clutter.
-- **Session-First Categorized Picker (Newest-First)**:
-  - Defaults to documents referenced or edited in the current conversation, grouped into **Word** and **Markdown** and sorted newest-first;
-  - Includes instant search, one-click switch to all workspace documents, and collapsed code-repo documentation.
-- **Instant Layout Mode Toggle**:
-  - **Word Layout**: Clean paper view keeping headings, inline styles, lists, and editable tables; double-click any paragraph to edit in place and save back to `.docx` without losing formatting.
+- **Minimalist Right-Sidebar Workflow**: Open directly from the top-right titlebar icon or `Cmd/Ctrl + Alt + Shift + E` with adaptive light/dark styling and native floating/fullscreen window support.
+- **Session-Scoped Smart Archiving & External Folders**:
+  - Strictly scoped to the active conversation, automatically keeping latest versions up front while folding older iterations into collapsible history;
+  - Dynamic file-type filter tabs, **`+ 文件夹`** external folder binding, and direct drag-and-drop binding to real original local files without creating duplicate copies.
+- **Frameless In-Place Word Editing & Markdown Mode**:
+  - **Word Layout**: Clean paper view preserving headings, inline styles, lists, and editable tables; **double-click any paragraph to place the caret directly in place** with no popup box, plain-text paste sanitization, and automatic format-preserving `.docx` saving.
   - **Markdown Mode**: One-click conversion to clean Markdown with both highlight-to-polish reading view and raw source editor, plus save-as-`.md`.
 - **Silent Surgical In-Place AI Editing**:
-  - Highlight any phrase or sentence—an amber highlighter mark keeps your selection visible while you type instructions.
-  - Press **`Enter`** or click **`🤖 智能修改`** to surgically replace only the selected text in place without sending messages to the main conversation or rewriting the whole file.
-  - Switch between **Conversation Context** (silently reads recent conversation history for consistent tone and terminology) and **Fast Local** mode.
+  - Highlight any phrase or sentence—an auto-growing multi-line instruction popover expands upwards cleanly without covering your highlighted text.
+  - Press **`Enter`** for instant surgical edits, **`Shift + Enter`** for newline, or **`Cmd/Ctrl + Enter`** to stash into the batch revision queue—never cluttering the main chat.
+  - Switch between **Conversation Context** and **Fast Local** mode.
 - **Batch Revision Queue**:
-  - Press **`Cmd/Ctrl + Enter`** or click **`📬 暂存待改`** to collect multiple passages in the right-rail queue, refine per-item instructions, and apply them together in one silent pass (or insert into the main chat draft when needed).
-- **Local Open, Auto-Sync & One-Click Undo**:
-  - Click **`↗ 本地打开`** in the top-right bar to launch the current document in your default desktop app (`Option / Alt + click` reveals it in Finder / Explorer).
-  - Auto-syncs when opening the picker or returning focus after external edits, with automatic byte-for-byte undo snapshots.
+  - Collect multiple passages with multi-line instructions in the right-rail queue and apply them together in one silent pass (or insert into the main chat draft).
+- **Local Open, Reveal in Folder, Live Bidirectional Sync & One-Click Undo**:
+  - Click **`↗ 本地打开`** to launch the default desktop app, or **`在文件夹中打开`** right next to it to reveal and select the file in Finder / Explorer.
+  - Real-time bidirectional sync automatically saves sidebar edits and refreshes external desktop edits within 2 seconds, with conflict protection and byte-for-byte undo snapshots.

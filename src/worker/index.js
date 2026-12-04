@@ -1,16 +1,20 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import {
   atomicWriteFile,
   classifyFile,
+  discoverExternalCandidates,
   getMimeType,
-  listDocuments,
+  listDocumentsMulti,
+  resolveAllowedPath,
   resolveSafePath,
   scanTree,
 } from './pathGuard.js';
+import { enrichDocumentsWithFingerprints } from './docFingerprint.js';
 import { canUndoDocx, patchDocxSubstrings, readDocx, saveDocx, undoDocx } from './docxHandler.js';
 import { readSpreadsheet, saveSpreadsheet } from './xlsxHandler.js';
 import { readPptx, savePptx } from './pptxHandler.js';
@@ -19,6 +23,187 @@ const MAX_STDOUT_BYTES = 920_000; // Strictly under Cindy's 1MB JSON-RPC stdout 
 const DEFAULT_CHUNK_BYTES = 360_000; // ~480KB base64, safely under 920KB JSON envelope
 const MAX_INLINE_TEXT_BYTES = 520_000;
 const SAFE_LOCAL_OPEN_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.pdf', '.xlsx', '.pptx', '.csv']);
+
+function escapeMdfindValue(str) {
+  return String(str).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\*/g, '\\*');
+}
+
+function isCindyInternalPath(absPath) {
+  const norm = String(absPath || '').replace(/\\/g, '/');
+  return (
+    norm.includes('/Library/Application Support/Cindy/') ||
+    norm.includes('/Library/Application Support/CindyGlobal/') ||
+    norm.includes('/.Trash/') ||
+    norm.includes('/Library/Caches/') ||
+    norm.includes('/node_modules/')
+  );
+}
+
+function querySpotlightByExactName(fileName) {
+  if (process.platform !== 'darwin' || !fileName) return Promise.resolve([]);
+  const query = `kMDItemFSName == "${escapeMdfindValue(fileName)}"`;
+  return new Promise((resolve) => {
+    execFile(
+      '/usr/bin/mdfind',
+      [query],
+      { timeout: 2500, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([]);
+          return;
+        }
+        const lines = String(stdout)
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        resolve(lines);
+      }
+    );
+  });
+}
+
+function collectFallbackCandidatesByName(fileName, authOpts = {}) {
+  const out = [];
+  const home = os.homedir();
+  const baseDirs = new Set();
+  for (const r of Array.isArray(authOpts.extraRoots) ? authOpts.extraRoots : []) {
+    if (!r || typeof r !== 'string') continue;
+    const abs = path.resolve(r);
+    baseDirs.add(abs);
+    // Also check sibling folders of known project roots (e.g., 02_xxx next to 01_xxx)
+    const parent = path.dirname(abs);
+    if (parent && parent !== abs && parent !== home && parent !== path.parse(parent).root) {
+      baseDirs.add(parent);
+      try {
+        for (const ent of fs.readdirSync(parent, { withFileTypes: true })) {
+          if (ent.isDirectory() && !ent.name.startsWith('.')) {
+            baseDirs.add(path.join(parent, ent.name));
+          }
+        }
+      } catch {}
+    }
+  }
+  baseDirs.add(path.join(home, 'Desktop'));
+  baseDirs.add(path.join(home, 'Downloads'));
+  baseDirs.add(path.join(home, 'Documents'));
+
+  for (const absDir of baseDirs) {
+    const direct = path.join(absDir, fileName);
+    try {
+      if (fs.existsSync(direct) && fs.statSync(direct).isFile()) out.push(direct);
+    } catch {}
+  }
+  return out;
+}
+
+async function locateDraggedSourceFile({ fileName, buf, lastModified = 0, workingDir = '', authOpts = {} }) {
+  const targetSize = buf.length;
+  const targetSha = crypto.createHash('sha256').update(buf).digest('hex');
+
+  let realWorkspace = null;
+  if (workingDir) {
+    try {
+      realWorkspace = fs.realpathSync(path.resolve(workingDir));
+    } catch {
+      realWorkspace = null;
+    }
+  }
+
+  const [spotlightHits, fallbackHits] = await Promise.all([
+    querySpotlightByExactName(fileName),
+    Promise.resolve(collectFallbackCandidatesByName(fileName, authOpts)),
+  ]);
+
+  const seenReal = new Set();
+  const candidates = [...spotlightHits, ...fallbackHits];
+  const verified = [];
+
+  for (const rawPath of candidates) {
+    let realPath;
+    let st;
+    try {
+      realPath = fs.realpathSync(rawPath);
+      if (seenReal.has(realPath)) continue;
+      seenReal.add(realPath);
+      st = fs.statSync(realPath);
+      if (!st.isFile() || st.size !== targetSize) continue;
+    } catch {
+      continue;
+    }
+
+    const norm = realPath.replace(/\\/g, '/');
+    if (norm.includes('/.Trash/') || norm.includes('/Library/Caches/')) continue;
+
+    let fileSha;
+    try {
+      const diskBuf = fs.readFileSync(realPath);
+      if (diskBuf.length !== targetSize) continue;
+      fileSha = crypto.createHash('sha256').update(diskBuf).digest('hex');
+    } catch {
+      continue;
+    }
+    if (fileSha !== targetSha) continue;
+
+    const insideWorkspace = Boolean(
+      realWorkspace && (realPath === realWorkspace || realPath.startsWith(realWorkspace + path.sep))
+    );
+    const insideCindyInternal = insideWorkspace || isCindyInternalPath(realPath);
+
+    let score = 0;
+    // Strongly prefer the user's real external file over Cindy's internal workspace copies
+    if (!insideCindyInternal) score += 10_000;
+    if (lastModified > 0) {
+      const diffMs = Math.abs(st.mtimeMs - lastModified);
+      if (diffMs <= 2000) score += 600;
+      else if (diffMs <= 10_000) score += 300;
+      else if (diffMs <= 60_000) score += 100;
+    }
+    if (/(?:^|\/)(?:backup|backups|archive|archives|old|bak|备份|归档|导出包|旧版)/i.test(norm)) {
+      score -= 120;
+    }
+    const inExtraRoot = (authOpts.extraRoots || []).some((r) => {
+      try {
+        const rr = fs.realpathSync(path.resolve(r));
+        return realPath === rr || realPath.startsWith(rr + path.sep);
+      } catch {
+        return false;
+      }
+    });
+    if (inExtraRoot) score += 80;
+
+    verified.push({
+      absPath: realPath,
+      insideWorkspace,
+      insideCindyInternal,
+      st,
+      score,
+      mtimeDiff: lastModified > 0 ? Math.abs(st.mtimeMs - lastModified) : Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  if (verified.length === 0) return null;
+
+  verified.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.mtimeDiff !== b.mtimeDiff) return a.mtimeDiff - b.mtimeDiff;
+    return (b.st.mtimeMs || 0) - (a.st.mtimeMs || 0);
+  });
+
+  const best = verified[0];
+  const relPath =
+    best.insideWorkspace && realWorkspace
+      ? path.relative(realWorkspace, best.absPath).split(path.sep).join('/')
+      : best.absPath;
+
+  return {
+    absPath: best.absPath,
+    relPath,
+    dir: path.dirname(best.absPath),
+    isExternal: !best.insideWorkspace,
+    st: best.st,
+    matchCount: verified.length,
+  };
+}
 
 function openFileLocally(absPath, mode = 'open') {
   const reveal = mode === 'reveal';
@@ -141,13 +326,35 @@ function reply(obj) {
 
 async function handleMethod(method, params = {}) {
   const { workingDir } = params;
+  const authOpts = {
+    extraRoots: [
+      ...(Array.isArray(params.extraRoots) ? params.extraRoots : []),
+      ...(Array.isArray(params.autoRoots) ? params.autoRoots : []),
+    ],
+    extraFiles: Array.isArray(params.extraFiles) ? params.extraFiles : [],
+  };
 
   switch (method) {
-    case 'fs/listDocs': {
-      return listDocuments(workingDir, {
-        maxDepth: params.maxDepth ?? 4,
-        limit: params.limit ?? 80,
+    case 'fs/discoverExternal': {
+      return discoverExternalCandidates(workingDir, params.candidates || [], {
+        allowBareDirs: Boolean(params.allowBareDirs),
       });
+    }
+
+    case 'fs/listDocs': {
+      const listed = listDocumentsMulti(workingDir, {
+        maxDepth: params.maxDepth ?? 4,
+        limit: params.limit ?? 200,
+        extraRoots: Array.isArray(params.extraRoots) ? params.extraRoots : [],
+        autoRoots: Array.isArray(params.autoRoots) ? params.autoRoots : [],
+        extraFiles: authOpts.extraFiles,
+      });
+      const { docs, simEdges } = await enrichDocumentsWithFingerprints(listed.workingDir, listed.docs);
+      return {
+        ...listed,
+        docs,
+        simEdges,
+      };
     }
 
     case 'fs/tree': {
@@ -160,7 +367,7 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/open': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath, isExternal } = resolveAllowedPath(workingDir, params.path, authOpts);
       const st = fs.statSync(absPath);
       if (!st.isFile()) throw new Error('Target is not a regular file');
       const kind = classifyFile(absPath);
@@ -173,6 +380,7 @@ async function handleMethod(method, params = {}) {
         mimeType,
         size: st.size,
         mtimeMs: st.mtimeMs,
+        isExternal: Boolean(isExternal),
       };
 
       if (kind === 'markdown' || kind === 'code' || kind === 'text') {
@@ -259,7 +467,7 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/stat': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const st = fs.statSync(absPath);
       const kind = classifyFile(absPath);
       return {
@@ -272,7 +480,7 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/saveText': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path, { allowMissing: true });
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, { ...authOpts, allowMissing: true });
       if (fs.existsSync(absPath)) {
         try { pushTextSnapshot(absPath, fs.readFileSync(absPath, 'utf8')); } catch {}
       }
@@ -283,13 +491,13 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/patchText': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const res = patchTextSubstrings(absPath, params.patches || []);
       return { ...res, path: relPath };
     }
 
     case 'fs/undoText': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const stack = textUndoHistory.get(absPath);
       if (!stack || stack.length === 0) throw new Error('没有可撤销的历史记录');
       const prev = stack.pop();
@@ -299,7 +507,7 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/saveDocx': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const res = await saveDocx(absPath, {
         paragraphEdits: params.paragraphEdits || [],
         tableEdits: params.tableEdits || [],
@@ -309,13 +517,13 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/patchDocx': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const res = await patchDocxSubstrings(absPath, params.patches || []);
       return { ...res, path: relPath };
     }
 
     case 'fs/undoDocx': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const res = undoDocx(absPath);
       return { ...res, path: relPath, canUndo: canUndoDocx(absPath) };
     }
@@ -385,8 +593,75 @@ async function handleMethod(method, params = {}) {
       return { ok: true, path: relPath, bytes: st.size, mtimeMs: st.mtimeMs };
     }
 
+    case 'fs/importFile': {
+      const cleanName = path.basename(String(params.fileName || '')).trim();
+      const ext = path.extname(cleanName).toLowerCase();
+      if (!cleanName || !['.docx', '.md', '.markdown'].includes(ext)) {
+        throw new Error('目前支持拉入 Word（.docx）或 Markdown（.md）文档');
+      }
+      const buf = Buffer.from(String(params.base64 || ''), 'base64');
+      if (buf.length > 30 * 1024 * 1024) {
+        throw new Error('单个导入文档不能超过 30 MB');
+      }
+
+      // First try to bind directly to the real original file on disk (prevents duplicating into Cindy workspace)
+      if (!params.forceCopy) {
+        const matched = await locateDraggedSourceFile({
+          fileName: cleanName,
+          buf,
+          lastModified: Number(params.lastModified) || 0,
+          workingDir,
+          authOpts,
+        });
+        if (matched) {
+          return {
+            ok: true,
+            boundOriginal: true,
+            path: matched.relPath,
+            dir: matched.dir,
+            name: path.basename(matched.absPath),
+            kind: classifyFile(matched.absPath),
+            bytes: matched.st.size,
+            mtimeMs: matched.st.mtimeMs,
+            isExternal: Boolean(matched.isExternal),
+          };
+        }
+      }
+
+      const targetDirRaw = typeof params.targetDir === 'string' ? params.targetDir.trim() : '';
+      let targetCandidate;
+      if (targetDirRaw && path.isAbsolute(targetDirRaw)) {
+        targetCandidate = path.join(targetDirRaw, cleanName);
+      } else {
+        const subDir = (targetDirRaw || (typeof params.targetSubdir === 'string' ? params.targetSubdir : ''))
+          .replace(/\\/g, '/')
+          .replace(/^\/+|\/+$/g, '');
+        targetCandidate = subDir ? `${subDir}/${cleanName}` : cleanName;
+      }
+      const { absPath, relPath, isExternal } = resolveAllowedPath(workingDir, targetCandidate, {
+        ...authOpts,
+        allowMissing: true,
+      });
+      if (fs.existsSync(absPath) && (ext === '.md' || ext === '.markdown')) {
+        try { pushTextSnapshot(absPath, fs.readFileSync(absPath, 'utf8')); } catch {}
+      }
+      atomicWriteFile(absPath, buf);
+      const st = fs.statSync(absPath);
+      return {
+        ok: true,
+        boundOriginal: false,
+        path: relPath,
+        dir: path.dirname(absPath),
+        name: path.basename(absPath),
+        kind: classifyFile(absPath),
+        bytes: st.size,
+        mtimeMs: st.mtimeMs,
+        isExternal: Boolean(isExternal),
+      };
+    }
+
     case 'fs/openLocal': {
-      const { absPath, relPath } = resolveSafePath(workingDir, params.path);
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const st = fs.statSync(absPath);
       if (!st.isFile()) throw new Error('Target is not a regular file');
       const mode = params.mode === 'reveal' ? 'reveal' : 'open';

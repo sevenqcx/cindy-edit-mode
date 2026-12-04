@@ -19,30 +19,47 @@
           <span class="doc-chevron" aria-hidden="true">▾</span>
         </button>
         <span id="dirty-badge" class="status-pill warn" hidden>未保存</span>
+        <button id="btn-goto-latest" class="status-pill history-alert" type="button" hidden title="当前正在查看历史版本，点击切换到最新版本">历史版本 · 看最新</button>
         <span id="ai-busy-pill" class="status-pill ai" hidden>🤖 智能修改中…</span>
       </div>
       <div class="topbar-right">
         <button id="btn-undo" class="btn subtle small" type="button" hidden title="撤销上一次修改">↩&#xFE0E; 撤销</button>
         <button id="btn-save" class="btn primary small" type="button" hidden>保存</button>
         <button id="btn-save-md" class="btn subtle small" type="button" hidden>保存为 .md</button>
-        <button id="btn-open-local" class="btn subtle small" type="button" hidden title="用本机默认应用打开（按住 Option / Alt 在文件夹中定位）">↗ 本地打开</button>
+        <button id="btn-open-local" class="btn subtle small" type="button" hidden title="用本机默认应用打开当前文档">↗ 本地打开</button>
+        <button id="btn-reveal-local" class="btn subtle small" type="button" hidden title="在文件夹中打开并选中当前文档">
+          <svg class="btn-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <path d="M2 4.25C2 3.56 2.56 3 3.25 3H6.1c.36 0 .7.16.94.44l.62.74c.24.28.58.44.94.44h4.15c.69 0 1.25.56 1.25 1.25v5.88c0 .69-.56 1.25-1.25 1.25h-9.5C2.56 13 2 12.44 2 11.75V4.25Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+          </svg>
+          <span>在文件夹中打开</span>
+        </button>
       </div>
     </header>
 
     <!-- Custom Categorized Document Picker Popover -->
     <div id="doc-popover" class="doc-popover" role="dialog" aria-label="选择文档" hidden>
       <div class="doc-pop-head">
-        <input id="doc-search" class="doc-search" type="search" placeholder="搜索文档名…" autocomplete="off">
+        <div class="doc-search-row">
+          <input id="doc-search" class="doc-search" type="search" placeholder="搜索文档名或标题…" autocomplete="off">
+          <button id="btn-add-folder" class="add-folder-btn" type="button" title="添加电脑上的其他文档文件夹">+ 文件夹</button>
+        </div>
         <div id="doc-filters" class="doc-filters" role="tablist">
-          <button class="filter-pill active" data-filter="session" type="button" id="filter-session-btn">本对话</button>
-          <button class="filter-pill" data-filter="docx" type="button">Word</button>
-          <button class="filter-pill" data-filter="md" type="button">MD</button>
-          <button class="filter-pill" data-filter="all" type="button">全部</button>
+          <button class="filter-pill active" data-filter="all" type="button">全部</button>
+          <button class="archive-toggle-pill active" id="btn-archive-toggle" type="button" aria-pressed="true" title="自动仅留最新版本，旧版与更早批次收进历史">视图归档</button>
         </div>
       </div>
       <div id="doc-list" class="doc-list" role="listbox"></div>
       <div id="doc-repo-footer" class="doc-repo-footer" hidden>
         <button id="btn-toggle-repo" class="repo-toggle-btn" type="button"></button>
+      </div>
+    </div>
+
+    <!-- Drag & Drop Overlay -->
+    <div id="drop-overlay" class="drop-overlay" hidden>
+      <div class="drop-overlay-card">
+        <div class="drop-overlay-icon">📄</div>
+        <div class="drop-overlay-title">松开即可拉入最新文档</div>
+        <div class="drop-overlay-desc">支持拖入 Word（.docx）与 Markdown（.md），自动绑定原文件路径并实时双向同步</div>
       </div>
     </div>
 
@@ -97,7 +114,7 @@
           <div id="stash-body" class="stash-body" hidden>
             <div id="stash-list" class="stash-list"></div>
             <div class="stash-footer">
-              <input id="stash-global-note" class="text-input" type="text" placeholder="整体补充要求（可选）…">
+              <textarea id="stash-global-note" class="text-input auto-grow-input" rows="1" placeholder="整体补充要求（可选）…"></textarea>
               <div class="stash-footer-btns">
                 <button id="btn-stash-draft" class="btn subtle small" type="button" title="填入主对话输入框">填入主对话</button>
                 <button id="btn-stash-send-all" class="btn primary small" type="button">🤖 智能修改 (0)</button>
@@ -111,10 +128,9 @@
     <!-- Sleek Floating Selection Popover -->
     <div id="sel-popover" class="sel-popover" hidden>
       <div class="sel-input-row">
-        <div id="sel-preview" class="sel-preview" hidden></div>
         <div class="sel-chips" id="sel-chips"></div>
         <form id="sel-form" class="sel-form">
-          <input id="sel-note-input" class="text-input" type="text" autocomplete="off" placeholder="输入修改要求（可选）：Enter 智能修改 / ⌘↵ 暂存…">
+          <textarea id="sel-note-input" class="text-input auto-grow-input sel-note-textarea" rows="1" autocomplete="off" placeholder="输入修改要求（可选）：Enter 修改 · Shift+↵ 换行 · ⌘↵ 暂存"></textarea>
           <div class="sel-btn-row">
             <button type="submit" id="sel-btn-ai" class="btn primary small" title="快捷键：Enter">
               <span>🤖 智能修改</span>

@@ -1,7 +1,8 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { marked } from 'marked';
+import { organizeDocuments } from './docArchive.js';
 
-const app = new App({ name: '编辑模式', version: '2.4.3' }, {}, { autoResize: false });
+const app = new App({ name: '编辑模式', version: '2.7.5' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -11,18 +12,22 @@ const docKindBadge = document.querySelector('#doc-kind-badge');
 const docTriggerName = document.querySelector('#doc-trigger-name');
 const docPopover = document.querySelector('#doc-popover');
 const docSearch = document.querySelector('#doc-search');
+const btnAddFolder = document.querySelector('#btn-add-folder');
 const docFilters = document.querySelector('#doc-filters');
-const filterSessionBtn = document.querySelector('#filter-session-btn');
+const btnArchiveToggle = document.querySelector('#btn-archive-toggle');
 const docListEl = document.querySelector('#doc-list');
 const docRepoFooter = document.querySelector('#doc-repo-footer');
 const btnToggleRepo = document.querySelector('#btn-toggle-repo');
+const dropOverlay = document.querySelector('#drop-overlay');
 
 const dirtyBadge = document.querySelector('#dirty-badge');
+const btnGotoLatest = document.querySelector('#btn-goto-latest');
 const aiBusyPill = document.querySelector('#ai-busy-pill');
 const btnUndo = document.querySelector('#btn-undo');
 const btnSave = document.querySelector('#btn-save');
 const btnSaveMd = document.querySelector('#btn-save-md');
 const btnOpenLocal = document.querySelector('#btn-open-local');
+const btnRevealLocal = document.querySelector('#btn-reveal-local');
 const docScroll = document.querySelector('#doc-scroll');
 const docStage = document.querySelector('#doc-stage');
 const rightRail = document.querySelector('#right-rail');
@@ -48,7 +53,6 @@ const btnStashSendAll = document.querySelector('#btn-stash-send-all');
 
 // Floating selection popover DOM
 const selPopover = document.querySelector('#sel-popover');
-const selPreview = document.querySelector('#sel-preview');
 const selChips = document.querySelector('#sel-chips');
 const selForm = document.querySelector('#sel-form');
 const selNoteInput = document.querySelector('#sel-note-input');
@@ -58,6 +62,26 @@ const selCancelBtn = document.querySelector('#sel-cancel-btn');
 const toastEl = document.querySelector('#toast');
 
 const QUICK_CHIPS = ['改得更精炼', '语气更正式', '表达更自然', '扩写补充细节', '修正错别字'];
+
+const DOC_KIND_META = {
+  docx: { label: 'Word', groupLabel: 'Word 文档', badge: 'DOCX', badgeClass: 'docx' },
+  markdown: { label: 'MD', groupLabel: 'Markdown 文稿', badge: 'MD', badgeClass: 'md' },
+  xlsx: { label: 'Excel', groupLabel: 'Excel 表格', badge: 'XLSX', badgeClass: 'md' },
+  pptx: { label: 'PPT', groupLabel: 'PPT 演示文稿', badge: 'PPTX', badgeClass: 'md' },
+  pdf: { label: 'PDF', groupLabel: 'PDF 文档', badge: 'PDF', badgeClass: 'md' },
+  text: { label: '文本', groupLabel: '纯文本文档', badge: 'TXT', badgeClass: 'md' },
+};
+
+const DOC_KIND_ORDER = ['docx', 'markdown', 'xlsx', 'pptx', 'pdf', 'text'];
+
+function getKindMeta(kind) {
+  return DOC_KIND_META[kind] || {
+    label: String(kind || '其他').toUpperCase(),
+    groupLabel: `${String(kind || '其他').toUpperCase()} 文档`,
+    badge: String(kind || 'DOC').toUpperCase().slice(0, 4),
+    badgeClass: 'md',
+  };
+}
 
 function loadSavedEngine() {
   try {
@@ -69,6 +93,18 @@ function loadSavedEngine() {
 
 function saveEngine(val) {
   try { localStorage.setItem('editMode.aiEngine', val); } catch {}
+}
+
+function loadSavedSmartArchive() {
+  try {
+    const v = localStorage.getItem('editMode.smartArchive');
+    if (v === 'false') return false;
+  } catch {}
+  return true;
+}
+
+function saveSmartArchive(val) {
+  try { localStorage.setItem('editMode.smartArchive', val ? 'true' : 'false'); } catch {}
 }
 
 function normalizeSessionId(id) {
@@ -139,8 +175,16 @@ const state = {
   sessionId: null,
   capabilities: [],
   docs: [],
-  docFilter: 'session',  // 'session' (default) | 'docx' | 'md' | 'all'
+  simEdges: [],
+  externalRoots: [],     // [{ path, label, count, source: 'manual' | 'auto' }]
+  activeFolder: null,    // User's locked/active working folder for this session (abs path or workspace subdir)
+  manualEdits: new Map(), // path -> timestamp (for subtle "已改" badge)
+  docFilter: 'all',      // 'all' | dynamic doc kind (e.g. 'docx', 'markdown', ...)
   docQuery: '',
+  smartArchive: loadSavedSmartArchive(),
+  expandedFamilies: new Set(),
+  showArchivedDocs: false,
+  activeLatestPeer: null,
   showRepoDocs: false,
   sessionPaths: new Set(), // paths explicitly opened/saved in this session
   docStates: new Map(),  // relPath -> per-document cached view/draft/stash/scroll state
@@ -159,19 +203,102 @@ const state = {
   requestedPath: null,
   lastConsumedInputPath: null,
   isRestoring: false,
+  isSaving: false,
   aiBusy: false,
   flashPIndices: new Set(),
 };
 
+function autoSizeTextarea(ta, minHeight = 0) {
+  if (!ta || !ta.isConnected) return;
+  const prevScrollTop = docScroll ? docScroll.scrollTop : 0;
+  const style = window.getComputedStyle(ta);
+  const borderY =
+    (parseFloat(style.borderTopWidth) || 0) +
+    (parseFloat(style.borderBottomWidth) || 0);
+  const floorHeight = Math.max(minHeight, parseFloat(style.minHeight) || 0);
+  ta.style.height = '0px';
+  const needed = ta.scrollHeight + (style.boxSizing === 'border-box' ? borderY : 0);
+  const nextHeight = Math.ceil(needed) <= floorHeight ? floorHeight : Math.ceil(needed) + 2;
+  ta.style.height = `${nextHeight}px`;
+  if (docScroll && docScroll.scrollTop !== prevScrollTop) {
+    docScroll.scrollTop = prevScrollTop;
+  }
+}
+
+function autoSizeAllEditorsInStage() {
+  if (!docStage) return;
+  docStage.querySelectorAll('textarea.inline-editor').forEach((ta) => autoSizeTextarea(ta, 48));
+  docStage.querySelectorAll('textarea.cell-input').forEach((ta) => autoSizeTextarea(ta, 0));
+  docStage.querySelectorAll('textarea.md-source-area').forEach((ta) => autoSizeTextarea(ta, 480));
+}
+
+if (typeof ResizeObserver !== 'undefined' && docStage) {
+  let lastStageWidth = 0;
+  const stageResizeObserver = new ResizeObserver((entries) => {
+    const nextWidth = Math.round(entries[0]?.contentRect?.width || 0);
+    if (nextWidth > 0 && nextWidth !== lastStageWidth) {
+      lastStageWidth = nextWidth;
+      autoSizeAllEditorsInStage();
+    }
+  });
+  stageResizeObserver.observe(docStage);
+}
+
+function readInlineEditableText(el) {
+  if (!el) return '';
+  const hasBlockOrBr = Boolean(el.querySelector('br, div, p'));
+  let raw = hasBlockOrBr ? (el.innerText ?? el.textContent ?? '') : (el.textContent ?? '');
+  raw = raw.replace(/\r\n/g, '\n').replace(/\u00A0/g, ' ');
+  if (hasBlockOrBr && raw.endsWith('\n') && el.dataset.hadTrailingNewline !== '1') {
+    raw = raw.slice(0, -1);
+  }
+  return raw;
+}
+
+function placeCaretAtPoint(container, x, y) {
+  container.focus({ preventScroll: true });
+  const sel = window.getSelection();
+  if (!sel) return;
+  let range = null;
+  if (typeof document.caretRangeFromPoint === 'function') {
+    range = document.caretRangeFromPoint(x, y);
+  } else if (typeof document.caretPositionFromPoint === 'function') {
+    const pos = document.caretPositionFromPoint(x, y);
+    if (pos) {
+      range = document.createRange();
+      range.setStart(pos.offsetNode, pos.offset);
+      range.collapse(true);
+    }
+  }
+  if (range && container.contains(range.startContainer)) {
+    sel.removeAllRanges();
+    sel.addRange(range);
+    return;
+  }
+  const fallback = document.createRange();
+  fallback.selectNodeContents(container);
+  fallback.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(fallback);
+}
+
+function hasActiveInlineParagraphEditor() {
+  return Boolean(docStage?.querySelector?.('.word-block.editing, textarea.inline-editor'));
+}
+
 function syncOpenInlineEditorIntoState() {
-  const inlineTa = docStage?.querySelector?.('textarea.inline-editor[data-p-index]');
-  if (!inlineTa || !state.activeDoc || state.activeDoc.kind !== 'docx') return;
-  const pIndex = Number(inlineTa.dataset.pIndex);
+  if (!state.activeDoc || state.activeDoc.kind !== 'docx') return;
+  const activeEditable = docStage?.querySelector?.('.word-block.editing .word-block-content[data-p-index]');
+  const inlineTa = activeEditable ? null : docStage?.querySelector?.('textarea.inline-editor[data-p-index]');
+  const host = activeEditable || inlineTa;
+  if (!host) return;
+  const pIndex = Number(host.dataset.pIndex);
   if (!Number.isInteger(pIndex)) return;
   const block = state.activeDoc.doc?.blocks?.find((b) => b.kind === 'paragraph' && b.pIndex === pIndex);
   if (!block) return;
-  if (inlineTa.value !== block.text) {
-    state.docxParagraphEdits.set(pIndex, { pIndex, text: inlineTa.value });
+  const val = activeEditable ? readInlineEditableText(activeEditable) : inlineTa.value;
+  if (val !== block.text) {
+    state.docxParagraphEdits.set(pIndex, { pIndex, text: val });
   } else {
     state.docxParagraphEdits.delete(pIndex);
   }
@@ -209,11 +336,37 @@ function captureActiveDocState() {
   });
 }
 
+function getDirtyDocPaths() {
+  const dirtySet = new Set();
+  if (state.activeDoc?.path && isDirty()) {
+    dirtySet.add(state.activeDoc.path);
+  }
+  for (const [docPath, snap] of state.docStates.entries()) {
+    if (!snap) continue;
+    const hasDocxEdits =
+      (Array.isArray(snap.docxParagraphEdits) && snap.docxParagraphEdits.length > 0) ||
+      (Array.isArray(snap.docxTableEdits) && snap.docxTableEdits.length > 0);
+    if (snap.mdDirty || hasDocxEdits) {
+      dirtySet.add(docPath);
+    }
+  }
+  return dirtySet;
+}
+
+function markManualEdited(docPath, ts = Date.now()) {
+  if (!docPath) return;
+  state.manualEdits.set(docPath, ts);
+}
+
 function buildSessionSnapshot() {
   captureActiveDocState();
   const docsObj = {};
   for (const [k, v] of state.docStates.entries()) {
     docsObj[k] = v;
+  }
+  const manualEditsObj = {};
+  for (const [k, v] of state.manualEdits.entries()) {
+    if (k && Number.isFinite(v)) manualEditsObj[k] = v;
   }
   return {
     updatedAt: Date.now(),
@@ -223,6 +376,7 @@ function buildSessionSnapshot() {
     sessionPaths: [...state.sessionPaths],
     docFilter: state.docFilter,
     showRepoDocs: Boolean(state.showRepoDocs),
+    manualEdits: manualEditsObj,
     docs: docsObj,
   };
 }
@@ -322,7 +476,11 @@ function formatRelativeTime(ms) {
 }
 
 async function callStudio(tool, op, payload = {}) {
-  const res = await app.callServerTool({ name: tool, arguments: { op, payload } }, LONG_TIMEOUT);
+  const enrichedPayload =
+    state.sessionId && !Object.prototype.hasOwnProperty.call(payload, 'sessionId')
+      ? { ...payload, sessionId: state.sessionId }
+      : payload;
+  const res = await app.callServerTool({ name: tool, arguments: { op, payload: enrichedPayload } }, LONG_TIMEOUT);
   if (res.isError) {
     const errText = res.content?.find((b) => b.type === 'text')?.text || '操作失败';
     throw new Error(errText);
@@ -395,6 +553,9 @@ function setAiBusy(busy, label = '🤖 智能修改中…') {
   aiBusyPill.hidden = !busy;
   btnStashSendAll.disabled = busy || state.stash.length === 0;
   if (selBtnAi) selBtnAi.disabled = busy;
+  if (selChips) {
+    selChips.querySelectorAll('.chip').forEach((btn) => { btn.disabled = busy; });
+  }
 }
 
 function updateTopActions() {
@@ -409,9 +570,11 @@ function updateTopActions() {
     btnSaveMd.hidden = true;
     btnUndo.hidden = true;
     btnOpenLocal.hidden = true;
+    if (btnRevealLocal) btnRevealLocal.hidden = true;
     return;
   }
   btnOpenLocal.hidden = false;
+  if (btnRevealLocal) btnRevealLocal.hidden = false;
 
   if (state.activeDoc.kind === 'docx') {
     if (state.viewMode === 'word') {
@@ -430,10 +593,43 @@ function updateTopActions() {
   }
 }
 
+function syncArchiveToggleUi() {
+  if (!btnArchiveToggle) return;
+  btnArchiveToggle.classList.toggle('active', Boolean(state.smartArchive));
+  btnArchiveToggle.setAttribute('aria-pressed', state.smartArchive ? 'true' : 'false');
+  btnArchiveToggle.textContent = state.smartArchive ? '视图归档' : '全部展开';
+}
+
+function updateHistoryAlertPill() {
+  if (!btnGotoLatest) return;
+  if (!state.activeDoc || !state.docs.length) {
+    state.activeLatestPeer = null;
+    btnGotoLatest.hidden = true;
+    return;
+  }
+  const userDocs = state.docs.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
+  const org = organizeDocuments(userDocs, state.simEdges, {
+    activePath: state.activeDoc.path,
+    dirtyPaths: getDirtyDocPaths(),
+    manualEditMap: state.manualEdits,
+  });
+  if (org.activeInHistoryOf && org.activeFamilyPrimary && org.activeFamilyPrimary.path !== state.activeDoc.path) {
+    state.activeLatestPeer = org.activeFamilyPrimary;
+    btnGotoLatest.hidden = false;
+    btnGotoLatest.title = `当前正在查看历史版本，点击切换到最新版：${org.activeFamilyPrimary.name}`;
+  } else {
+    state.activeLatestPeer = null;
+    btnGotoLatest.hidden = true;
+  }
+}
+
 function syncTriggerHeader() {
   if (!state.activeDoc) {
     docKindBadge.hidden = true;
     docTriggerName.textContent = state.docs.length ? '选择文档' : '暂无文档';
+    if (docPickerBtn) docPickerBtn.title = '选择文档';
+    if (btnRevealLocal) btnRevealLocal.title = '在文件夹中打开并选中当前文档';
+    updateHistoryAlertPill();
     return;
   }
   const isDocx = state.activeDoc.kind === 'docx';
@@ -441,6 +637,9 @@ function syncTriggerHeader() {
   docKindBadge.className = `kind-badge ${isDocx ? 'docx' : 'md'}`;
   docKindBadge.textContent = isDocx ? 'DOCX' : 'MD';
   docTriggerName.textContent = state.activeDoc.name;
+  if (docPickerBtn) docPickerBtn.title = state.activeDoc.path || state.activeDoc.name;
+  if (btnRevealLocal) btnRevealLocal.title = `在文件夹中打开：${state.activeDoc.path || state.activeDoc.name}`;
+  updateHistoryAlertPill();
 }
 
 function syncEngineRail() {
@@ -494,6 +693,7 @@ async function refreshDocListOnly() {
     const res = await callStudio('studio_read', 'listDocs', {
       workingDir: reqDir,
       ...(reqSession ? { sessionId: reqSession } : {}),
+      sessionPaths: [...state.sessionPaths],
     });
     if (
       gen !== loadGeneration ||
@@ -501,10 +701,11 @@ async function refreshDocListOnly() {
       !isSameDir(reqDir, state.workingDir) ||
       (reqSession && !isSameSession(reqSession, state.sessionId))
     ) return;
-    state.docs = (Array.isArray(res.docs) ? res.docs : []).map((d) =>
-      state.sessionPaths.has(d.path) ? { ...d, inSession: true } : d
-    );
+    state.docs = Array.isArray(res.docs) ? res.docs : [];
+    state.simEdges = Array.isArray(res.simEdges) ? res.simEdges : [];
+    state.externalRoots = Array.isArray(res.externalRoots) ? res.externalRoots : [];
     if (!state.activeDoc) syncTriggerHeader();
+    else updateHistoryAlertPill();
     if (!docPopover.hidden) renderDocPickerList();
   } catch {
     // Non-fatal background refresh
@@ -512,11 +713,72 @@ async function refreshDocListOnly() {
 }
 
 function openDocPopover() {
+  if (state.smartArchive && state.activeDoc && state.docs.length > 0) {
+    const userDocs = state.docs.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
+    const org = organizeDocuments(userDocs, state.simEdges, {
+      activePath: state.activeDoc.path,
+      dirtyPaths: getDirtyDocPaths(),
+      manualEditMap: state.manualEdits,
+    });
+    if (org.activeInArchived) state.showArchivedDocs = true;
+  }
+  syncArchiveToggleUi();
   renderDocPickerList();
   docPopover.hidden = false;
   docPickerBtn.setAttribute('aria-expanded', 'true');
   docSearch.focus();
   void refreshDocListOnly();
+}
+
+if (btnAddFolder) {
+  btnAddFolder.onclick = async (e) => {
+    e.stopPropagation();
+    if (!state.workingDir) return;
+    btnAddFolder.disabled = true;
+    try {
+      const res = await callStudio('studio_write', 'pickFolder', {
+        workingDir: state.workingDir,
+      });
+      if (res?.ok && res.path) {
+        state.activeFolder = res.path;
+        await refreshDocListOnly();
+        if (!state.activeDoc) {
+          const picked = pickDefaultDoc(state.docs);
+          if (picked) await openDocument(picked.path);
+        }
+        if (!docPopover.hidden) renderDocPickerList();
+        toast(`已关联文件夹：${res.name || res.path}`);
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '无法打开文件夹选择器', 3200);
+    } finally {
+      btnAddFolder.disabled = false;
+    }
+  };
+}
+
+if (btnGotoLatest) {
+  btnGotoLatest.onclick = () => {
+    const latest = state.activeLatestPeer;
+    if (!latest || latest.path === state.activeDoc?.path) return;
+    state.sessionPaths.add(latest.path);
+    void openDocument(latest.path);
+  };
+}
+
+if (btnArchiveToggle) {
+  btnArchiveToggle.onclick = (e) => {
+    e.stopPropagation();
+    state.smartArchive = !state.smartArchive;
+    saveSmartArchive(state.smartArchive);
+    syncArchiveToggleUi();
+    renderDocPickerList();
+    toast(
+      state.smartArchive
+        ? '已开启视图归档：仅留最新版，旧版自动收进历史'
+        : '已展开全部文档（含所有历史版本）'
+    );
+  };
 }
 
 docPickerBtn.onclick = (e) => {
@@ -542,29 +804,268 @@ function setDocFilter(filter) {
 docFilters.onclick = (e) => {
   const btn = e.target.closest('.filter-pill');
   if (!btn) return;
-  setDocFilter(btn.dataset.filter || 'session');
+  setDocFilter(btn.dataset.filter || 'all');
 };
+
+function isDarkThemeActive() {
+  const cs = document.documentElement.style.colorScheme;
+  if (cs === 'dark') return true;
+  if (cs === 'light') return false;
+  return Boolean(window.matchMedia?.('(prefers-color-scheme: dark)')?.matches);
+}
+
+function parseHexRgb(color) {
+  if (typeof color !== 'string') return null;
+  const s = color.trim();
+  const m6 = s.match(/^#([0-9a-f]{6})$/i);
+  if (m6) {
+    const n = parseInt(m6[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  const m3 = s.match(/^#([0-9a-f]{3})$/i);
+  if (m3) {
+    return [
+      parseInt(m3[1][0] + m3[1][0], 16),
+      parseInt(m3[1][1] + m3[1][1], 16),
+      parseInt(m3[1][2] + m3[1][2], 16),
+    ];
+  }
+  return null;
+}
+
+function adaptWordRunColor(rawColor) {
+  if (!rawColor || typeof rawColor !== 'string') return '';
+  const rgb = parseHexRgb(rawColor);
+  if (!rgb) return rawColor;
+  const [r, g, b] = rgb;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const chroma = (max - min) / 255;
+  const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+
+  if (isDarkThemeActive()) {
+    // Neutral black / dark gray Word text (intended for white paper) should use dark-mode foreground
+    if (chroma < 0.16 && luma < 0.58) {
+      return luma >= 0.36 ? 'var(--text-1)' : '';
+    }
+    // Dark saturated accents (e.g. navy headings, dark red) -> lift luminance so they stay legible on dark canvas
+    if (luma < 0.48) {
+      const targetLuma = 0.68;
+      const t = Math.min(0.75, Math.max(0.25, (targetLuma - luma) / Math.max(0.15, 1 - luma)));
+      const lr = Math.round(r + (255 - r) * t);
+      const lg = Math.round(g + (255 - g) * t);
+      const lb = Math.round(b + (255 - b) * t);
+      return `rgb(${lr}, ${lg}, ${lb})`;
+    }
+    return rawColor;
+  }
+
+  // Light mode: avoid invisible white text on white paper
+  if (chroma < 0.12 && luma > 0.86) return '';
+  return rawColor;
+}
+
+function refreshWordRunColors() {
+  if (!docStage) return;
+  docStage.querySelectorAll('span[data-word-color]').forEach((span) => {
+    const adapted = adaptWordRunColor(span.dataset.wordColor);
+    span.style.color = adapted || '';
+  });
+}
+
+try {
+  window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener?.('change', refreshWordRunColors);
+} catch {}
+
+function renderDynamicFilterPills(userDocs) {
+  const presentKinds = new Set(userDocs.map((d) => d.kind).filter(Boolean));
+  const orderedKinds = [
+    ...DOC_KIND_ORDER.filter((k) => presentKinds.has(k)),
+    ...[...presentKinds].filter((k) => !DOC_KIND_ORDER.includes(k)).sort(),
+  ];
+
+  // Fallback to 'all' if current filter kind no longer exists
+  if (state.docFilter !== 'all' && !presentKinds.has(state.docFilter)) {
+    state.docFilter = 'all';
+  }
+
+  // Rebuild filter pills dynamically while preserving #btn-archive-toggle at the end
+  docFilters.querySelectorAll('.filter-pill').forEach((el) => el.remove());
+
+  const allBtn = document.createElement('button');
+  allBtn.type = 'button';
+  allBtn.className = `filter-pill${state.docFilter === 'all' ? ' active' : ''}`;
+  allBtn.dataset.filter = 'all';
+  allBtn.textContent = '全部';
+  docFilters.insertBefore(allBtn, btnArchiveToggle);
+
+  for (const kind of orderedKinds) {
+    const meta = getKindMeta(kind);
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = `filter-pill${state.docFilter === kind ? ' active' : ''}`;
+    pill.dataset.filter = kind;
+    pill.textContent = meta.label;
+    docFilters.insertBefore(pill, btnArchiveToggle);
+  }
+  syncArchiveToggleUi();
+}
+
+function createDocRowElement(d, opts = {}) {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = opts.isHistory ? 'doc-row doc-history-row' : 'doc-row';
+  row.setAttribute('role', 'option');
+  const isActive = state.activeDoc?.path === d.path;
+  if (isActive && !opts.wrapped) row.classList.add('active');
+
+  const kindMeta = getKindMeta(d.kind);
+  const badge = document.createElement('span');
+  badge.className = `kind-badge ${kindMeta.badgeClass}`;
+  badge.textContent = kindMeta.badge;
+
+  const main = document.createElement('div');
+  main.className = 'doc-row-main';
+  const title = document.createElement('div');
+  title.className = 'doc-row-title';
+  title.textContent = d.name;
+  main.append(title);
+
+  const tags = [];
+  if (opts.isDirty) tags.push({ text: '未保存', cls: 'dirty' });
+  else if (opts.isManualEdited) tags.push({ text: '已改', cls: 'manual' });
+  if (opts.tagLabel) tags.push({ text: opts.tagLabel, cls: opts.tagSmart ? 'smart' : '' });
+  if (d.isExternal && !opts.isHistory) tags.push({ text: '外部', cls: 'ext' });
+
+  if (tags.length > 0 || d.folder) {
+    const metaLine = document.createElement('div');
+    metaLine.className = 'doc-row-meta-line';
+    for (const t of tags) {
+      const tag = document.createElement('span');
+      tag.className = `history-tag${t.cls ? ` ${t.cls}` : ''}`;
+      tag.textContent = t.text;
+      metaLine.append(tag);
+    }
+    if (d.folder) {
+      const meta = document.createElement('div');
+      meta.className = 'doc-row-meta';
+      meta.textContent = d.folder;
+      metaLine.append(meta);
+    }
+    main.append(metaLine);
+  }
+
+  const time = document.createElement('span');
+  time.className = 'doc-row-time';
+  time.textContent = formatRelativeTime(d.mtimeMs);
+
+  row.append(badge, main, time);
+  if (isActive) {
+    const chk = document.createElement('span');
+    chk.className = 'doc-row-check';
+    chk.textContent = '✓';
+    row.append(chk);
+  }
+
+  row.onclick = () => {
+    closeDocPopover();
+    state.sessionPaths.add(d.path);
+    d.inSession = true;
+    if (state.activeDoc?.path !== d.path) void openDocument(d.path);
+  };
+  return row;
+}
+
+function createDocFamilyElement(family) {
+  const container = document.createElement('div');
+  container.className = 'doc-family';
+
+  const primary = family.primary;
+  const isPrimaryActive = state.activeDoc?.path === primary.path;
+  const hasHistory = family.history.length > 0;
+  const activeInHistory = family.history.some((h) => h.doc.path === state.activeDoc?.path);
+  const isExpanded = hasHistory && (state.expandedFamilies.has(family.id) || activeInHistory);
+
+  const primaryRowOpts = {
+    isDirty: Boolean(family.isDirty),
+    isManualEdited: Boolean(family.manualEditedAt > 0),
+  };
+
+  if (!hasHistory) {
+    container.append(createDocRowElement(primary, primaryRowOpts));
+    return container;
+  }
+
+  const wrap = document.createElement('div');
+  wrap.className = 'doc-row-wrap';
+  if (isPrimaryActive) wrap.classList.add('active');
+
+  wrap.append(createDocRowElement(primary, { ...primaryRowOpts, wrapped: true }));
+
+  const histBtn = document.createElement('button');
+  histBtn.type = 'button';
+  histBtn.className = `history-pill${isExpanded ? ' expanded' : ''}`;
+  histBtn.textContent = `历史 ${family.history.length} ${isExpanded ? '▴' : '▾'}`;
+  histBtn.title = isExpanded ? '收起历史版本' : `查看 ${family.history.length} 个历史版本`;
+  histBtn.onclick = (e) => {
+    e.stopPropagation();
+    if (state.expandedFamilies.has(family.id)) {
+      state.expandedFamilies.delete(family.id);
+    } else {
+      state.expandedFamilies.add(family.id);
+    }
+    renderDocPickerList();
+  };
+  wrap.append(histBtn);
+  container.append(wrap);
+
+  if (isExpanded) {
+    const histList = document.createElement('div');
+    histList.className = 'doc-history-list';
+    for (const h of family.history) {
+      const isSmart = h.relation.code === 'content-similar' || h.relation.code === 'content-chain';
+      histList.append(
+        createDocRowElement(h.doc, {
+          isHistory: true,
+          tagLabel: h.relation.label,
+          tagSmart: isSmart,
+        })
+      );
+    }
+    container.append(histList);
+  }
+
+  return container;
+}
+
+function appendGroupHeader(label, count) {
+  const header = document.createElement('div');
+  header.className = 'doc-group-label';
+  const titleSpan = document.createElement('span');
+  titleSpan.textContent = label;
+  const countSpan = document.createElement('span');
+  countSpan.textContent = `${count}`;
+  header.append(titleSpan, countSpan);
+  docListEl.append(header);
+}
 
 function renderDocPickerList() {
   const q = state.docQuery;
   const userWorkspaceDocs = state.docs.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
-  const otherWorkspaceCount = userWorkspaceDocs.filter((d) => !d.inSession).length;
   const repoDocsAll = state.docs.filter((d) => d.isRepoDoc && !state.sessionPaths.has(d.path));
+  const dirtyPaths = getDirtyDocPaths();
 
-  // Keep pill active state aligned with state.docFilter
-  filterSessionBtn.hidden = false;
-  docFilters.querySelectorAll('.filter-pill').forEach((el) => {
-    el.classList.toggle('active', el.dataset.filter === state.docFilter);
-  });
+  renderDynamicFilterPills(userWorkspaceDocs);
 
-  // Filter matching query + active tab
+  // Filter matching query + active dynamic kind tab
   const matchesQuery = (d) =>
-    !q || d.name.toLowerCase().includes(q) || d.path.toLowerCase().includes(q);
+    !q ||
+    d.name.toLowerCase().includes(q) ||
+    d.path.toLowerCase().includes(q) ||
+    (d.docTitle && d.docTitle.toLowerCase().includes(q));
   const matchesTab = (d) => {
-    if (state.docFilter === 'session') return Boolean(d.inSession);
-    if (state.docFilter === 'docx') return d.kind === 'docx';
-    if (state.docFilter === 'md') return d.kind === 'markdown';
-    return true;
+    if (state.docFilter === 'all') return true;
+    return d.kind === state.docFilter;
   };
 
   // When searching by keyword, include repo docs automatically so search always finds what you type
@@ -576,124 +1077,137 @@ function renderDocPickerList() {
       (includeRepo || !d.isRepoDoc || state.sessionPaths.has(d.path))
   );
 
-  // Every group preserves strict newest-first order (state.docs is already sorted by mtimeMs desc)
-  const groups = [];
-  if (state.docFilter === 'session') {
-    const wordDocs = visible.filter((d) => d.kind === 'docx');
-    const mdDocs = visible.filter((d) => d.kind === 'markdown' && (!d.isRepoDoc || state.sessionPaths.has(d.path)));
-    const repoDocs = visible.filter((d) => d.isRepoDoc && !state.sessionPaths.has(d.path));
-
-    if (wordDocs.length) groups.push({ label: 'Word 文档', items: wordDocs });
-    if (mdDocs.length) groups.push({ label: 'Markdown 文稿', items: mdDocs });
-    if (repoDocs.length) groups.push({ label: '工程 / 代码仓文档', items: repoDocs });
-  } else if (state.docFilter === 'all') {
-    const sessionDocs = visible.filter((d) => d.inSession);
-    const sessionSet = new Set(sessionDocs.map((d) => d.path));
-    const wordDocs = visible.filter((d) => !sessionSet.has(d.path) && d.kind === 'docx');
-    const mdDocs = visible.filter((d) => !sessionSet.has(d.path) && d.kind === 'markdown' && !d.isRepoDoc);
-    const repoDocs = visible.filter((d) => !sessionSet.has(d.path) && d.isRepoDoc);
-
-    if (sessionDocs.length) groups.push({ label: '💬 本对话相关', items: sessionDocs });
-    if (wordDocs.length) groups.push({ label: 'Word 文档', items: wordDocs });
-    if (mdDocs.length) groups.push({ label: 'Markdown 文稿', items: mdDocs });
-    if (repoDocs.length) groups.push({ label: '工程 / 代码仓文档', items: repoDocs });
-  } else {
-    const labelMap = {
-      docx: 'Word 文档（按最新排序）',
-      md: 'Markdown 文稿（按最新排序）',
-    };
-    if (visible.length) groups.push({ label: labelMap[state.docFilter] || '文档列表', items: visible });
-  }
-
   docListEl.replaceChildren();
-  if (groups.length === 0) {
+
+  if (visible.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'doc-empty-hint';
     const msg = document.createElement('div');
     if (q) {
       msg.textContent = `未找到包含「${docSearch.value.trim()}」的文档`;
-    } else if (state.docFilter === 'session') {
-      msg.textContent = '当前会话暂未涉及文档';
     } else {
-      msg.textContent = '当前分类暂无文档';
+      msg.textContent = '当前目录下暂无可读文档，可直接把文档拖进来或点「+ 文件夹」关联';
     }
     empty.append(msg);
-
-    if (state.docFilter === 'session' && state.docs.length > 0) {
-      const action = document.createElement('button');
-      action.type = 'button';
-      action.className = 'doc-empty-action';
-      action.textContent = q
-        ? '在工作区全部文档中搜索'
-        : `查看工作区全部文档（${userWorkspaceDocs.length || state.docs.length}）`;
-      action.onclick = () => setDocFilter('all');
-      empty.append(action);
-    }
     docListEl.append(empty);
-  } else {
-    for (const g of groups) {
-      const header = document.createElement('div');
-      header.className = 'doc-group-label';
-      const titleSpan = document.createElement('span');
-      titleSpan.textContent = g.label;
-      const countSpan = document.createElement('span');
-      countSpan.textContent = `${g.items.length}`;
-      header.append(titleSpan, countSpan);
-      docListEl.append(header);
+  } else if (state.smartArchive && !q) {
+    const userVisible = visible.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
+    const repoVisible = visible.filter((d) => d.isRepoDoc && !state.sessionPaths.has(d.path));
 
-      for (const d of g.items) {
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'doc-row';
-        row.setAttribute('role', 'option');
-        const isActive = state.activeDoc?.path === d.path;
-        if (isActive) row.classList.add('active');
+    if (userVisible.length > 0) {
+      const org = organizeDocuments(userVisible, state.simEdges, {
+        activePath: state.activeDoc?.path,
+        dirtyPaths,
+        manualEditMap: state.manualEdits,
+      });
 
-        const badge = document.createElement('span');
-        badge.className = `kind-badge ${d.kind === 'docx' ? 'docx' : 'md'}`;
-        badge.textContent = d.kind === 'docx' ? 'DOCX' : 'MD';
-
-        const main = document.createElement('div');
-        main.className = 'doc-row-main';
-        const title = document.createElement('div');
-        title.className = 'doc-row-title';
-        title.textContent = d.name;
-        main.append(title);
-        if (d.folder) {
-          const meta = document.createElement('div');
-          meta.className = 'doc-row-meta';
-          meta.textContent = d.folder;
-          main.append(meta);
+      if (org.current.length > 0) {
+        for (const fam of org.current) {
+          docListEl.append(createDocFamilyElement(fam));
         }
+      }
 
-        const time = document.createElement('span');
-        time.className = 'doc-row-time';
-        time.textContent = formatRelativeTime(d.mtimeMs);
+      if (org.archived.length > 0) {
+        const section = document.createElement('div');
+        section.className = 'archive-section';
 
-        row.append(badge, main, time);
-        if (isActive) {
-          const chk = document.createElement('span');
-          chk.className = 'doc-row-check';
-          chk.textContent = '✓';
-          row.append(chk);
-        }
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'archive-section-toggle';
+        const expanded = Boolean(state.showArchivedDocs);
+        toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
 
-        row.onclick = () => {
-          closeDocPopover();
-          state.sessionPaths.add(d.path);
-          d.inSession = true;
-          if (state.activeDoc?.path !== d.path) void openDocument(d.path);
+        const left = document.createElement('span');
+        left.className = 'archive-section-left';
+        left.textContent = `${expanded ? '▾' : '▸'} 历史 / 老文档`;
+
+        const right = document.createElement('span');
+        right.className = 'archive-section-count';
+        right.textContent = `${org.archivedDocCount} 篇`;
+
+        toggle.append(left, right);
+        toggle.onclick = (e) => {
+          e.stopPropagation();
+          state.showArchivedDocs = !state.showArchivedDocs;
+          renderDocPickerList();
         };
-        docListEl.append(row);
+        section.append(toggle);
+
+        if (expanded) {
+          const body = document.createElement('div');
+          body.className = 'archive-section-body';
+          for (const fam of org.archived) {
+            body.append(createDocFamilyElement(fam));
+          }
+          section.append(body);
+        }
+        docListEl.append(section);
+      }
+    }
+
+    if (repoVisible.length > 0) {
+      appendGroupHeader('工程 / 代码仓文档', repoVisible.length);
+      for (const d of repoVisible) {
+        docListEl.append(createDocRowElement(d));
+      }
+    }
+  } else {
+    // Full flat view (when user toggles archive off or searches by keyword)
+    const historyTagByPath = new Map();
+    if (userWorkspaceDocs.length > 0) {
+      const fullOrg = organizeDocuments(userWorkspaceDocs, state.simEdges, {
+        activePath: state.activeDoc?.path,
+        dirtyPaths,
+        manualEditMap: state.manualEdits,
+      });
+      for (const fam of [...fullOrg.current, ...fullOrg.archived]) {
+        for (const h of fam.history) {
+          historyTagByPath.set(h.doc.path, h.relation.label);
+        }
+      }
+      for (const fam of fullOrg.archived) {
+        if (!historyTagByPath.has(fam.primary.path)) {
+          historyTagByPath.set(fam.primary.path, '老文档');
+        }
+      }
+    }
+
+    const groups = [];
+    if (state.docFilter === 'all') {
+      const userDocs = visible.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
+      const repoDocs = visible.filter((d) => d.isRepoDoc && !state.sessionPaths.has(d.path));
+      const presentKinds = [...new Set(userDocs.map((d) => d.kind))];
+      const orderedKinds = [
+        ...DOC_KIND_ORDER.filter((k) => presentKinds.includes(k)),
+        ...presentKinds.filter((k) => !DOC_KIND_ORDER.includes(k)).sort(),
+      ];
+      for (const kind of orderedKinds) {
+        const items = userDocs.filter((d) => d.kind === kind);
+        if (items.length) groups.push({ label: getKindMeta(kind).groupLabel, items });
+      }
+      if (repoDocs.length) groups.push({ label: '工程 / 代码仓文档', items: repoDocs });
+    } else {
+      if (visible.length) {
+        groups.push({ label: `${getKindMeta(state.docFilter).groupLabel}（按最新排序）`, items: visible });
+      }
+    }
+
+    for (const g of groups) {
+      appendGroupHeader(g.label, g.items.length);
+      for (const d of g.items) {
+        const tag = historyTagByPath.get(d.path) || '';
+        docListEl.append(
+          createDocRowElement(d, {
+            tagLabel: tag,
+            isDirty: dirtyPaths.has(d.path),
+            isManualEdited: (state.manualEdits.get(d.path) || 0) > 0,
+          })
+        );
       }
     }
   }
 
-  if (state.docFilter === 'session' && !q && groups.length > 0 && otherWorkspaceCount > 0) {
-    docRepoFooter.hidden = false;
-    btnToggleRepo.textContent = `查看工作区其他文档（+${otherWorkspaceCount}）`;
-    btnToggleRepo.onclick = () => setDocFilter('all');
-  } else if (repoDocsAll.length > 0 && !q && state.docFilter !== 'docx' && state.docFilter !== 'session') {
+  if (repoDocsAll.length > 0 && !q && state.docFilter !== 'docx') {
     docRepoFooter.hidden = false;
     btnToggleRepo.textContent = state.showRepoDocs
       ? `收起工程 / 代码仓文档（${repoDocsAll.length}）`
@@ -750,7 +1264,7 @@ function renderWordMode() {
   dot.className = 'eyebrow-dot';
   left.append(dot, document.createTextNode('保持 Word 原排版'));
   const right = document.createElement('span');
-  right.textContent = '划词即改 · 双击段落可手动编辑';
+  right.textContent = '划词即改 · 双击段落原地直改';
   eyebrow.append(left, right);
   paper.append(eyebrow);
 
@@ -783,6 +1297,8 @@ function renderWordMode() {
       }
 
       const contentWrap = document.createElement('div');
+      contentWrap.className = 'word-block-content';
+      contentWrap.dataset.pIndex = String(block.pIndex);
       if (edit) {
         contentWrap.textContent = edit.text;
       } else if (block.runs?.length) {
@@ -793,7 +1309,12 @@ function renderWordMode() {
           if (st.bold || block.styleBold) span.style.fontWeight = '700';
           if (st.italic) span.style.fontStyle = 'italic';
           if (st.underline) span.style.textDecoration = 'underline';
-          if (st.color || block.styleColor) span.style.color = st.color || block.styleColor;
+          const rawColor = st.color || block.styleColor;
+          if (rawColor) {
+            span.dataset.wordColor = rawColor;
+            const adapted = adaptWordRunColor(rawColor);
+            if (adapted) span.style.color = adapted;
+          }
           contentWrap.append(span);
         }
       } else {
@@ -801,50 +1322,118 @@ function renderWordMode() {
       }
       el.append(contentWrap);
 
-      el.addEventListener('dblclick', () => {
+      el.addEventListener('dblclick', (dblEvent) => {
         if (el.classList.contains('editing')) return;
+        hidePopover();
         el.classList.add('editing');
-        const initialValue = edit ? edit.text : block.text;
-        const ta = document.createElement('textarea');
-        ta.className = 'inline-editor';
-        ta.dataset.pIndex = String(block.pIndex);
-        ta.value = initialValue;
-        ta.rows = Math.max(2, Math.min(8, ta.value.split('\n').length + 1));
+        const currentEdit = state.docxParagraphEdits.get(block.pIndex);
+        const initialValue = currentEdit ? currentEdit.text : (block.text ?? '');
+        contentWrap.dataset.hadTrailingNewline = initialValue.endsWith('\n') ? '1' : '0';
+        try {
+          contentWrap.contentEditable = 'plaintext-only';
+        } catch {
+          contentWrap.contentEditable = 'true';
+        }
+        if (contentWrap.contentEditable !== 'plaintext-only') {
+          contentWrap.contentEditable = 'true';
+        }
+        contentWrap.spellcheck = false;
 
-        let committed = false;
+        let finished = false;
         const applyDraftValue = (val) => {
           if (val !== block.text) {
             state.docxParagraphEdits.set(block.pIndex, { pIndex: block.pIndex, text: val });
+            el.classList.add('dirty');
           } else {
             state.docxParagraphEdits.delete(block.pIndex);
+            el.classList.remove('dirty');
           }
           updateTopActions();
         };
 
-        ta.addEventListener('input', () => {
-          applyDraftValue(ta.value);
+        const cleanup = () => {
+          contentWrap.removeEventListener('input', onInput);
+          contentWrap.removeEventListener('blur', onBlur);
+          contentWrap.removeEventListener('keydown', onKeydown);
+          contentWrap.removeEventListener('paste', onPaste);
+          contentWrap.contentEditable = 'false';
+          el.classList.remove('editing');
+        };
+
+        const onInput = () => {
+          applyDraftValue(readInlineEditableText(contentWrap));
           schedulePersistSessionState(false);
-        });
+        };
+
+        const onPaste = (ev) => {
+          ev.preventDefault();
+          const plain = ev.clipboardData?.getData('text/plain') ?? '';
+          if (!plain) return;
+          if (typeof document.execCommand === 'function') {
+            document.execCommand('insertText', false, plain);
+          } else {
+            const sel = window.getSelection();
+            if (sel && sel.rangeCount) {
+              const range = sel.getRangeAt(0);
+              range.deleteContents();
+              const tn = document.createTextNode(plain);
+              range.insertNode(tn);
+              range.setStartAfter(tn);
+              range.collapse(true);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          }
+          onInput();
+        };
 
         const commit = () => {
-          if (committed) return;
-          committed = true;
-          applyDraftValue(ta.value);
+          if (finished) return;
+          finished = true;
+          const nextValue = readInlineEditableText(contentWrap);
+          const changed = nextValue !== initialValue;
+          cleanup();
+          applyDraftValue(nextValue);
+          if (changed) {
+            schedulePersistSessionState(true);
+            if (canAutoSaveActiveDoc()) {
+              void saveCurrent({ auto: true });
+            }
+          }
+        };
+
+        const cancel = () => {
+          if (finished) return;
+          finished = true;
+          const savedScroll = docScroll ? docScroll.scrollTop : 0;
+          cleanup();
+          applyDraftValue(initialValue);
           schedulePersistSessionState(true);
           renderActiveDocument();
+          if (docScroll) docScroll.scrollTop = savedScroll;
         };
-        ta.addEventListener('blur', commit);
-        ta.addEventListener('keydown', (e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); commit(); }
-          if (e.key === 'Escape') {
-            committed = true;
-            applyDraftValue(initialValue);
-            schedulePersistSessionState(true);
-            renderActiveDocument();
+
+        const onBlur = () => commit();
+
+        const onKeydown = (e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+            e.preventDefault();
+            commit();
+            return;
           }
-        });
-        contentWrap.replaceChildren(ta);
-        ta.focus();
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            cancel();
+          }
+        };
+
+        contentWrap.addEventListener('input', onInput);
+        contentWrap.addEventListener('blur', onBlur);
+        contentWrap.addEventListener('keydown', onKeydown);
+        contentWrap.addEventListener('paste', onPaste);
+
+        placeCaretAtPoint(contentWrap, dblEvent.clientX, dblEvent.clientY);
       });
 
       paper.append(el);
@@ -869,8 +1458,9 @@ function renderWordMode() {
           const ta = document.createElement('textarea');
           ta.className = 'cell-input';
           ta.value = cEdit ? cEdit.text : cell.text;
-          ta.rows = Math.max(1, ta.value.split('\n').length);
+          ta.rows = 1;
           ta.addEventListener('input', () => {
+            autoSizeTextarea(ta, 0);
             if (ta.value !== cell.text) {
               state.docxTableEdits.set(key, {
                 tIndex: block.tIndex,
@@ -885,6 +1475,14 @@ function renderWordMode() {
             }
             updateTopActions();
             schedulePersistSessionState(false);
+            if (canAutoSaveActiveDoc()) {
+              scheduleAutoSave(900, { skipReload: true });
+            }
+          });
+          ta.addEventListener('blur', () => {
+            if (state.docxTableEdits.size > 0 && canAutoSaveActiveDoc()) {
+              flushAutoSave({ skipReload: true });
+            }
           });
           ta.addEventListener('mouseup', () => {
             if (ta.selectionStart !== ta.selectionEnd) {
@@ -912,6 +1510,9 @@ function renderWordMode() {
 
   docStage.replaceChildren(paper);
   state.flashPIndices.clear();
+  autoSizeAllEditorsInStage();
+  renderStashMarksInDoc();
+  requestAnimationFrame(() => autoSizeAllEditorsInStage());
 }
 
 function renderMarkdownMode() {
@@ -946,10 +1547,19 @@ function renderMarkdownMode() {
     ta.value = state.mdDraft;
     ta.spellcheck = false;
     ta.addEventListener('input', () => {
+      autoSizeTextarea(ta, 480);
       state.mdDraft = ta.value;
       state.mdDirty = true;
       updateTopActions();
       schedulePersistSessionState(false);
+      if (canAutoSaveActiveDoc()) {
+        scheduleAutoSave(800);
+      }
+    });
+    ta.addEventListener('blur', () => {
+      if (state.mdDirty && canAutoSaveActiveDoc()) {
+        flushAutoSave();
+      }
     });
     ta.addEventListener('mouseup', () => {
       if (ta.selectionStart !== ta.selectionEnd) {
@@ -973,6 +1583,9 @@ function renderMarkdownMode() {
   }
 
   docStage.replaceChildren(paper);
+  autoSizeAllEditorsInStage();
+  renderStashMarksInDoc();
+  requestAnimationFrame(() => autoSizeAllEditorsInStage());
 }
 
 function renderActiveDocument() {
@@ -1126,6 +1739,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       }
 
       state.canUndoDisk = Boolean(patchRes.canUndo);
+      markManualEdited(targetPath);
       state.flashPIndices = touchedP;
       await openDocument(targetPath, 'word', savedScroll, gen, { isReloadAfterMutation: true });
       if (isStale()) return false;
@@ -1173,8 +1787,10 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       state.mdDirty = false;
       state.canUndoDisk = Boolean(saveRes.canUndo);
       if (saveRes.mtimeMs) state.activeDoc.mtimeMs = saveRes.mtimeMs;
+      markManualEdited(targetPath);
     } else {
       state.mdDirty = true;
+      markManualEdited(targetPath);
     }
 
     renderActiveDocument();
@@ -1264,7 +1880,187 @@ btnUndo.onclick = async () => {
   }
 };
 
-// Right-rail Stash UI
+// Right-rail Stash UI + Persistent Multi-Selection Document Highlights (#1, #2, #3...)
+let stashPulseTimer = null;
+
+function clearStashMarks() {
+  if (!docStage) return;
+  const marks = docStage.querySelectorAll('mark.stash-sel-mark');
+  if (!marks.length) return;
+  const parents = new Set();
+  for (const mark of marks) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    parents.add(parent);
+    while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+    parent.removeChild(mark);
+  }
+  for (const parent of parents) {
+    if (parent.isConnected) parent.normalize();
+  }
+}
+
+function collectTextNodes(container) {
+  const nodes = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+      const tag = node.parentElement?.tagName;
+      if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SCRIPT' || tag === 'STYLE') {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let n;
+  while ((n = walker.nextNode())) nodes.push(n);
+  return nodes;
+}
+
+function findBestTextSpan(fullText, needle, preferredOffset = -1) {
+  if (!fullText || !needle) return null;
+  if (
+    preferredOffset >= 0 &&
+    preferredOffset + needle.length <= fullText.length &&
+    fullText.slice(preferredOffset, preferredOffset + needle.length) === needle
+  ) {
+    return { start: preferredOffset, end: preferredOffset + needle.length };
+  }
+
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  let from = 0;
+  while (true) {
+    const idx = fullText.indexOf(needle, from);
+    if (idx < 0) break;
+    if (preferredOffset < 0) {
+      bestIdx = idx;
+      break;
+    }
+    const dist = Math.abs(idx - preferredOffset);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = idx;
+    }
+    from = idx + 1;
+  }
+  if (bestIdx >= 0) {
+    return { start: bestIdx, end: bestIdx + needle.length };
+  }
+
+  // Fallback: whitespace-tolerant match
+  const parts = needle.trim().split(/\s+/).filter(Boolean).map(escapeRegex);
+  if (parts.length > 0 && needle.length <= 400) {
+    try {
+      const re = new RegExp(parts.join('\\s+'));
+      const m = re.exec(fullText);
+      if (m) return { start: m.index, end: m.index + m[0].length };
+    } catch {}
+  }
+  return null;
+}
+
+function wrapTextRangeAsStashMark(container, startAbs, endAbs, stashId, stashNum) {
+  const textNodes = collectTextNodes(container);
+  let pos = 0;
+  const segments = [];
+  for (const tn of textNodes) {
+    const len = tn.nodeValue.length;
+    const nodeStart = pos;
+    const nodeEnd = pos + len;
+    pos = nodeEnd;
+    if (nodeEnd <= startAbs || nodeStart >= endAbs) continue;
+    const localStart = Math.max(0, startAbs - nodeStart);
+    const localEnd = Math.min(len, endAbs - nodeStart);
+    if (localEnd > localStart) {
+      segments.push({ node: tn, localStart, localEnd });
+    }
+  }
+
+  let isFirst = true;
+  for (const seg of segments) {
+    let targetNode = seg.node;
+    if (seg.localEnd < targetNode.nodeValue.length) targetNode.splitText(seg.localEnd);
+    if (seg.localStart > 0) targetNode = targetNode.splitText(seg.localStart);
+    if (!targetNode.nodeValue || !targetNode.parentNode) continue;
+
+    const mark = document.createElement('mark');
+    mark.className = isFirst ? 'stash-sel-mark stash-sel-head' : 'stash-sel-mark';
+    mark.dataset.stashId = stashId;
+    mark.dataset.stashNum = String(stashNum);
+    mark.title = `待改 #${stashNum}（点击在右侧定位）`;
+    targetNode.parentNode.insertBefore(mark, targetNode);
+    mark.appendChild(targetNode);
+    isFirst = false;
+  }
+}
+
+function resolveStashContainer(item) {
+  if (!docStage || !item) return null;
+  if (state.viewMode === 'word' && state.activeDoc?.kind === 'docx') {
+    if (item.target?.kind === 'docx-p' && Number.isInteger(item.target.pIndex)) {
+      const blockEl = docStage.querySelector(`.word-block[data-p-index="${item.target.pIndex}"]`);
+      if (blockEl && !blockEl.classList.contains('editing')) return blockEl;
+    }
+    return null;
+  }
+  if (state.mdSub === 'read') {
+    if (item.location) {
+      const blocks = docStage.querySelectorAll('.md-article [data-loc]');
+      for (const b of blocks) {
+        if (b.dataset.loc === item.location) return b;
+      }
+    }
+    return docStage.querySelector('.md-article');
+  }
+  return null;
+}
+
+function renderStashMarksInDoc() {
+  clearStashMarks();
+  if (!docStage || !state.stash.length || !state.activeDoc) return;
+  if (state.viewMode === 'md' && state.mdSub === 'source') return;
+
+  state.stash.forEach((item, idx) => {
+    const container = resolveStashContainer(item);
+    if (!container) return;
+    const textNodes = collectTextNodes(container);
+    if (!textNodes.length) return;
+    const fullText = textNodes.map((n) => n.nodeValue).join('');
+    const span = findBestTextSpan(fullText, item.text, Number.isInteger(item.charOffset) ? item.charOffset : -1);
+    if (!span) return;
+    wrapTextRangeAsStashMark(container, span.start, span.end, item.id, idx + 1);
+  });
+}
+
+function focusStashCard(stashId) {
+  if (!stashList || !stashId) return;
+  const cards = stashList.querySelectorAll('.stash-item');
+  for (const c of cards) {
+    c.classList.remove('stash-focused');
+    if (c.dataset.stashId === stashId) {
+      c.classList.add('stash-focused');
+      c.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const input = c.querySelector('.text-input');
+      if (input) input.focus({ preventScroll: true });
+      setTimeout(() => c.classList.remove('stash-focused'), 1800);
+    }
+  }
+}
+
+function scrollToStashMark(stashId) {
+  if (!docStage || !stashId) return;
+  const marks = [...docStage.querySelectorAll('mark.stash-sel-mark')].filter((m) => m.dataset.stashId === stashId);
+  if (!marks.length) return;
+  marks[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+  clearTimeout(stashPulseTimer);
+  docStage.querySelectorAll('mark.stash-sel-mark.stash-pulse').forEach((m) => m.classList.remove('stash-pulse'));
+  marks.forEach((m) => m.classList.add('stash-pulse'));
+  stashPulseTimer = setTimeout(() => {
+    marks.forEach((m) => m.classList.remove('stash-pulse'));
+  }, 1400);
+}
+
 function renderStash() {
   const n = state.stash.length;
   railStashCount.textContent = String(n);
@@ -1279,11 +2075,15 @@ function renderStash() {
   state.stash.forEach((item, idx) => {
     const card = document.createElement('div');
     card.className = 'stash-item';
+    card.dataset.stashId = item.id;
 
     const head = document.createElement('div');
     head.className = 'stash-item-head';
     const meta = document.createElement('span');
     meta.textContent = `#${idx + 1} · ${item.location || state.activeDoc?.name || ''}`;
+    meta.style.cursor = 'pointer';
+    meta.title = '点击在正文中定位此划词';
+    meta.onclick = () => scrollToStashMark(item.id);
     const rm = document.createElement('button');
     rm.type = 'button';
     rm.className = 'link-btn';
@@ -1298,24 +2098,33 @@ function renderStash() {
     const quote = document.createElement('div');
     quote.className = 'stash-item-quote';
     quote.textContent = item.text;
+    quote.title = '点击在正文中定位此划词';
+    quote.onclick = () => scrollToStashMark(item.id);
 
-    const noteInput = document.createElement('input');
-    noteInput.className = 'text-input';
-    noteInput.type = 'text';
+    const noteInput = document.createElement('textarea');
+    noteInput.className = 'text-input auto-grow-input';
+    noteInput.rows = 1;
     noteInput.placeholder = '填写修改要求（可选）…';
     noteInput.value = item.note || '';
     noteInput.addEventListener('input', () => {
       item.note = noteInput.value;
+      autoGrowNoteTextarea(noteInput, 120);
       schedulePersistSessionState(false);
     });
 
     card.append(head, quote, noteInput);
     stashList.append(card);
+    autoGrowNoteTextarea(noteInput, 120);
   });
 
   if (n > 0) {
-    stashList.scrollTop = stashList.scrollHeight;
+    requestAnimationFrame(() => {
+      stashList.querySelectorAll('textarea.auto-grow-input').forEach((ta) => autoGrowNoteTextarea(ta, 120));
+      autoGrowNoteTextarea(stashGlobalNote, 120);
+      stashList.scrollTop = stashList.scrollHeight;
+    });
   }
+  renderStashMarksInDoc();
 }
 
 function buildBatchPrompt() {
@@ -1361,6 +2170,21 @@ async function insertIntoDraft(text) {
 }
 
 // Floating Selection Popover + Persistent Amber Highlighter Marks
+function triggerPendingSelectionAiEdit(note) {
+  if (!state.pendingSelection || state.aiBusy) return;
+  const sel = state.pendingSelection;
+  hidePopover();
+  window.getSelection()?.removeAllRanges();
+  void runInlineAiEdits([{
+    id: `single-${Date.now()}`,
+    text: sel.text,
+    location: sel.location,
+    context: sel.context,
+    target: sel.target,
+    note: String(note || '').trim(),
+  }]);
+}
+
 function initChips() {
   selChips.replaceChildren();
   for (const label of QUICK_CHIPS) {
@@ -1368,10 +2192,8 @@ function initChips() {
     chip.type = 'button';
     chip.className = 'chip';
     chip.textContent = label;
-    chip.onclick = () => {
-      selNoteInput.value = label;
-      selNoteInput.focus();
-    };
+    chip.title = `点击直接按「${label}」原地修改`;
+    chip.onclick = () => triggerPendingSelectionAiEdit(label);
     selChips.append(chip);
   }
 }
@@ -1428,12 +2250,58 @@ function applySelectionMarks(range) {
   }
 }
 
+let popoverAnchor = null;
+
+function autoGrowNoteTextarea(ta, maxH = 180) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  const cs = window.getComputedStyle(ta);
+  const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  const fullH = ta.scrollHeight + borderY;
+  const nextH = Math.min(fullH, maxH);
+  ta.style.height = `${nextH}px`;
+  ta.style.overflowY = fullH > maxH ? 'auto' : 'hidden';
+}
+
+function getSelNoteMaxHeight() {
+  const DEFAULT_MAX = 200;
+  const MIN_MAX = 84;
+  if (!popoverAnchor || selPopover.hidden) return DEFAULT_MAX;
+  const chromeH = Math.max(88, selPopover.offsetHeight - selNoteInput.offsetHeight);
+  if (popoverAnchor.placement === 'above') {
+    const availAbove = Math.floor(popoverAnchor.topY - 10 - 54 - chromeH);
+    if (availAbove >= MIN_MAX) return Math.min(DEFAULT_MAX, availAbove);
+  } else {
+    const availBelow = Math.floor(window.innerHeight - 10 - (popoverAnchor.bottomY + 10) - chromeH);
+    if (availBelow >= MIN_MAX) return Math.min(DEFAULT_MAX, availBelow);
+  }
+  return Math.max(MIN_MAX, Math.min(DEFAULT_MAX, Math.floor(window.innerHeight - 54 - 20 - chromeH)));
+}
+
+function repositionSelectionPopover() {
+  if (!popoverAnchor || selPopover.hidden) return;
+  const popW = selPopover.offsetWidth || 380;
+  const popH = selPopover.offsetHeight || 132;
+  const left = Math.max(10, Math.min(window.innerWidth - popW - 10, popoverAnchor.cx - popW / 2));
+
+  let top;
+  if (popoverAnchor.placement === 'above') {
+    // Keep bottom edge anchored right above the selected text so the popover expands upwards
+    top = Math.max(54, popoverAnchor.topY - popH - 10);
+  } else {
+    top = Math.max(54, Math.min(window.innerHeight - popH - 10, popoverAnchor.bottomY + 10));
+  }
+  selPopover.style.left = `${left}px`;
+  selPopover.style.top = `${top}px`;
+}
+
 function hidePopover() {
   clearSelectionMarks();
   selPopover.hidden = true;
-  selPreview.hidden = true;
-  selPreview.textContent = '';
+  popoverAnchor = null;
   state.pendingSelection = null;
+  selNoteInput.value = '';
+  autoGrowNoteTextarea(selNoteInput, 200);
 }
 
 function showSelectionPopover(cx, topY, bottomY, selectionInfo, domRange = null) {
@@ -1441,44 +2309,40 @@ function showSelectionPopover(cx, topY, bottomY, selectionInfo, domRange = null)
   else clearSelectionMarks();
   state.pendingSelection = selectionInfo;
   selNoteInput.value = '';
-  const previewText = String(selectionInfo.text || '').replace(/\s+/g, ' ').trim();
-  if (previewText) {
-    selPreview.textContent = `已选：${previewText}`;
-    selPreview.hidden = false;
-  } else {
-    selPreview.hidden = true;
-  }
   selPopover.hidden = false;
+  autoGrowNoteTextarea(selNoteInput, 200);
 
-  const popW = selPopover.offsetWidth || 352;
-  const popH = selPopover.offsetHeight || 176;
-  const left = Math.max(10, Math.min(window.innerWidth - popW - 10, cx - popW / 2));
-
-  let top = topY - popH - 10;
-  if (top < 54) {
-    top = Math.min(window.innerHeight - popH - 10, bottomY + 10);
-  }
-  selPopover.style.left = `${left}px`;
-  selPopover.style.top = `${Math.max(54, top)}px`;
+  const popH = selPopover.offsetHeight || 136;
+  const placement = (topY - popH - 10 >= 54) ? 'above' : 'below';
+  popoverAnchor = { cx, topY, bottomY, placement };
+  repositionSelectionPopover();
 }
+
+selNoteInput.addEventListener('input', () => {
+  autoGrowNoteTextarea(selNoteInput, getSelNoteMaxHeight());
+  repositionSelectionPopover();
+});
+
+selNoteInput.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    selForm.requestSubmit();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (!selPopover.hidden && popoverAnchor) {
+    autoGrowNoteTextarea(selNoteInput, getSelNoteMaxHeight());
+    repositionSelectionPopover();
+  }
+});
 
 selCancelBtn.onclick = hidePopover;
 
-selForm.onsubmit = async (e) => {
+selForm.onsubmit = (e) => {
   e.preventDefault();
-  if (!state.pendingSelection || state.aiBusy) return;
-  const sel = state.pendingSelection;
-  const note = selNoteInput.value.trim();
-  hidePopover();
-  window.getSelection()?.removeAllRanges();
-  await runInlineAiEdits([{
-    id: `single-${Date.now()}`,
-    text: sel.text,
-    location: sel.location,
-    context: sel.context,
-    target: sel.target,
-    note,
-  }]);
+  triggerPendingSelectionAiEdit(selNoteInput.value);
 };
 
 selBtnStash.onclick = () => {
@@ -1494,17 +2358,43 @@ selBtnStash.onclick = () => {
     context: sel.context,
     target: sel.target,
     note,
+    charOffset: Number.isInteger(sel.charOffset) ? sel.charOffset : -1,
   });
   renderStash();
   schedulePersistSessionState(true);
-  toast(`已暂存到右侧待改清单（共 ${state.stash.length} 处）`);
+  toast(`已标记 #${state.stash.length} 到右侧待改清单（共 ${state.stash.length} 处）`);
 };
+
+function computeRangeCharOffset(containerEl, range, rawSelectedStr) {
+  if (!containerEl || !range) return -1;
+  try {
+    const pre = document.createRange();
+    pre.selectNodeContents(containerEl);
+    pre.setEnd(range.startContainer, range.startOffset);
+    const leadingWs = rawSelectedStr ? rawSelectedStr.length - rawSelectedStr.trimStart().length : 0;
+    return pre.toString().length + leadingWs;
+  } catch {
+    return -1;
+  }
+}
+
+docStage.addEventListener('click', (e) => {
+  const stashMark = e.target?.closest?.('mark.stash-sel-mark');
+  if (!stashMark) return;
+  const selText = window.getSelection()?.toString()?.trim();
+  if (selText) return;
+  const stashId = stashMark.dataset.stashId;
+  if (stashId) focusStashCard(stashId);
+});
 
 document.addEventListener('mouseup', (e) => {
   if (selPopover.contains(e.target) || docPopover.contains(e.target)) return;
   if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.target.isContentEditable || e.target.closest?.('.word-block.editing')) return;
+  if (e.detail >= 2 && e.target.closest?.('.word-block')) return;
   const sel = window.getSelection();
-  const txt = sel?.toString()?.trim();
+  const rawTxt = sel?.toString() || '';
+  const txt = rawTxt.trim();
   if (!txt) {
     hidePopover();
     return;
@@ -1526,11 +2416,15 @@ document.addEventListener('mouseup', (e) => {
     target = { kind: 'docx-p', pIndex: Number(pEl.dataset.pIndex) };
   }
 
+  const offsetContainer = (pEl && state.viewMode === 'word') ? pEl : locEl;
+  const charOffset = computeRangeCharOffset(offsetContainer, range, rawTxt);
+
   showSelectionPopover(rect.left + rect.width / 2, rect.top, rect.bottom, {
     text: txt,
     location: loc,
     context,
     target,
+    charOffset,
   }, range);
   sel.removeAllRanges();
 });
@@ -1582,6 +2476,7 @@ engFast.onclick = () => {
 
 // Stash interactions
 stashGlobalNote.addEventListener('input', () => {
+  autoGrowNoteTextarea(stashGlobalNote, 120);
   schedulePersistSessionState(false);
 });
 docScroll.addEventListener('scroll', () => {
@@ -1592,6 +2487,7 @@ docScroll.addEventListener('scroll', () => {
 btnStashClear.onclick = () => {
   state.stash = [];
   stashGlobalNote.value = '';
+  autoGrowNoteTextarea(stashGlobalNote, 120);
   renderStash();
   schedulePersistSessionState(true);
 };
@@ -1602,6 +2498,7 @@ btnStashDraft.onclick = async () => {
   if (ok && gen === loadGeneration) {
     state.stash = [];
     stashGlobalNote.value = '';
+    autoGrowNoteTextarea(stashGlobalNote, 120);
     renderStash();
     schedulePersistSessionState(true);
   }
@@ -1615,15 +2512,77 @@ btnStashSendAll.onclick = async () => {
   if (ok && gen === loadGeneration) {
     state.stash = [];
     stashGlobalNote.value = '';
+    autoGrowNoteTextarea(stashGlobalNote, 120);
     renderStash();
     schedulePersistSessionState(true);
   }
 };
 
-// Save handlers
-async function saveCurrent() {
-  if (!state.activeDoc) return;
+// Save & real-time local auto-sync handlers
+let autoSaveTimer = null;
+let pendingAutoSaveOpts = null;
+
+function canAutoSaveActiveDoc() {
+  if (!state.activeDoc || !state.workingDir) return false;
+  if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
+    return state.docxParagraphEdits.size > 0 || state.docxTableEdits.size > 0;
+  }
+  if (state.activeDoc.kind === 'markdown') {
+    return Boolean(state.mdDirty);
+  }
+  return false;
+}
+
+function clearAutoSaveTimer() {
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = null;
+}
+
+function scheduleAutoSave(delayMs = 800, opts = {}) {
+  clearAutoSaveTimer();
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = null;
+    if (canAutoSaveActiveDoc()) {
+      void saveCurrent({ auto: true, ...opts });
+    }
+  }, delayMs);
+}
+
+function flushAutoSave(opts = {}) {
+  clearAutoSaveTimer();
+  if (canAutoSaveActiveDoc()) {
+    void saveCurrent({ auto: true, ...opts });
+  }
+}
+
+function syncListedDocMeta(docPath, mtimeMs, size) {
+  const entry = state.docs.find((d) => d.path === docPath);
+  if (!entry) return;
+  let changed = false;
+  if (mtimeMs && entry.mtimeMs !== mtimeMs) {
+    entry.mtimeMs = mtimeMs;
+    changed = true;
+  }
+  if (typeof size === 'number' && Number.isFinite(size)) {
+    entry.size = size;
+  }
+  if (changed) {
+    state.docs.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.name.localeCompare(b.name)));
+  }
+}
+
+async function saveCurrent(opts = {}) {
+  const auto = Boolean(opts.auto);
+  const skipReload = Boolean(opts.skipReload);
+  if (!state.activeDoc) return false;
   syncOpenInlineEditorIntoState();
+  if (!isDirty()) return true;
+  if (state.isSaving) {
+    pendingAutoSaveOpts = { auto, skipReload };
+    return false;
+  }
+
+  clearAutoSaveTimer();
   const gen = loadGeneration;
   const targetDir = state.workingDir;
   const targetPath = state.activeDoc.path;
@@ -1632,51 +2591,132 @@ async function saveCurrent() {
     state.workingDir !== targetDir ||
     state.activeDoc?.path !== targetPath;
 
-  if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
-    btnSave.disabled = true;
-    try {
+  state.isSaving = true;
+  btnSave.disabled = true;
+  try {
+    // Conflict guard for automatic saves: never silently overwrite newer external edits
+    if (auto && state.activeDoc.mtimeMs) {
+      try {
+        const diskStat = await callStudio('studio_read', 'stat', {
+          workingDir: targetDir,
+          path: targetPath,
+        });
+        if (isStale()) return false;
+        const diskChanged =
+          (diskStat?.mtimeMs && Math.abs(diskStat.mtimeMs - state.activeDoc.mtimeMs) > 500) ||
+          (typeof diskStat?.size === 'number' && typeof state.activeDoc.size === 'number' && diskStat.size !== state.activeDoc.size);
+        if (diskChanged) {
+          toast('检测到本地文件已被外部修改，已暂停自动覆盖；请点「保存」覆盖或重新打开同步', 4800);
+          return false;
+        }
+      } catch {
+        // Proceed if stat transiently fails
+      }
+    }
+
+    if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
+      const pEdits = [...state.docxParagraphEdits.values()];
+      const tEdits = [...state.docxTableEdits.values()];
       const res = await callStudio('studio_write', 'saveDocx', {
         workingDir: targetDir,
         path: targetPath,
-        paragraphEdits: [...state.docxParagraphEdits.values()],
-        tableEdits: [...state.docxTableEdits.values()],
+        paragraphEdits: pEdits,
+        tableEdits: tEdits,
       });
-      if (isStale()) return;
-      state.docxParagraphEdits.clear();
-      state.docxTableEdits.clear();
+      if (isStale()) return false;
+
+      // Keep in-memory table/paragraph baselines aligned when skipping full DOM reload (e.g. live editing)
+      if (state.activeDoc.doc?.blocks) {
+        for (const pe of pEdits) {
+          const blk = state.activeDoc.doc.blocks.find((b) => b.kind === 'paragraph' && b.pIndex === pe.pIndex);
+          if (blk) blk.text = pe.text;
+        }
+        for (const te of tEdits) {
+          const tbl = state.activeDoc.doc.blocks.find((b) => b.kind === 'table' && b.tIndex === te.tIndex);
+          if (tbl?.rows?.[te.rowIndex]?.[te.colIndex]) {
+            tbl.rows[te.rowIndex][te.colIndex].text = te.text;
+          }
+        }
+      }
+
+      // Only remove edits that were actually flushed (preserve any keystrokes typed while saving)
+      for (const pe of pEdits) {
+        const cur = state.docxParagraphEdits.get(pe.pIndex);
+        if (cur && cur.text === pe.text) {
+          state.docxParagraphEdits.delete(pe.pIndex);
+          const blkEl = docStage?.querySelector?.(`.word-block[data-p-index="${pe.pIndex}"]`);
+          if (blkEl) blkEl.classList.remove('dirty');
+        }
+      }
+      for (const te of tEdits) {
+        const key = `${te.tIndex}:${te.rowIndex}:${te.colIndex}`;
+        const cur = state.docxTableEdits.get(key);
+        if (cur && cur.text === te.text) {
+          state.docxTableEdits.delete(key);
+          const tdEl = docStage?.querySelector?.(
+            `td[data-t-index="${te.tIndex}"][data-row-index="${te.rowIndex}"][data-col-index="${te.colIndex}"]`
+          );
+          if (tdEl) tdEl.classList.remove('dirty');
+        }
+      }
+
+      if (res?.mtimeMs) state.activeDoc.mtimeMs = res.mtimeMs;
+      if (typeof res?.bytes === 'number') state.activeDoc.size = res.bytes;
+      syncListedDocMeta(targetPath, res?.mtimeMs, res?.bytes);
       state.canUndoDisk = Boolean(res.canUndo);
-      toast('Word 文档已保存（原排版已保留）');
-      await openDocument(targetPath, 'word', docScroll.scrollTop, gen, { isReloadAfterMutation: true });
+      markManualEdited(targetPath);
+      updateTopActions();
+      toast(auto ? '已自动同步到本地 Word' : 'Word 文档已保存（原排版已保留）', auto ? 1800 : 2600);
+
+      const editingNow =
+        hasActiveInlineParagraphEditor() ||
+        (skipReload && document.activeElement?.classList?.contains('cell-input'));
+      if (!editingNow && pEdits.length > 0) {
+        await openDocument(targetPath, 'word', docScroll.scrollTop, gen, { isReloadAfterMutation: true });
+      }
       if (!isStale()) schedulePersistSessionState(true);
-    } catch (err) {
-      if (!isStale()) toast(err.message);
-    } finally {
-      if (gen === loadGeneration) btnSave.disabled = false;
+      return true;
     }
-  } else if (state.activeDoc.kind === 'markdown') {
-    btnSave.disabled = true;
-    try {
+
+    if (state.activeDoc.kind === 'markdown') {
+      const contentToSave = state.mdDraft;
       const res = await callStudio('studio_write', 'saveText', {
         workingDir: targetDir,
         path: targetPath,
-        content: state.mdDraft,
+        content: contentToSave,
       });
-      if (isStale()) return;
-      state.mdDirty = false;
+      if (isStale()) return false;
+      if (state.mdDraft === contentToSave) {
+        state.mdDirty = false;
+      }
       if (res?.mtimeMs) state.activeDoc.mtimeMs = res.mtimeMs;
+      if (typeof res?.bytes === 'number') state.activeDoc.size = res.bytes;
+      syncListedDocMeta(targetPath, res?.mtimeMs, res?.bytes);
       state.canUndoDisk = Boolean(res?.canUndo);
+      markManualEdited(targetPath);
       updateTopActions();
       schedulePersistSessionState(true);
-      toast('Markdown 文档已保存');
-    } catch (err) {
-      if (!isStale()) toast(err.message);
-    } finally {
-      if (gen === loadGeneration) btnSave.disabled = false;
+      toast(auto ? '已自动同步到本地 MD' : 'Markdown 文档已保存', auto ? 1800 : 2600);
+      return true;
+    }
+    return false;
+  } catch (err) {
+    if (!isStale()) toast(err instanceof Error ? err.message : String(err), 3400);
+    return false;
+  } finally {
+    state.isSaving = false;
+    if (gen === loadGeneration) btnSave.disabled = false;
+    if (pendingAutoSaveOpts && !isStale() && canAutoSaveActiveDoc()) {
+      const nextOpts = pendingAutoSaveOpts;
+      pendingAutoSaveOpts = null;
+      void saveCurrent(nextOpts);
+    } else {
+      pendingAutoSaveOpts = null;
     }
   }
 }
 
-btnSave.onclick = saveCurrent;
+btnSave.onclick = () => { void saveCurrent({ auto: false }); };
 btnSaveMd.onclick = async () => {
   if (!state.activeDoc || !state.workingDir) return;
   const gen = loadGeneration;
@@ -1693,6 +2733,7 @@ btnSaveMd.onclick = async () => {
     if (gen !== loadGeneration || !isSameDir(state.workingDir, targetDir)) return;
     state.mdDirty = false;
     state.sessionPaths.add(mdPath);
+    markManualEdited(mdPath);
     captureActiveDocState();
     updateTopActions();
     toast(`已保存 Markdown：${mdPath}`);
@@ -1729,6 +2770,7 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    syncOpenInlineEditorIntoState();
     if (isDirty()) {
       e.preventDefault();
       void saveCurrent();
@@ -1736,36 +2778,53 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-btnOpenLocal.onclick = async (e) => {
+async function triggerLocalOpen(mode = 'open', triggerBtn = btnOpenLocal) {
   if (!state.activeDoc || !state.workingDir) return;
   const gen = loadGeneration;
   const docName = state.activeDoc.name;
-  const mode = e.altKey ? 'reveal' : 'open';
-  btnOpenLocal.disabled = true;
+  const resolvedMode = mode === 'reveal' ? 'reveal' : 'open';
+  if (triggerBtn) triggerBtn.disabled = true;
   try {
+    // Ensure any pending inline edits are flushed to disk before opening or revealing locally
+    if (canAutoSaveActiveDoc()) {
+      await saveCurrent({ auto: true });
+      if (gen !== loadGeneration || !state.activeDoc) return;
+    }
     await callStudio('studio_read', 'openLocal', {
       workingDir: state.workingDir,
       path: state.activeDoc.path,
-      mode,
+      mode: resolvedMode,
     });
     if (gen !== loadGeneration) return;
-    if (mode === 'reveal') {
-      toast(`已在文件夹中定位：${docName}`);
+    if (resolvedMode === 'reveal') {
+      toast(`已在文件夹中打开并定位：${docName}`);
     } else if (isDirty()) {
       toast(`已用本地应用打开：${docName}（注意：侧栏还有未保存改动）`, 3600);
     } else {
-      toast(`已用本地应用打开：${docName}`);
+      toast(`已用本地应用打开：${docName}（后续本地保存会自动同步）`, 3000);
     }
   } catch (err) {
     if (gen === loadGeneration) toast(err instanceof Error ? err.message : String(err), 3400);
   } finally {
-    if (gen === loadGeneration) btnOpenLocal.disabled = false;
+    if (gen === loadGeneration && triggerBtn) triggerBtn.disabled = false;
   }
+}
+
+btnOpenLocal.onclick = (e) => {
+  void triggerLocalOpen(e.altKey ? 'reveal' : 'open', btnOpenLocal);
 };
+
+if (btnRevealLocal) {
+  btnRevealLocal.onclick = () => {
+    void triggerLocalOpen('reveal', btnRevealLocal);
+  };
+}
 
 let loadGeneration = 0;
 
 function clearActiveDocumentState() {
+  clearAutoSaveTimer();
+  pendingAutoSaveOpts = null;
   hidePopover();
   closeDocPopover();
   window.getSelection()?.removeAllRanges();
@@ -1773,6 +2832,7 @@ function clearActiveDocumentState() {
   btnSave.disabled = false;
   btnSaveMd.disabled = false;
   btnOpenLocal.disabled = false;
+  if (btnRevealLocal) btnRevealLocal.disabled = false;
   state.activeDoc = null;
   state.viewMode = 'word';
   state.mdSub = 'read';
@@ -1784,7 +2844,10 @@ function clearActiveDocumentState() {
   state.canUndoDisk = false;
   state.stash = [];
   state.flashPIndices.clear();
-  if (stashGlobalNote) stashGlobalNote.value = '';
+  if (stashGlobalNote) {
+    stashGlobalNote.value = '';
+    autoGrowNoteTextarea(stashGlobalNote, 120);
+  }
   if (docScroll) docScroll.scrollTop = 0;
   renderStash();
   syncTriggerHeader();
@@ -1801,9 +2864,17 @@ function resetSessionState() {
   state.isRestoring = false;
   clearToast();
   state.docs = [];
+  state.simEdges = [];
+  state.externalRoots = [];
+  state.activeFolder = null;
+  state.manualEdits.clear();
+  state.expandedFamilies.clear();
+  state.showArchivedDocs = false;
+  state.activeLatestPeer = null;
+  if (btnGotoLatest) btnGotoLatest.hidden = true;
   state.sessionPaths.clear();
   state.docStates.clear();
-  state.docFilter = 'session';
+  state.docFilter = 'all';
   state.docQuery = '';
   if (docSearch) docSearch.value = '';
   state.showRepoDocs = false;
@@ -1816,96 +2887,123 @@ function resetSessionState() {
 }
 
 function renderNoSessionDocEmpty() {
-  const userWorkspaceDocs = state.docs.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
-  const browseCount = userWorkspaceDocs.length || state.docs.length;
-  if (state.docs.length === 0) {
-    renderEmpty(
-      '当前对话暂无文档',
-      '让 Cindy 生成一份 Word 或 Markdown 文档后，这里会自动展示并支持划词编辑。'
-    );
-    return;
-  }
   renderEmpty(
     '当前对话暂无文档',
-    '在当前对话中生成或提及 Word / Markdown 文档后会自动打开；也可以浏览并打开工作区已有文档。',
+    '对话中生成或复制到目标文件夹的文档会自动出现在这里；也可以直接把文档拖进来，或点下方关联文件夹开始修改。',
     {
-      label: `浏览工作区文档（${browseCount}）`,
+      label: '+ 关联文件夹',
       onClick: () => {
-        setDocFilter('all');
-        openDocPopover();
+        if (btnAddFolder) btnAddFolder.click();
       },
     }
   );
 }
 
 let lastAutoSyncAt = 0;
-async function syncActiveDocIfChanged() {
+let syncInFlight = false;
+async function syncActiveDocIfChanged(opts = {}) {
+  const force = Boolean(opts.force);
   const now = Date.now();
-  if (now - lastAutoSyncAt < 1500) return;
-  if (!state.workingDir || state.aiBusy || state.isRestoring) return;
-  if (docStage?.querySelector?.('textarea.inline-editor')) return;
-  if (!state.activeDoc) {
+  if (!force && now - lastAutoSyncAt < 1500) return;
+  if (syncInFlight || !state.workingDir || state.aiBusy || state.isRestoring || state.isSaving) return;
+  if (hasActiveInlineParagraphEditor()) return;
+  syncInFlight = true;
+  try {
+    if (!state.activeDoc) {
+      lastAutoSyncAt = now;
+      const gen = loadGeneration;
+      const reqDir = state.workingDir;
+      const reqSession = state.sessionId;
+      try {
+        const [res, savedSnap] = await Promise.all([
+          callStudio('studio_read', 'listDocs', {
+            workingDir: reqDir,
+            ...(reqSession ? { sessionId: reqSession } : {}),
+            sessionPaths: [...state.sessionPaths],
+          }),
+          fetchSavedSessionSnapshot(getSessionKey(reqSession, reqDir), reqDir),
+        ]);
+        if (gen !== loadGeneration || !isSameDir(reqDir, state.workingDir) || (reqSession && !isSameSession(reqSession, state.sessionId))) return;
+        if (savedSnap) mergeSavedSessionSnapshot(savedSnap);
+        state.docs = Array.isArray(res.docs) ? res.docs : [];
+        state.simEdges = Array.isArray(res.simEdges) ? res.simEdges : [];
+        state.externalRoots = Array.isArray(res.externalRoots) ? res.externalRoots : [];
+        const targetDoc =
+          (savedSnap?.activeDocPath && state.docs.find((d) => d.path === savedSnap.activeDocPath)) ||
+          pickDefaultDoc(state.docs);
+        if (targetDoc) {
+          await openDocument(targetDoc.path, null, null, gen);
+        } else {
+          syncTriggerHeader();
+          renderNoSessionDocEmpty();
+        }
+      } catch {
+        // Ignore transient list errors
+      }
+      return;
+    }
+    if (isDirty()) return;
     lastAutoSyncAt = now;
     const gen = loadGeneration;
-    const reqDir = state.workingDir;
-    const reqSession = state.sessionId;
+    const activePath = state.activeDoc.path;
     try {
-      const [res, savedSnap] = await Promise.all([
-        callStudio('studio_read', 'listDocs', {
-          workingDir: reqDir,
-          ...(reqSession ? { sessionId: reqSession } : {}),
-        }),
-        fetchSavedSessionSnapshot(getSessionKey(reqSession, reqDir), reqDir),
-      ]);
-      if (gen !== loadGeneration || !isSameDir(reqDir, state.workingDir) || (reqSession && !isSameSession(reqSession, state.sessionId))) return;
-      if (savedSnap) mergeSavedSessionSnapshot(savedSnap);
-      state.docs = (Array.isArray(res.docs) ? res.docs : []).map((d) =>
-        state.sessionPaths.has(d.path) ? { ...d, inSession: true } : d
+      const st = await callStudio('studio_read', 'stat', {
+        workingDir: state.workingDir,
+        path: activePath,
+      });
+      if (gen !== loadGeneration || state.activeDoc?.path !== activePath) return;
+      if (isDirty() || state.isSaving || hasActiveInlineParagraphEditor()) return;
+      const mtimeChanged = Boolean(
+        st?.mtimeMs && state.activeDoc.mtimeMs && Math.abs(st.mtimeMs - state.activeDoc.mtimeMs) > 50
       );
-      const targetDoc =
-        (savedSnap?.activeDocPath && state.docs.find((d) => d.path === savedSnap.activeDocPath)) ||
-        pickSessionDoc(state.docs);
-      if (targetDoc) {
-        await openDocument(targetDoc.path, null, null, gen);
-      } else {
-        syncTriggerHeader();
-        renderNoSessionDocEmpty();
+      const sizeChanged = Boolean(
+        typeof st?.size === 'number' && typeof state.activeDoc.size === 'number' && st.size !== state.activeDoc.size
+      );
+      if (mtimeChanged || sizeChanged) {
+        syncListedDocMeta(activePath, st.mtimeMs, st.size);
+        await openDocument(activePath, state.viewMode, docScroll.scrollTop, gen, {
+          isExternalSync: true,
+          preserveMdSub: true,
+        });
+        if (gen === loadGeneration && state.activeDoc?.path === activePath) {
+          toast('已同步本地最新修改', 2200);
+        }
       }
     } catch {
-      // Ignore transient list errors
+      // Ignore transient stat errors
     }
-    return;
-  }
-  if (isDirty()) return;
-  lastAutoSyncAt = now;
-  const gen = loadGeneration;
-  const activePath = state.activeDoc.path;
-  try {
-    const st = await callStudio('studio_read', 'stat', {
-      workingDir: state.workingDir,
-      path: activePath,
-    });
-    if (gen !== loadGeneration || state.activeDoc?.path !== activePath) return;
-    if (isDirty() || docStage?.querySelector?.('textarea.inline-editor')) return;
-    if (st?.mtimeMs && state.activeDoc.mtimeMs && Math.abs(st.mtimeMs - state.activeDoc.mtimeMs) > 50) {
-      await openDocument(activePath, state.viewMode, docScroll.scrollTop, gen, {
-        isExternalSync: true,
-        preserveMdSub: true,
-      });
-    }
-  } catch {
-    // Ignore transient stat errors
+  } finally {
+    syncInFlight = false;
   }
 }
 
-window.addEventListener('focus', () => { void syncActiveDocIfChanged(); });
-window.addEventListener('blur', () => { flushPersistSessionState(); });
-window.addEventListener('pagehide', () => { flushPersistSessionState(); });
+let lastBackgroundListSyncAt = 0;
+const liveSyncTimer = setInterval(() => {
+  if (document.visibilityState === 'visible') {
+    void syncActiveDocIfChanged();
+    const now = Date.now();
+    if (state.workingDir && !state.isRestoring && now - lastBackgroundListSyncAt >= 6000) {
+      lastBackgroundListSyncAt = now;
+      void refreshDocListOnly();
+    }
+  }
+}, 2000);
+
+window.addEventListener('focus', () => { void syncActiveDocIfChanged({ force: true }); });
+window.addEventListener('blur', () => {
+  flushAutoSave({ skipReload: true });
+  flushPersistSessionState();
+});
+window.addEventListener('pagehide', () => {
+  flushAutoSave({ skipReload: true });
+  flushPersistSessionState();
+});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
+    flushAutoSave({ skipReload: true });
     flushPersistSessionState();
   } else if (document.visibilityState === 'visible') {
-    void syncActiveDocIfChanged();
+    void syncActiveDocIfChanged({ force: true });
   }
 });
 
@@ -1919,11 +3017,19 @@ function mergeSavedSessionSnapshot(savedSnap) {
   if (savedSnap.activeDocPath) {
     state.sessionPaths.add(savedSnap.activeDocPath);
   }
-  if (['session', 'docx', 'md', 'all'].includes(savedSnap.docFilter)) {
-    state.docFilter = savedSnap.docFilter;
+  if (typeof savedSnap.docFilter === 'string' && savedSnap.docFilter.trim() && savedSnap.docFilter !== 'session') {
+    state.docFilter = savedSnap.docFilter.trim();
   }
   if (typeof savedSnap.showRepoDocs === 'boolean') {
     state.showRepoDocs = savedSnap.showRepoDocs;
+  }
+  if (savedSnap.manualEdits && typeof savedSnap.manualEdits === 'object') {
+    for (const [docPath, ts] of Object.entries(savedSnap.manualEdits)) {
+      const n = Number(ts);
+      if (docPath && Number.isFinite(n) && n > (state.manualEdits.get(docPath) || 0)) {
+        state.manualEdits.set(docPath, n);
+      }
+    }
   }
   if (savedSnap.consumedInputPath && !state.lastConsumedInputPath) {
     state.lastConsumedInputPath = savedSnap.consumedInputPath;
@@ -1972,6 +3078,11 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
 
     state.activeDoc = file;
     state.sessionPaths.add(file.path);
+    const listedEntry = state.docs.find((d) => d.path === file.path);
+    if (listedEntry && file.mtimeMs && listedEntry.mtimeMs !== file.mtimeMs) {
+      listedEntry.mtimeMs = file.mtimeMs;
+      state.docs.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.name.localeCompare(b.name)));
+    }
     state.docxParagraphEdits.clear();
     state.docxTableEdits.clear();
     state.mdDirty = false;
@@ -1996,7 +3107,10 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
       if (switchingDoc) {
         state.mdUndoStack = [];
         state.stash = [];
-        if (stashGlobalNote) stashGlobalNote.value = '';
+        if (stashGlobalNote) {
+          stashGlobalNote.value = '';
+          autoGrowNoteTextarea(stashGlobalNote, 120);
+        }
       }
 
       if (cached) {
@@ -2005,6 +3119,7 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
         }
         if (stashGlobalNote && typeof cached.stashGlobalNote === 'string') {
           stashGlobalNote.value = cached.stashGlobalNote;
+          autoGrowNoteTextarea(stashGlobalNote, 120);
         }
         if (file.kind === 'docx' && !preserveMode && (cached.viewMode === 'word' || cached.viewMode === 'md')) {
           state.viewMode = cached.viewMode;
@@ -2091,13 +3206,174 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
   }
 }
 
-function pickSessionDoc(docs) {
-  return (
-    docs.find((d) => d.inSession && (!d.isRepoDoc || state.sessionPaths.has(d.path))) ||
-    docs.find((d) => d.inSession) ||
-    null
-  );
+function pickDefaultDoc(docs) {
+  const userDocs = docs.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
+  const pool = userDocs.length > 0 ? userDocs : docs;
+  if (pool.length === 0) return null;
+  const org = organizeDocuments(pool, state.simEdges, {
+    dirtyPaths: getDirtyDocPaths(),
+    manualEditMap: state.manualEdits,
+  });
+  return org.current[0]?.primary || org.archived[0]?.primary || pool[0] || null;
 }
+
+// Drag & Drop latest documents directly into Edit Mode
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+let dragDepth = 0;
+function isFileDragEvent(e) {
+  const types = e.dataTransfer?.types;
+  if (!types) return false;
+  return [...types].includes('Files') || [...types].includes('text/uri-list');
+}
+
+window.addEventListener('dragenter', (e) => {
+  if (!isFileDragEvent(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  if (dropOverlay) dropOverlay.hidden = false;
+});
+window.addEventListener('dragover', (e) => {
+  if (!isFileDragEvent(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+window.addEventListener('dragleave', (e) => {
+  if (!isFileDragEvent(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0 && dropOverlay) dropOverlay.hidden = true;
+});
+window.addEventListener('drop', async (e) => {
+  if (!isFileDragEvent(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  if (dropOverlay) dropOverlay.hidden = true;
+  if (!state.workingDir) {
+    toast('未检测到工作目录，暂时无法拉入文档');
+    return;
+  }
+
+  const droppedFiles = [...(e.dataTransfer?.files || [])];
+  const uriList = (e.dataTransfer?.getData?.('text/uri-list') || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('#') && /^file:\/\//i.test(s));
+
+  // 1. Prefer direct local path registration when desktop webview exposes real paths
+  const directPaths = [];
+  for (const f of droppedFiles) {
+    if (typeof f.path === 'string' && f.path.trim()) directPaths.push(f.path.trim());
+  }
+  for (const u of uriList) directPaths.push(u);
+
+  if (directPaths.length > 0) {
+    try {
+      const reg = await callStudio('studio_write', 'registerExternal', {
+        workingDir: state.workingDir,
+        paths: directPaths,
+      });
+      const registeredFiles = Array.isArray(reg?.files) ? reg.files : [];
+      const registeredDirs = Array.isArray(reg?.dirs) ? reg.dirs : [];
+      if (registeredFiles.length > 0 || registeredDirs.length > 0) {
+        if (registeredDirs.length > 0) {
+          state.activeFolder = registeredDirs[0];
+        } else if (registeredFiles.length > 0) {
+          const p = registeredFiles[0];
+          const slashIdx = p.lastIndexOf('/');
+          if (slashIdx > 0) state.activeFolder = p.slice(0, slashIdx);
+        }
+        for (const p of registeredFiles) {
+          state.sessionPaths.add(p);
+          markManualEdited(p);
+        }
+        await refreshDocListOnly();
+        const toOpen = registeredFiles[0] || pickDefaultDoc(state.docs)?.path;
+        if (toOpen) await openDocument(toOpen);
+        toast(
+          registeredFiles.length > 0
+            ? `已关联 ${registeredFiles.length} 份本地文档（后续修改与新文档将在该文件夹同步）`
+            : `已关联 ${registeredDirs.length} 个文件夹`
+        );
+        return;
+      }
+    } catch {
+      // Fallback to binary import below
+    }
+  }
+
+  // 2. Sandbox iframe fallback: import dropped .docx / .md file bytes into active folder (or workspace)
+  const supported = droppedFiles.filter((f) => /\.(docx|md|markdown)$/i.test(f.name || ''));
+  if (supported.length === 0) {
+    toast('请拖入 Word（.docx）或 Markdown（.md）文档');
+    return;
+  }
+
+  // Prefer dropping into the session's active folder (supports both authorized external folder and workspace subdir)
+  let targetDir = state.activeFolder || '';
+  if (!targetDir && state.activeDoc?.path) {
+    const p = state.activeDoc.path;
+    const idx = p.lastIndexOf('/');
+    if (idx > 0) targetDir = p.slice(0, idx);
+  }
+
+  const importedPaths = [];
+  const boundDirs = [];
+  let boundOriginalCount = 0;
+  for (const f of supported) {
+    try {
+      const ab = await f.arrayBuffer();
+      const b64 = arrayBufferToBase64(ab);
+      const res = await callStudio('studio_write', 'importFile', {
+        workingDir: state.workingDir,
+        fileName: f.name,
+        lastModified: Number(f.lastModified) || 0,
+        base64: b64,
+        targetDir,
+      });
+      if (res?.ok && res.path) {
+        importedPaths.push(res.path);
+        state.sessionPaths.add(res.path);
+        markManualEdited(res.path);
+        if (res.boundOriginal) {
+          boundOriginalCount++;
+          if (res.dir) {
+            state.activeFolder = res.dir;
+            boundDirs.push(res.dir);
+          }
+        }
+      }
+    } catch (err) {
+      toast(`拉入 ${f.name} 失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+    }
+  }
+
+  if (importedPaths.length > 0) {
+    await refreshDocListOnly();
+    await openDocument(importedPaths[0]);
+    schedulePersistSessionState(true);
+    if (boundOriginalCount > 0) {
+      const folderHint = boundDirs[0]
+        ? boundDirs[0].split(/[\\/]/).filter(Boolean).slice(-2).join('/')
+        : '';
+      toast(
+        folderHint
+          ? `已直接绑定原位置（${folderHint}），后续修改与打开文件夹将直接指向这里`
+          : `已直接绑定 ${boundOriginalCount} 份本地原文件，后续修改将直接写回原位置`,
+        4000
+      );
+    } else {
+      toast(`未在磁盘定位到原文件，已复制 ${importedPaths.length} 份到当前目录（可点「+ 文件夹」绑定原目录）`, 4200);
+    }
+  }
+});
 
 async function loadDocuments(preferredPath = null, preserveMode = null) {
   const gen = ++loadGeneration;
@@ -2115,6 +3391,7 @@ async function loadDocuments(preferredPath = null, preserveMode = null) {
       callStudio('studio_read', 'listDocs', {
         workingDir: reqDir,
         ...(reqSession ? { sessionId: reqSession } : {}),
+        sessionPaths: [...state.sessionPaths],
       }),
       fetchSavedSessionSnapshot(sessionKey, reqDir),
     ]);
@@ -2143,16 +3420,16 @@ async function loadDocuments(preferredPath = null, preserveMode = null) {
     if (explicitPath) {
       state.sessionPaths.add(explicitPath);
     }
-    state.docs = (Array.isArray(res.docs) ? res.docs : []).map((d) =>
-      state.sessionPaths.has(d.path) ? { ...d, inSession: true } : d
-    );
+    state.docs = Array.isArray(res.docs) ? res.docs : [];
+    state.simEdges = Array.isArray(res.simEdges) ? res.simEdges : [];
+    state.externalRoots = Array.isArray(res.externalRoots) ? res.externalRoots : [];
     state.requestedPath = null;
 
     const matched =
       (explicitPath && state.docs.find((d) => d.path === explicitPath)) ||
       (state.activeDoc?.path && state.docs.find((d) => d.path === state.activeDoc.path)) ||
       (savedSnap?.activeDocPath && state.docs.find((d) => d.path === savedSnap.activeDocPath)) ||
-      pickSessionDoc(state.docs);
+      pickDefaultDoc(state.docs);
 
     if (!matched) {
       clearActiveDocumentState();
@@ -2202,7 +3479,9 @@ async function ensureWorkspace() {
 
 function syncHostContext() {
   const hc = app.getHostContext() ?? {};
+  const prevTheme = document.documentElement.style.colorScheme;
   if (hc.theme) document.documentElement.style.colorScheme = hc.theme;
+  if (hc.theme && hc.theme !== prevTheme) refreshWordRunColors();
   for (const [k, v] of Object.entries(hc.styles?.variables ?? {})) {
     document.documentElement.style.setProperty(k, v);
   }
@@ -2359,6 +3638,8 @@ app.ontoolresult = (result) => {
   }
 };
 app.onteardown = async () => {
+  clearInterval(liveSyncTimer);
+  clearAutoSaveTimer();
   flushPersistSessionState();
   lifetime.abort();
   return {};
@@ -2368,6 +3649,7 @@ async function boot() {
   initChips();
   renderStash();
   syncEngineRail();
+  syncArchiveToggleUi();
   syncTriggerHeader();
   updateTopActions();
   try {

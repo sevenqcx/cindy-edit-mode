@@ -5,12 +5,13 @@
   "name": "Edit Mode",
   "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
   "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
-  "version": "2.4.3",
+  "version": "2.7.5",
   "icon": "assets/icon.png",
-  "releaseNotes": "Compared with 2.4.0: preserve active document, view mode, scroll position, unsaved Word/Markdown edits, undo history, and batch-edit stash across window switches, session switches, and sidebar reloads via per-session persistence; prevent false session resets, stale input path overrides, and post-save reload loops; add boundary-aware session document matching, clean async state isolation on session switch, a workspace document browse action on empty state, and deduplicated titlebar/menu/tab labels.",
+  "releaseNotes": "相比 2.4.3 的核心更新：1）无框双击原地直改：双击 Word 段落直接把光标落在点击位置原地编辑，不再弹出蓝框或出现长段压缩与跳动，支持纯文本粘贴洗格式与失焦自动落盘；2）划词浮窗与待改清单升级为多行自适应输入框，字多时向上平滑增高不遮挡选中原文，支持 Enter 提交、Shift+Enter 换行与中文输入法防误触；3）顶部新增「在文件夹中打开」按钮与完整路径悬停提示，可一键在访达/资源管理器中定位当前文件；4）支持插件与本地 Word/Markdown 编辑器实时双向同步（自动落盘与 2 秒静默感知外部修改，带并发防覆盖保护）；5）升级智能视图归档与会话严格隔离：默认仅展示当前会话相关文档与最新定稿，同名/同系列旧版本自动折叠进历史版本，去掉冗余「本对话」与顶部标题行，文件类型标签按实际文档动态生成；6）支持「+ 文件夹」关联外部目录与直接拖拽文档，拖拽时自动通过本机聚焦与内容校验直连电脑原文件路径（不再往工作区乱复制副本），同时修复深色模式阅读配色与暗色文字可读性。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
+  "pick": true,
   "readme": {
     "en": "README.md",
     "zh-CN": "README.zh-CN.md"
@@ -73,7 +74,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "undoText", "saveSessionState"]
+            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "undoText", "saveSessionState", "pickFolder", "removeFolder", "registerExternal", "importFile"]
           },
           "payload": {
             "type": "object"

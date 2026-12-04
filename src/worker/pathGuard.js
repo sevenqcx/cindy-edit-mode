@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const DEFAULT_IGNORED_DIRS = new Set([
@@ -176,6 +177,156 @@ export function resolveSafePath(workingDir, relPath, { allowMissing = false } = 
   };
 }
 
+export function resolveAllowedPath(
+  workingDir,
+  targetPath,
+  { allowMissing = false, extraRoots = [], extraFiles = [] } = {}
+) {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+    throw new Error('Missing file path');
+  }
+  const raw = targetPath.trim();
+  const isInside = (target, base) => target === base || target.startsWith(base + path.sep);
+
+  let realWorkspace = null;
+  if (workingDir && typeof workingDir === 'string') {
+    try {
+      realWorkspace = resolveWorkspaceRoot(workingDir);
+    } catch {
+      realWorkspace = null;
+    }
+  }
+
+  // Relative paths always resolve strictly inside workingDir
+  if (!path.isAbsolute(raw)) {
+    if (!realWorkspace) throw new Error('Missing workingDir');
+    return resolveSafePath(realWorkspace, raw, { allowMissing });
+  }
+
+  // Absolute paths: allow inside workingDir OR inside explicitly authorized extraRoots / extraFiles
+  const candidate = path.resolve(raw);
+  const realExtraRoots = [];
+  for (const r of Array.isArray(extraRoots) ? extraRoots : []) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    try {
+      const rp = fs.realpathSync(path.resolve(r.trim()));
+      if (fs.statSync(rp).isDirectory()) realExtraRoots.push(rp);
+    } catch {}
+  }
+
+  const realExtraFiles = new Set();
+  for (const f of Array.isArray(extraFiles) ? extraFiles : []) {
+    if (typeof f !== 'string' || !f.trim()) continue;
+    try {
+      const rp = fs.realpathSync(path.resolve(f.trim()));
+      if (fs.statSync(rp).isFile()) realExtraFiles.add(rp);
+    } catch {}
+  }
+
+  if (fs.existsSync(candidate)) {
+    const realTarget = fs.realpathSync(candidate);
+    if (realWorkspace && isInside(realTarget, realWorkspace)) {
+      return {
+        realRoot: realWorkspace,
+        absPath: realTarget,
+        relPath: path.relative(realWorkspace, realTarget).replace(/\\/g, '/'),
+        isExternal: false,
+      };
+    }
+    const matchedRoot = realExtraRoots.find((r) => isInside(realTarget, r));
+    if (matchedRoot || realExtraFiles.has(realTarget)) {
+      return {
+        realRoot: matchedRoot || path.dirname(realTarget),
+        absPath: realTarget,
+        relPath: realTarget,
+        isExternal: true,
+      };
+    }
+    throw new Error('Path escapes allowed directories');
+  }
+
+  if (!allowMissing) {
+    throw new Error(`File not found: ${raw}`);
+  }
+
+  // Validate nearest existing parent
+  let parent = path.dirname(candidate);
+  while (parent && !fs.existsSync(parent)) {
+    const next = path.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  if (!parent || !fs.existsSync(parent)) {
+    throw new Error('Target directory does not exist');
+  }
+  const realParent = fs.realpathSync(parent);
+  if (realWorkspace && isInside(realParent, realWorkspace)) {
+    return {
+      realRoot: realWorkspace,
+      absPath: candidate,
+      relPath: path.relative(realWorkspace, candidate).replace(/\\/g, '/'),
+      isExternal: false,
+    };
+  }
+  const matchedRoot = realExtraRoots.find((r) => isInside(realParent, r));
+  if (matchedRoot) {
+    return {
+      realRoot: matchedRoot,
+      absPath: candidate,
+      relPath: candidate,
+      isExternal: true,
+    };
+  }
+  throw new Error('Target directory escapes allowed directories');
+}
+
+export function friendlyRootLabel(absDir) {
+  const clean = path.resolve(String(absDir || ''));
+  const home = os.homedir();
+  if (clean === home) return '~';
+  if (clean.startsWith(home + path.sep)) {
+    const rel = clean.slice(home.length + 1).replace(/\\/g, '/');
+    const parts = rel.split('/').filter(Boolean);
+    if (parts.length <= 2) return parts.join('/');
+    return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  }
+  const parts = clean.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length <= 2) return parts.join('/') || clean;
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+export function isBroadSystemDir(absDir) {
+  const clean = path.resolve(String(absDir || ''));
+  const home = os.homedir();
+  const baseLower = path.basename(clean).toLowerCase();
+  const blocked = new Set([
+    path.parse(clean).root,
+    '/Users',
+    '/home',
+    '/Applications',
+    '/System',
+    '/Library',
+    '/tmp',
+    '/private/tmp',
+    '/var',
+    home,
+    path.join(home, 'Desktop'),
+    path.join(home, 'Documents'),
+    path.join(home, 'Downloads'),
+    path.join(home, 'Library'),
+  ]);
+  if (blocked.has(clean)) return true;
+  // Also guard shallow user-level umbrella folders like ~/Seven7 or ~/Seven7/文件
+  if (clean.startsWith(home + path.sep)) {
+    const depthUnderHome = clean.slice(home.length + 1).split(path.sep).filter(Boolean).length;
+    if (depthUnderHome <= 1) return true;
+    if (depthUnderHome === 2 && ['文件', '文档', '资料', 'files', 'docs', 'documents', 'ide', 'projects', 'work', 'workspace'].includes(baseLower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function atomicWriteFile(absPath, data) {
   const dir = path.dirname(absPath);
   fs.mkdirSync(dir, { recursive: true });
@@ -350,5 +501,169 @@ export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
     rootName: path.basename(realRoot),
     workingDir: realRoot,
     docs: merged,
+  };
+}
+
+export function discoverExternalCandidates(workingDir, rawCandidates = [], { allowBareDirs = false } = {}) {
+  let realWorkspace = null;
+  if (workingDir) {
+    try { realWorkspace = resolveWorkspaceRoot(workingDir); } catch {}
+  }
+  const isInside = (target, base) => base && (target === base || target.startsWith(base + path.sep));
+  const home = os.homedir();
+
+  const dirs = new Set();
+  const files = new Set();
+
+  for (const rawItem of Array.isArray(rawCandidates) ? rawCandidates : []) {
+    if (typeof rawItem !== 'string') continue;
+    let p = rawItem.trim();
+    if (!p) continue;
+    if (p.startsWith('file://')) {
+      try {
+        p = decodeURIComponent(p.replace(/^file:\/\//i, ''));
+      } catch {
+        continue;
+      }
+    }
+    if (p.startsWith('~/')) {
+      p = path.join(home, p.slice(2));
+    }
+    if (!path.isAbsolute(p)) continue;
+
+    // Trim trailing punctuation occasionally captured from prose
+    p = p.replace(/[),.;:!?'"`\]）】》。，；：！？]+$/, '');
+    if (!fs.existsSync(p)) continue;
+
+    let realPath;
+    let st;
+    try {
+      realPath = fs.realpathSync(p);
+      st = fs.statSync(realPath);
+    } catch {
+      continue;
+    }
+
+    if (realWorkspace && isInside(realPath, realWorkspace)) continue;
+
+    if (st.isFile()) {
+      const ext = path.extname(realPath).toLowerCase();
+      if (!DOC_EXTS.has(ext)) continue;
+      files.add(realPath);
+      const parentDir = path.dirname(realPath);
+      if (!isBroadSystemDir(parentDir) && !(realWorkspace && isInside(parentDir, realWorkspace))) {
+        dirs.add(parentDir);
+      }
+    } else if (allowBareDirs && st.isDirectory()) {
+      if (!isBroadSystemDir(realPath)) {
+        dirs.add(realPath);
+      }
+    }
+  }
+
+  return {
+    dirs: [...dirs].slice(0, 12),
+    files: [...files].slice(0, 40),
+  };
+}
+
+export function listDocumentsMulti(
+  workingDir,
+  { maxDepth = 4, limit = 200, extraRoots = [], autoRoots = [], extraFiles = [] } = {}
+) {
+  const base = listDocuments(workingDir, { maxDepth, limit });
+  const realWorkspace = base.workingDir;
+  const isInside = (target, baseDir) => target === baseDir || target.startsWith(baseDir + path.sep);
+
+  const seenAbs = new Set(base.docs.map((d) => path.join(realWorkspace, d.path)));
+  const allDocs = base.docs.map((d) => ({ ...d, isExternal: false }));
+  const activeExternalRoots = [];
+
+  // Build deduplicated external roots with distinct depth budgets:
+  // - Manually picked folders (extraRoots): scan up to depth 2
+  // - Auto-tracked folders from conversation file paths (autoRoots): strictly flat (depth 0, never descend into sibling projects!)
+  const rootPlans = new Map(); // realAbs -> { maxDepth, source }
+  for (const r of Array.isArray(extraRoots) ? extraRoots : []) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    try {
+      const rp = fs.realpathSync(path.resolve(r.trim()));
+      if (!fs.statSync(rp).isDirectory()) continue;
+      if (isInside(rp, realWorkspace)) continue;
+      rootPlans.set(rp, { maxDepth: 2, source: 'manual' });
+    } catch {}
+  }
+  for (const r of Array.isArray(autoRoots) ? autoRoots : []) {
+    if (typeof r !== 'string' || !r.trim()) continue;
+    try {
+      const rp = fs.realpathSync(path.resolve(r.trim()));
+      if (!fs.statSync(rp).isDirectory()) continue;
+      if (isInside(rp, realWorkspace)) continue;
+      if (!rootPlans.has(rp)) {
+        rootPlans.set(rp, { maxDepth: 0, source: 'auto' });
+      }
+    } catch {}
+  }
+
+  for (const [rootAbs, plan] of rootPlans.entries()) {
+    const label = friendlyRootLabel(rootAbs);
+    let rootCount = 0;
+    try {
+      const extListed = listDocuments(rootAbs, { maxDepth: plan.maxDepth, limit: 60 });
+      for (const d of extListed.docs) {
+        if (d.isRepoDoc) continue;
+        const absFile = path.join(extListed.workingDir, d.path);
+        if (seenAbs.has(absFile)) continue;
+        seenAbs.add(absFile);
+        rootCount++;
+        allDocs.push({
+          ...d,
+          path: absFile,
+          folder: d.folder ? `${label}/${d.folder}` : label,
+          isExternal: true,
+          sourceRoot: rootAbs,
+          sourceLabel: label,
+        });
+      }
+    } catch {}
+    activeExternalRoots.push({ path: rootAbs, label, count: rootCount, source: plan.source });
+  }
+
+  // Include individual authorized external files (e.g. directly on Desktop or dropped)
+  for (const f of Array.isArray(extraFiles) ? extraFiles : []) {
+    if (typeof f !== 'string' || !f.trim()) continue;
+    try {
+      const realFile = fs.realpathSync(path.resolve(f.trim()));
+      if (seenAbs.has(realFile)) continue;
+      if (isInside(realFile, realWorkspace)) continue;
+      const st = fs.statSync(realFile);
+      if (!st.isFile()) continue;
+      const ext = path.extname(realFile).toLowerCase();
+      if (!DOC_EXTS.has(ext)) continue;
+      seenAbs.add(realFile);
+      const dirAbs = path.dirname(realFile);
+      const label = friendlyRootLabel(dirAbs);
+      allDocs.push({
+        name: path.basename(realFile),
+        path: realFile,
+        folder: label,
+        kind: ext === '.docx' ? 'docx' : 'markdown',
+        ext,
+        isRepoDoc: false,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        isExternal: true,
+        sourceRoot: dirAbs,
+        sourceLabel: label,
+      });
+    } catch {}
+  }
+
+  allDocs.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.name.localeCompare(b.name)));
+
+  return {
+    rootName: base.rootName,
+    workingDir: realWorkspace,
+    docs: allDocs,
+    externalRoots: activeExternalRoots,
   };
 }

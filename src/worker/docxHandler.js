@@ -730,5 +730,6 @@ export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], 
   zip.file('word/document.xml', xml);
   const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
   atomicWriteFile(absPath, outBuf);
-  return { ok: true, bytes: outBuf.length };
+  const st = fs.statSync(absPath);
+  return { ok: true, bytes: st.size, mtimeMs: st.mtimeMs };
 }

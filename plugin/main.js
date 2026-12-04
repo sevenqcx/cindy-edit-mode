@@ -55,8 +55,100 @@ const MAX_STORED_SESSIONS = 16;
 const MAX_DOCS_PER_SESSION = 12;
 const MAX_KV_STATE_BYTES = 44000;
 const sessionStateStore = new Map();
+const pickedDirsByScope = new Map();    // scopeKey -> Set<absDir>
+const autoDirsByScope = new Map();      // scopeKey -> Set<absDir>
+const autoFilesByScope = new Map();     // scopeKey -> Set<absFile>
+const dismissedDirsByScope = new Map(); // scopeKey -> Set<absDir>
 let kvHydratePromise = null;
 let kvPersistTimer = null;
+
+function normalizeSessionId(id) {
+  if (typeof id !== 'string') return '';
+  const trimmed = id.trim();
+  if (!trimmed) return '';
+  const parts = trimmed.split('::');
+  return parts[parts.length - 1].trim() || trimmed;
+}
+
+function resolveScopeKey(sessionId, workingDir) {
+  const sid = normalizeSessionId(sessionId);
+  if (sid) return `s:${sid}`;
+  const dir = normalizeDirPath(workingDir);
+  if (dir) return `d:${dir}`;
+  return '__global__';
+}
+
+function getOrCreateSet(map, scopeKey) {
+  const k = scopeKey || '__global__';
+  let s = map.get(k);
+  if (!s) {
+    s = new Set();
+    map.set(k, s);
+  }
+  return s;
+}
+
+function getAuthPayload(sessionId, workingDir) {
+  const k = resolveScopeKey(sessionId, workingDir);
+  const picked = pickedDirsByScope.get(k);
+  const autoD = autoDirsByScope.get(k);
+  const autoF = autoFilesByScope.get(k);
+  const dismissed = dismissedDirsByScope.get(k);
+  const manualRoots = new Set();
+  if (picked) {
+    for (const d of picked) manualRoots.add(d);
+  }
+  const autoRoots = new Set();
+  if (autoD) {
+    for (const d of autoD) {
+      if (!dismissed?.has(d) && !manualRoots.has(d)) autoRoots.add(d);
+    }
+  }
+  const files = new Set();
+  if (autoF) {
+    for (const f of autoF) files.add(f);
+  }
+  return {
+    extraRoots: [...manualRoots],
+    autoRoots: [...autoRoots],
+    extraFiles: [...files],
+  };
+}
+
+function hasBoundedMatch(haystack, needle) {
+  if (!haystack || !needle) return false;
+  const startsAscii = /^[A-Za-z0-9_]/.test(needle);
+  let from = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx < 0) return false;
+    const before = idx > 0 ? haystack[idx - 1] : '';
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : '';
+    const beforeOk = !before || !(startsAscii && /[A-Za-z0-9_-]/.test(before));
+    const afterOk = !after || !/[A-Za-z0-9_.-]/.test(after);
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
+  }
+}
+
+function extractCandidatePathsFromCorpus(corpus) {
+  if (!corpus || typeof corpus !== 'string') return [];
+  const out = new Set();
+  const patterns = [
+    /file:\/\/[^\s"'<>()\[\]）]+/gi,
+    /["']((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'\r\n]{3,320})["']/g,
+    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()（）\[\]【】]{3,320}/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(corpus)) !== null) {
+      const val = (m[1] || m[0] || '').trim();
+      if (val) out.add(val);
+      if (out.size >= 160) break;
+    }
+  }
+  return [...out];
+}
 
 function normalizeDirPath(dir) {
   if (typeof dir !== 'string') return '';
@@ -120,6 +212,7 @@ function sanitizeDocState(raw) {
         context: typeof s.context === 'string' ? s.context.slice(0, 800) : '',
         target: s.target && typeof s.target === 'object' ? s.target : { kind: 'md-read' },
         note: typeof s.note === 'string' ? s.note : '',
+        charOffset: Number.isInteger(Number(s.charOffset)) ? Number(s.charOffset) : -1,
       }))
     : [];
 
@@ -149,9 +242,20 @@ function sanitizeSessionSnapshot(raw) {
   const sessionPaths = Array.isArray(raw.sessionPaths)
     ? [...new Set(raw.sessionPaths.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim()))].slice(0, 40)
     : [];
-  const docFilter = ['session', 'docx', 'md', 'all'].includes(raw.docFilter) ? raw.docFilter : 'session';
+  const rawFilter = typeof raw.docFilter === 'string' ? raw.docFilter.trim() : 'all';
+  const docFilter = rawFilter && rawFilter !== 'session' ? rawFilter : 'all';
   const showRepoDocs = Boolean(raw.showRepoDocs);
   const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
+  const manualEdits = {};
+  if (raw.manualEdits && typeof raw.manualEdits === 'object') {
+    const mEntries = Object.entries(raw.manualEdits)
+      .filter(([k, v]) => typeof k === 'string' && k.trim() && Number.isFinite(Number(v)))
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 60);
+    for (const [k, v] of mEntries) {
+      manualEdits[k.trim()] = Number(v);
+    }
+  }
 
   const docs = {};
   if (raw.docs && typeof raw.docs === 'object') {
@@ -174,6 +278,7 @@ function sanitizeSessionSnapshot(raw) {
     sessionPaths,
     docFilter,
     showRepoDocs,
+    manualEdits,
     docs,
   };
 }
@@ -196,17 +301,28 @@ async function hydrateSessionStoreFromKv() {
       if (!res || !res.ok) return;
       const kv = await res.json();
       const saved = kv && typeof kv === 'object' ? kv.studioSessionStates : null;
-      if (!saved || typeof saved !== 'object') return;
-      for (const [key, raw] of Object.entries(saved)) {
-        if (!key || typeof key !== 'string') continue;
-        const clean = sanitizeSessionSnapshot(raw);
-        if (!clean) continue;
-        const existing = sessionStateStore.get(key);
-        if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
-          sessionStateStore.set(key, clean);
+      if (saved && typeof saved === 'object') {
+        for (const [key, raw] of Object.entries(saved)) {
+          if (!key || typeof key !== 'string') continue;
+          const clean = sanitizeSessionSnapshot(raw);
+          if (!clean) continue;
+          const existing = sessionStateStore.get(key);
+          if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
+            sessionStateStore.set(key, clean);
+          }
+        }
+        pruneSessionStore();
+      }
+      const savedDirs = kv && typeof kv === 'object' ? kv.studioSessionPickedDirs : null;
+      if (savedDirs && typeof savedDirs === 'object') {
+        for (const [scopeKey, list] of Object.entries(savedDirs)) {
+          if (!scopeKey || !Array.isArray(list)) continue;
+          const set = getOrCreateSet(pickedDirsByScope, scopeKey);
+          for (const d of list) {
+            if (typeof d === 'string' && d.trim()) set.add(normalizeDirPath(d));
+          }
         }
       }
-      pruneSessionStore();
     } catch {
       // Non-fatal: in-memory store still works
     }
@@ -259,6 +375,7 @@ function buildCompactKvPayload() {
         sessionPaths: snap.sessionPaths.slice(0, 20),
         docFilter: snap.docFilter,
         showRepoDocs: snap.showRepoDocs,
+        manualEdits: snap.manualEdits || {},
         docs: docsOut,
       };
     }
@@ -314,6 +431,11 @@ function scheduleKvPersist() {
         }
       } catch {}
       kv.studioSessionStates = buildCompactKvPayload();
+      const pickedObj = {};
+      for (const [scopeKey, set] of pickedDirsByScope.entries()) {
+        if (set.size > 0) pickedObj[scopeKey] = [...set].slice(0, 12);
+      }
+      kv.studioSessionPickedDirs = pickedObj;
       await fetch('/kv', { method: 'PUT', body: JSON.stringify(kv) });
     } catch {
       // Non-fatal: in-memory persistence remains intact
@@ -327,12 +449,29 @@ cindy.onHostMessage(async (msg) => {
 
   try {
     if (tool === 'open_studio') {
+      await hydrateSessionStoreFromKv();
       const ctx = args.session_context || null;
+      const workingDir = ctx?.workdir_is_local ? ctx.workdir : null;
+      const sessionId = ctx?.session_id || null;
+      const scopeKey = resolveScopeKey(sessionId, workingDir);
+      const initialPath = typeof args.path === 'string' ? args.path.trim() : null;
+      if (workingDir && initialPath && (initialPath.startsWith('/') || initialPath.startsWith('~/'))) {
+        try {
+          const disc = await callWorker('fs/discoverExternal', {
+            workingDir,
+            candidates: [initialPath],
+          });
+          const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
+          const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+          for (const d of disc?.dirs || []) dSet.add(d);
+          for (const f of disc?.files || []) fSet.add(f);
+        } catch {}
+      }
       const payload = {
-        workingDir: ctx?.workdir_is_local ? ctx.workdir : null,
-        sessionId: ctx?.session_id || null,
+        workingDir,
+        sessionId,
         readOnly: Boolean(ctx?.workdir_is_read_only),
-        initialPath: typeof args.path === 'string' ? args.path : null,
+        initialPath: initialPath || null,
         initialTab: args.tab === 'trajectory' ? 'trajectory' : 'files',
       };
       const label = payload.initialPath
@@ -413,25 +552,37 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'listDocs') {
-        const data = await callWorker('fs/listDocs', {
-          workingDir: p.workingDir,
-          maxDepth: p.maxDepth || 4,
-          limit: p.limit || 120,
-        });
-
-        // Tag documents referenced or edited in the current conversation so they surface first
+        await hydrateSessionStoreFromKv();
         const sessionId =
           (typeof p.sessionId === 'string' && p.sessionId.trim()) ||
           (typeof args.session_context?.session_id === 'string' && args.session_context.session_id.trim()) ||
           '';
-        if (sessionId && Array.isArray(data.docs) && data.docs.length > 0 && cindy.host && typeof cindy.host.call === 'function') {
+        const scopeKey = resolveScopeKey(sessionId, p.workingDir);
+        const clientSessionPaths = new Set(
+          Array.isArray(p.sessionPaths)
+            ? p.sessionPaths.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim())
+            : []
+        );
+        const savedSnap = sessionStateStore.get(scopeKey);
+        if (savedSnap) {
+          if (savedSnap.activeDocPath) clientSessionPaths.add(savedSnap.activeDocPath);
+          if (Array.isArray(savedSnap.sessionPaths)) {
+            for (const sp of savedSnap.sessionPaths) {
+              if (typeof sp === 'string' && sp.trim()) clientSessionPaths.add(sp.trim());
+            }
+          }
+        }
+
+        let decodedCorpus = '';
+        // Auto-discover documents and external target folders created/copied/mentioned in the current conversation
+        if (sessionId && cindy.host && typeof cindy.host.call === 'function') {
           try {
             const [rawConv, rawTools] = await Promise.all([
               cindy.host.call('cindy_helper', 'get_chat_history', {
                 session_ids: [sessionId],
                 roles: ['user', 'assistant'],
                 order: 'desc',
-                limit: 120,
+                limit: 140,
                 include_rewound: false,
                 include_full_history: false,
               }),
@@ -439,7 +590,7 @@ cindy.onHostMessage(async (msg) => {
                 session_ids: [sessionId],
                 roles: ['tool_use'],
                 order: 'desc',
-                limit: 80,
+                limit: 100,
                 include_rewound: false,
                 include_full_history: false,
               }),
@@ -455,46 +606,89 @@ cindy.onHostMessage(async (msg) => {
               })
               .join('\n');
 
-            // Also decode percent-encoded file:// URLs (e.g. Chinese filenames)
-            let decodedCorpus = rawCorpus;
+            decodedCorpus = rawCorpus;
             if (rawCorpus.includes('%')) {
               decodedCorpus = rawCorpus.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seg) => {
                 try { return decodeURIComponent(seg); } catch { return seg; }
               });
             }
 
-            const hasBoundedMatch = (haystack, needle) => {
-              if (!needle) return false;
-              const startsAscii = /^[A-Za-z0-9_]/.test(needle);
-              let from = 0;
-              while (true) {
-                const idx = haystack.indexOf(needle, from);
-                if (idx < 0) return false;
-                const before = idx > 0 ? haystack[idx - 1] : '';
-                const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : '';
-                const beforeOk = !before || !(startsAscii && /[A-Za-z0-9_-]/.test(before));
-                const afterOk = !after || !/[A-Za-z0-9_.-]/.test(after);
-                if (beforeOk && afterOk) return true;
-                from = idx + 1;
-              }
-            };
-
-            if (decodedCorpus) {
-              for (const doc of data.docs) {
-                if (
-                  hasBoundedMatch(decodedCorpus, doc.path) ||
-                  (!doc.isRepoDoc && doc.name.length >= 4 && hasBoundedMatch(decodedCorpus, doc.name))
-                ) {
-                  doc.inSession = true;
-                }
-              }
+            const candidates = extractCandidatePathsFromCorpus(decodedCorpus);
+            if (candidates.length > 0 && p.workingDir) {
+              const disc = await callWorker('fs/discoverExternal', {
+                workingDir: p.workingDir,
+                candidates,
+                allowBareDirs: false,
+              });
+              const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
+              const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+              for (const d of disc?.dirs || []) dSet.add(d);
+              for (const f of disc?.files || []) fSet.add(f);
             }
           } catch {
-            // Non-fatal: still return full categorized workspace docs
+            // Non-fatal: still return manually linked / opened session docs
           }
         }
 
-        await replyOk(callId, data, `Found ${data.docs.length} documents.`);
+        const auth = getAuthPayload(sessionId, p.workingDir);
+        const data = await callWorker('fs/listDocs', {
+          workingDir: p.workingDir,
+          maxDepth: p.maxDepth || 4,
+          limit: p.limit || 200,
+          ...auth,
+        });
+
+        let docs = Array.isArray(data.docs) ? data.docs : [];
+        let simEdges = Array.isArray(data.simEdges) ? data.simEdges : [];
+
+        // Strictly scope documents to THIS conversation:
+        // 1) docs in external folders tracked/copied in this session or manually added to this session
+        // 2) docs explicitly dragged in, opened, or saved in this session
+        // 3) workspace docs mentioned/created/edited in this conversation's chat/tool history
+        // 4) sibling docs inside the same non-root workspace subfolder as (2) or (3)
+        if (sessionId) {
+          const directHitPaths = new Set();
+          const activeWorkspaceFolders = new Set();
+
+          for (const doc of docs) {
+            const isDirect =
+              Boolean(doc.isExternal) ||
+              clientSessionPaths.has(doc.path) ||
+              (decodedCorpus && (
+                hasBoundedMatch(decodedCorpus, doc.path) ||
+                (!doc.isRepoDoc && doc.name.length >= 4 && hasBoundedMatch(decodedCorpus, doc.name))
+              ));
+            if (isDirect) {
+              directHitPaths.add(doc.path);
+              if (!doc.isExternal && doc.folder && !doc.isRepoDoc) {
+                activeWorkspaceFolders.add(doc.folder);
+              }
+            }
+          }
+
+          docs = docs.filter((doc) => {
+            if (directHitPaths.has(doc.path)) return true;
+            if (!doc.isExternal && !doc.isRepoDoc && doc.folder && activeWorkspaceFolders.has(doc.folder)) {
+              return true;
+            }
+            return false;
+          });
+
+          const keptPaths = new Set(docs.map((d) => d.path));
+          simEdges = simEdges.filter((e) => e && keptPaths.has(e.a) && keptPaths.has(e.b));
+        }
+
+        const pickedSet = pickedDirsByScope.get(scopeKey) || new Set();
+        const enrichedRoots = (Array.isArray(data.externalRoots) ? data.externalRoots : []).map((r) => ({
+          ...r,
+          source: pickedSet.has(normalizeDirPath(r.path)) ? 'manual' : 'auto',
+        }));
+
+        await replyOk(
+          callId,
+          { ...data, docs, simEdges, externalRoots: enrichedRoots },
+          `Found ${docs.length} session documents.`
+        );
         return;
       }
 
@@ -510,21 +704,27 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'open') {
+        await hydrateSessionStoreFromKv();
+        const sid = p.sessionId || args.session_context?.session_id || '';
         const data = await callWorker('fs/open', {
           workingDir: p.workingDir,
           path: p.path,
           sheetName: p.sheetName || null,
           rowOffset: p.rowOffset || 0,
+          ...getAuthPayload(sid, p.workingDir),
         }, 60000);
         await replyOk(callId, data, `Opened ${data.path}`);
         return;
       }
 
       if (op === 'openLocal') {
+        await hydrateSessionStoreFromKv();
+        const sid = p.sessionId || args.session_context?.session_id || '';
         const data = await callWorker('fs/openLocal', {
           workingDir: p.workingDir,
           path: p.path,
           mode: p.mode === 'reveal' ? 'reveal' : 'open',
+          ...getAuthPayload(sid, p.workingDir),
         }, 15000);
         await replyOk(
           callId,
@@ -535,9 +735,12 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'stat') {
+        await hydrateSessionStoreFromKv();
+        const sid = p.sessionId || args.session_context?.session_id || '';
         const data = await callWorker('fs/stat', {
           workingDir: p.workingDir,
           path: p.path,
+          ...getAuthPayload(sid, p.workingDir),
         }, 10000);
         await replyOk(callId, data, `Stat ${data.path}`);
         return;
@@ -595,63 +798,169 @@ cindy.onHostMessage(async (msg) => {
       const op = args.op;
       const p = args.payload || {};
 
+      const sid = p.sessionId || args.session_context?.session_id || '';
+      const scopeKey = resolveScopeKey(sid, p.workingDir);
+
       if (op === 'saveText') {
+        await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/saveText', {
           workingDir: p.workingDir,
           path: p.path,
           content: p.content,
+          ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
         return;
       }
 
       if (op === 'saveDocx') {
+        await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/saveDocx', {
           workingDir: p.workingDir,
           path: p.path,
           paragraphEdits: p.paragraphEdits || [],
           tableEdits: p.tableEdits || [],
           appendParagraphs: p.appendParagraphs || [],
+          ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
         return;
       }
 
       if (op === 'patchDocx') {
+        await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/patchDocx', {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
         return;
       }
 
       if (op === 'undoDocx') {
+        await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/undoDocx', {
           workingDir: p.workingDir,
           path: p.path,
+          ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Restored previous version of ${data.path}.`);
         return;
       }
 
       if (op === 'patchText') {
+        await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/patchText', {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
         return;
       }
 
       if (op === 'undoText') {
+        await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/undoText', {
           workingDir: p.workingDir,
           path: p.path,
+          ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+        return;
+      }
+
+      if (op === 'pickFolder') {
+        await hydrateSessionStoreFromKv();
+        if (!cindy || typeof cindy.pick !== 'function') {
+          await replyErr(callId, '当前 Cindy 版本暂不支持系统目录选择器');
+          return;
+        }
+        const picked = await cindy.pick({
+          mode: 'directory',
+          title: '选择当前对话要关联的文档文件夹',
+          callId,
+        });
+        if (!picked || !picked.ok || !picked.path) {
+          await replyOk(callId, { ok: false, cancelled: true }, 'Cancelled folder picker.');
+          return;
+        }
+        const normPath = normalizeDirPath(picked.path);
+        const set = getOrCreateSet(pickedDirsByScope, scopeKey);
+        set.add(normPath);
+        const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
+        dismissed.delete(normPath);
+        scheduleKvPersist();
+        await replyOk(
+          callId,
+          { ok: true, path: normPath, name: picked.name || normPath },
+          `Added folder: ${picked.name || normPath}`
+        );
+        return;
+      }
+
+      if (op === 'removeFolder') {
+        await hydrateSessionStoreFromKv();
+        const targetDir = normalizeDirPath(p.folderPath || '');
+        if (targetDir) {
+          pickedDirsByScope.get(scopeKey)?.delete(targetDir);
+          autoDirsByScope.get(scopeKey)?.delete(targetDir);
+          getOrCreateSet(dismissedDirsByScope, scopeKey).add(targetDir);
+          scheduleKvPersist();
+        }
+        await replyOk(callId, { ok: true, removed: targetDir }, 'Removed folder.');
+        return;
+      }
+
+      if (op === 'registerExternal') {
+        await hydrateSessionStoreFromKv();
+        const rawPaths = Array.isArray(p.paths) ? p.paths : (p.path ? [p.path] : []);
+        const disc = await callWorker('fs/discoverExternal', {
+          workingDir: p.workingDir,
+          candidates: rawPaths,
+          allowBareDirs: true,
+        });
+        const pSet = getOrCreateSet(pickedDirsByScope, scopeKey);
+        const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+        const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
+        for (const d of disc?.dirs || []) {
+          pSet.add(d);
+          dismissed.delete(d);
+        }
+        for (const f of disc?.files || []) fSet.add(f);
+        if ((disc?.dirs || []).length > 0) scheduleKvPersist();
+        await replyOk(callId, { ok: true, dirs: disc?.dirs || [], files: disc?.files || [] }, 'Registered external paths.');
+        return;
+      }
+
+      if (op === 'importFile') {
+        await hydrateSessionStoreFromKv();
+        const data = await callWorker('fs/importFile', {
+          workingDir: p.workingDir,
+          fileName: p.fileName,
+          base64: p.base64,
+          lastModified: Number(p.lastModified) || 0,
+          targetDir: p.targetDir || '',
+          targetSubdir: p.targetSubdir || '',
+          ...getAuthPayload(sid, p.workingDir),
+        }, 30000);
+        if (data?.boundOriginal && data.isExternal && data.dir) {
+          const pSet = getOrCreateSet(pickedDirsByScope, scopeKey);
+          const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+          const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
+          pSet.add(data.dir);
+          dismissed.delete(data.dir);
+          if (data.path) fSet.add(data.path);
+          scheduleKvPersist();
+        }
+        await replyOk(
+          callId,
+          data,
+          data?.boundOriginal ? `Bound original ${data.path}` : `Imported ${data.path}`
+        );
         return;
       }
 

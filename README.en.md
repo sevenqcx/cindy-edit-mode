@@ -2,26 +2,27 @@
 
 > [中文说明](./README.md)
 
-A minimalist editorial right-sidebar document editor plugin for [Cindy](https://github.com/makecindy/cindy). Switch effortlessly between **Word (`.docx`) layout** and **Markdown (`.md`)** mode, browse **session-first categorized documents sorted newest-first**, apply **silent surgical in-place AI edits** without cluttering the main chat, batch-stash multiple passages, open locally in your default desktop app, and undo byte-for-byte in one click.
+A minimalist editorial right-sidebar document editor plugin for [Cindy](https://github.com/makecindy/cindy). Switch effortlessly between **frameless in-place Word (`.docx`) editing** and **Markdown (`.md`)** mode, keep documents cleanly grouped with **session-scoped smart archiving**, bind **external folders or dragged local files directly in place**, apply **silent surgical in-place AI edits**, and enjoy **real-time bidirectional sync** with local desktop editors.
 
 ## Highlights
 
-- **Minimalist Editorial Right-Sidebar**: Open from the top-right titlebar icon or `Cmd/Ctrl + Alt + Shift + E` with a calm paper stage, hairline right rail, and zero bottom-bar clutter.
-- **Session-First Categorized Document Picker (Newest-First)**:
-  - Defaults to documents referenced or edited in the current conversation, neatly grouped into **Word** and **Markdown** and strictly ordered newest-first;
-  - Includes instant keyword search, one-click switch to all workspace documents, and automatic collapsing of nested code-repo docs (`README.md`, `CHANGELOG.md`, etc.).
-- **Word Layout & Markdown Toggle**:
-  - **Word Layout**: Render headings, inline formatting, lists, and editable tables cleanly; double-click paragraphs or edit table cells and save back to `.docx` without losing formatting.
+- **Minimalist Editorial Right-Sidebar**: Open from the top-right titlebar icon or `Cmd/Ctrl + Alt + Shift + E` with light/dark theme adaptation and native Cindy floating/fullscreen window support.
+- **Session-Scoped Smart Archive & External Folder Binding**:
+  - Strictly scoped to the active conversation, automatically grouping iterative revisions under the latest version while tucking older copies into collapsible history;
+  - Dynamic file-type filter pills based on available documents;
+  - Bind any local folder with **`+ 文件夹`**, or drag & drop `.docx` / `.md` files directly to bind their real original disk paths without duplicating copies into Cindy's workspace.
+- **Frameless In-Place Word Editing & Markdown Mode**:
+  - **Word Layout**: Render headings, inline styles, lists, and editable tables cleanly; **double-click any paragraph to place the caret directly in place** with zero popup box or layout jump, plain-text paste sanitization, and format-preserving `.docx` auto-save.
   - **Markdown Mode**: One-click Markdown reading/editing view with highlight-to-polish and raw source sub-modes, plus save-as-`.md`.
 - **Silent Surgical In-Place AI Editing**:
-  - Persistent amber highlight mark and popover preview keep your selected words unmistakably visible while typing instructions.
-  - Press **`Enter`** or click **`🤖 智能修改`** to replace only the selected text in place—zero messages posted to the main chat, zero whole-file rewrites.
-  - Toggle between **Conversation Context** (silently reads recent chat history for consistent terminology and tone) and **Fast Local** mode.
+  - Persistent highlight mark with an **auto-growing multi-line instruction popover** that expands upwards cleanly without covering selected text.
+  - Press **`Enter`** to apply surgical edits in place, **`Shift + Enter`** for newline, or **`Cmd/Ctrl + Enter`** to stash into the batch queue—zero messages posted to the main chat.
+  - Toggle between **Conversation Context** and **Fast Local** mode.
 - **Right-Rail Revision Queue**:
-  - Press **`Cmd/Ctrl + Enter`** or click **`📬 暂存待改`** to stash multiple selections into the right-rail queue and apply them together in one silent batch.
-- **Local Open, Auto-Sync & One-Click Undo**:
-  - Click **`↗ 本地打开`** in the top-right bar to open the current document in your OS default app (`Option / Alt + click` reveals it in Finder / Explorer).
-  - Automatically syncs changes when opening the picker or returning focus after external edits, with automatic byte-for-byte undo snapshots.
+  - Collect multiple passages with multi-line per-item and global instructions and apply them together in one silent pass.
+- **Local Open, Reveal in Folder, Live Bidirectional Sync & One-Click Undo**:
+  - Dedicated **`↗ 本地打开`** and **`在文件夹中打开`** buttons in the top-right bar to launch the default app or highlight the file in Finder / Explorer.
+  - Auto-saves sidebar edits immediately and live-syncs external desktop editor changes within 2 seconds while preserving scroll position, with conflict protection and byte-for-byte **`↩︎ 撤销`** undo.
 
 ## Build from Source
 
