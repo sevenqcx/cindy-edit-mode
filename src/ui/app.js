@@ -1,7 +1,7 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { marked } from 'marked';
 
-const app = new App({ name: '编辑模式', version: '2.4.0' }, {}, { autoResize: false });
+const app = new App({ name: '编辑模式', version: '2.4.3' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -71,6 +71,69 @@ function saveEngine(val) {
   try { localStorage.setItem('editMode.aiEngine', val); } catch {}
 }
 
+function normalizeSessionId(id) {
+  if (typeof id !== 'string') return '';
+  const trimmed = id.trim();
+  if (!trimmed) return '';
+  const parts = trimmed.split('::');
+  return parts[parts.length - 1].trim() || trimmed;
+}
+
+function isSameSession(a, b) {
+  const na = normalizeSessionId(a);
+  const nb = normalizeSessionId(b);
+  return Boolean(na && nb && na === nb);
+}
+
+function normalizeDir(dir) {
+  if (typeof dir !== 'string') return '';
+  const trimmed = dir.trim();
+  if (!trimmed) return '';
+  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') : trimmed;
+}
+
+function isSameDir(a, b) {
+  const na = normalizeDir(a);
+  const nb = normalizeDir(b);
+  return Boolean(na && nb && na === nb);
+}
+
+function getSessionKey(sessionId = state.sessionId, workingDir = state.workingDir) {
+  const sid = normalizeSessionId(sessionId);
+  if (sid) return `s:${sid}`;
+  const dir = normalizeDir(workingDir);
+  if (dir) return `d:${dir}`;
+  return null;
+}
+
+const LOCAL_STATE_PREFIX = 'editMode.sessionState.v1.';
+
+function readLocalSessionMirror(sessionKey, workingDir) {
+  if (!sessionKey) return null;
+  try {
+    const raw = localStorage.getItem(LOCAL_STATE_PREFIX + sessionKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (workingDir && parsed.workingDir && !isSameDir(parsed.workingDir, workingDir)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalSessionMirror(sessionKey, snapshot) {
+  if (!sessionKey || !snapshot) return;
+  try {
+    const str = JSON.stringify(snapshot);
+    if (str.length <= 250000) {
+      localStorage.setItem(LOCAL_STATE_PREFIX + sessionKey, str);
+    }
+  } catch {
+    // Ignore sandboxed/quota localStorage errors
+  }
+}
+
 const state = {
   workingDir: null,
   sessionId: null,
@@ -80,6 +143,7 @@ const state = {
   docQuery: '',
   showRepoDocs: false,
   sessionPaths: new Set(), // paths explicitly opened/saved in this session
+  docStates: new Map(),  // relPath -> per-document cached view/draft/stash/scroll state
   activeDoc: null,       // { path, name, kind, doc?, content?, canUndo?, mtimeMs? }
   viewMode: 'word',      // 'word' | 'md'
   mdSub: 'read',         // 'read' | 'source'
@@ -93,11 +157,146 @@ const state = {
   stash: [],             // [{ id, text, location, context, target, note }]
   pendingSelection: null,
   requestedPath: null,
+  lastConsumedInputPath: null,
+  isRestoring: false,
   aiBusy: false,
   flashPIndices: new Set(),
 };
 
+function syncOpenInlineEditorIntoState() {
+  const inlineTa = docStage?.querySelector?.('textarea.inline-editor[data-p-index]');
+  if (!inlineTa || !state.activeDoc || state.activeDoc.kind !== 'docx') return;
+  const pIndex = Number(inlineTa.dataset.pIndex);
+  if (!Number.isInteger(pIndex)) return;
+  const block = state.activeDoc.doc?.blocks?.find((b) => b.kind === 'paragraph' && b.pIndex === pIndex);
+  if (!block) return;
+  if (inlineTa.value !== block.text) {
+    state.docxParagraphEdits.set(pIndex, { pIndex, text: inlineTa.value });
+  } else {
+    state.docxParagraphEdits.delete(pIndex);
+  }
+}
+
+function captureActiveDocState() {
+  if (!state.activeDoc?.path) return;
+  syncOpenInlineEditorIntoState();
+  const docPath = state.activeDoc.path;
+  const docxParagraphEdits = [...state.docxParagraphEdits.values()].map((e) => ({
+    pIndex: e.pIndex,
+    text: e.text,
+  }));
+  const docxTableEdits = [...state.docxTableEdits.entries()].map(([key, e]) => ({
+    key,
+    tIndex: e.tIndex,
+    rowIndex: e.rowIndex,
+    colIndex: e.colIndex,
+    text: e.text,
+  }));
+  const keepMdDraft = state.mdDirty || state.mdUndoStack.length > 0;
+  state.docStates.set(docPath, {
+    updatedAt: Date.now(),
+    viewMode: state.viewMode,
+    mdSub: state.mdSub,
+    scrollTop: docScroll ? Math.max(0, Math.round(docScroll.scrollTop)) : 0,
+    baseMtimeMs: state.activeDoc.mtimeMs ?? null,
+    docxParagraphEdits,
+    docxTableEdits,
+    mdDraft: keepMdDraft ? state.mdDraft : null,
+    mdDirty: Boolean(state.mdDirty),
+    mdUndoStack: state.mdUndoStack.slice(-20),
+    stash: state.stash.map((s) => ({ ...s })),
+    stashGlobalNote: stashGlobalNote ? stashGlobalNote.value : '',
+  });
+}
+
+function buildSessionSnapshot() {
+  captureActiveDocState();
+  const docsObj = {};
+  for (const [k, v] of state.docStates.entries()) {
+    docsObj[k] = v;
+  }
+  return {
+    updatedAt: Date.now(),
+    workingDir: normalizeDir(state.workingDir),
+    activeDocPath: state.activeDoc?.path || null,
+    consumedInputPath: state.lastConsumedInputPath || null,
+    sessionPaths: [...state.sessionPaths],
+    docFilter: state.docFilter,
+    showRepoDocs: Boolean(state.showRepoDocs),
+    docs: docsObj,
+  };
+}
+
+let persistTimer = null;
+function pushSessionSnapshot(sessionKey, workingDir, snapshot) {
+  if (!sessionKey || !workingDir || !snapshot) return;
+  writeLocalSessionMirror(sessionKey, snapshot);
+  void callStudio('studio_write', 'saveSessionState', {
+    sessionKey,
+    workingDir: normalizeDir(workingDir),
+    state: snapshot,
+  }).catch(() => {});
+}
+
+function canPersistCurrentSession() {
+  if (!state.workingDir || state.isRestoring) return false;
+  return Boolean(state.activeDoc || state.docStates.size > 0 || state.sessionPaths.size > 0);
+}
+
+function flushPersistSessionState() {
+  clearTimeout(persistTimer);
+  persistTimer = null;
+  if (!canPersistCurrentSession()) return;
+  const key = getSessionKey();
+  if (!key) return;
+  const snap = buildSessionSnapshot();
+  pushSessionSnapshot(key, state.workingDir, snap);
+}
+
+function schedulePersistSessionState(immediate = false) {
+  if (!canPersistCurrentSession()) return;
+  if (immediate) {
+    flushPersistSessionState();
+    return;
+  }
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    flushPersistSessionState();
+  }, 220);
+}
+
+async function fetchSavedSessionSnapshot(sessionKey, workingDir) {
+  if (!sessionKey) return null;
+  const localSnap = readLocalSessionMirror(sessionKey, workingDir);
+  let remoteSnap = null;
+  try {
+    const res = await callStudio('studio_read', 'getSessionState', {
+      sessionKey,
+      workingDir: normalizeDir(workingDir),
+    });
+    if (res?.found && res.state && typeof res.state === 'object') {
+      remoteSnap = res.state;
+    }
+  } catch {
+    // Fallback to local mirror if available
+  }
+  if (remoteSnap && localSnap) {
+    return (localSnap.updatedAt || 0) > (remoteSnap.updatedAt || 0) ? localSnap : remoteSnap;
+  }
+  return remoteSnap || localSnap || null;
+}
+
 let toastTimer = null;
+function clearToast() {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  if (toastEl) {
+    toastEl.hidden = true;
+    toastEl.textContent = '';
+  }
+}
+
 function toast(msg, ms = 2600) {
   toastEl.textContent = String(msg || '');
   toastEl.hidden = false;
@@ -284,23 +483,31 @@ function closeDocPopover() {
   docPickerBtn.setAttribute('aria-expanded', 'false');
 }
 
-let docListRefreshing = false;
+let docListRefreshGen = 0;
 async function refreshDocListOnly() {
-  if (!state.workingDir || docListRefreshing) return;
-  docListRefreshing = true;
+  if (!state.workingDir) return;
+  const gen = loadGeneration;
+  const refreshId = ++docListRefreshGen;
+  const reqDir = state.workingDir;
+  const reqSession = state.sessionId;
   try {
     const res = await callStudio('studio_read', 'listDocs', {
-      workingDir: state.workingDir,
-      ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+      workingDir: reqDir,
+      ...(reqSession ? { sessionId: reqSession } : {}),
     });
+    if (
+      gen !== loadGeneration ||
+      refreshId !== docListRefreshGen ||
+      !isSameDir(reqDir, state.workingDir) ||
+      (reqSession && !isSameSession(reqSession, state.sessionId))
+    ) return;
     state.docs = (Array.isArray(res.docs) ? res.docs : []).map((d) =>
       state.sessionPaths.has(d.path) ? { ...d, inSession: true } : d
     );
+    if (!state.activeDoc) syncTriggerHeader();
     if (!docPopover.hidden) renderDocPickerList();
   } catch {
     // Non-fatal background refresh
-  } finally {
-    docListRefreshing = false;
   }
 }
 
@@ -329,6 +536,7 @@ function setDocFilter(filter) {
     el.classList.toggle('active', el.dataset.filter === filter);
   });
   renderDocPickerList();
+  schedulePersistSessionState(false);
 }
 
 docFilters.onclick = (e) => {
@@ -472,6 +680,8 @@ function renderDocPickerList() {
 
         row.onclick = () => {
           closeDocPopover();
+          state.sessionPaths.add(d.path);
+          d.inSession = true;
           if (state.activeDoc?.path !== d.path) void openDocument(d.path);
         };
         docListEl.append(row);
@@ -497,8 +707,12 @@ function renderDocPickerList() {
   }
 }
 
-function renderEmpty(title, desc) {
+function renderEmpty(title, desc, action = null) {
   rightRail.hidden = true;
+  if (!state.activeDoc) {
+    syncTriggerHeader();
+    updateTopActions();
+  }
   docStage.replaceChildren();
   const card = document.createElement('div');
   card.className = 'paper empty-card';
@@ -507,6 +721,20 @@ function renderEmpty(title, desc) {
   const p = document.createElement('p');
   p.textContent = desc;
   card.append(h3, p);
+  if (action && action.label && typeof action.onClick === 'function') {
+    const actions = document.createElement('div');
+    actions.className = 'empty-card-actions';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn subtle small';
+    btn.textContent = action.label;
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      action.onClick();
+    };
+    actions.append(btn);
+    card.append(actions);
+  }
   docStage.append(card);
 }
 
@@ -576,24 +804,44 @@ function renderWordMode() {
       el.addEventListener('dblclick', () => {
         if (el.classList.contains('editing')) return;
         el.classList.add('editing');
+        const initialValue = edit ? edit.text : block.text;
         const ta = document.createElement('textarea');
         ta.className = 'inline-editor';
-        ta.value = edit ? edit.text : block.text;
+        ta.dataset.pIndex = String(block.pIndex);
+        ta.value = initialValue;
         ta.rows = Math.max(2, Math.min(8, ta.value.split('\n').length + 1));
 
-        const commit = () => {
-          if (ta.value !== block.text) {
-            state.docxParagraphEdits.set(block.pIndex, { pIndex: block.pIndex, text: ta.value });
+        let committed = false;
+        const applyDraftValue = (val) => {
+          if (val !== block.text) {
+            state.docxParagraphEdits.set(block.pIndex, { pIndex: block.pIndex, text: val });
           } else {
             state.docxParagraphEdits.delete(block.pIndex);
           }
           updateTopActions();
+        };
+
+        ta.addEventListener('input', () => {
+          applyDraftValue(ta.value);
+          schedulePersistSessionState(false);
+        });
+
+        const commit = () => {
+          if (committed) return;
+          committed = true;
+          applyDraftValue(ta.value);
+          schedulePersistSessionState(true);
           renderActiveDocument();
         };
         ta.addEventListener('blur', commit);
         ta.addEventListener('keydown', (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); commit(); }
-          if (e.key === 'Escape') renderActiveDocument();
+          if (e.key === 'Escape') {
+            committed = true;
+            applyDraftValue(initialValue);
+            schedulePersistSessionState(true);
+            renderActiveDocument();
+          }
         });
         contentWrap.replaceChildren(ta);
         ta.focus();
@@ -636,6 +884,7 @@ function renderWordMode() {
               td.classList.remove('dirty');
             }
             updateTopActions();
+            schedulePersistSessionState(false);
           });
           ta.addEventListener('mouseup', () => {
             if (ta.selectionStart !== ta.selectionEnd) {
@@ -700,6 +949,7 @@ function renderMarkdownMode() {
       state.mdDraft = ta.value;
       state.mdDirty = true;
       updateTopActions();
+      schedulePersistSessionState(false);
     });
     ta.addEventListener('mouseup', () => {
       if (ta.selectionStart !== ta.selectionEnd) {
@@ -794,6 +1044,16 @@ function replaceSurgicalInMarkdown(md, original, replacement, context = '', targ
 async function runInlineAiEdits(entries, globalInstruction = '') {
   if (!state.activeDoc || entries.length === 0 || state.aiBusy) return false;
 
+  const gen = loadGeneration;
+  const targetDir = state.workingDir;
+  const targetPath = state.activeDoc.path;
+  const targetKind = state.activeDoc.kind;
+  const targetViewMode = state.viewMode;
+  const isStale = () =>
+    gen !== loadGeneration ||
+    state.workingDir !== targetDir ||
+    state.activeDoc?.path !== targetPath;
+
   const useContext = state.aiEngine === 'session';
   setAiBusy(true, useContext ? '🤖 结合上下文修改中…' : '⚡ 快速局部修改中…');
   toast(
@@ -812,6 +1072,8 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     }));
 
     const aiResult = await callAiEdit(payloadItems, globalInstruction, useContext);
+    if (isStale()) return false;
+
     const edits = Array.isArray(aiResult.edits) ? aiResult.edits : [];
     const ctxTag = aiResult.usedChatContext ? '已结合对话上下文 · ' : '';
     const modelTag = aiResult.model ? `（${ctxTag}${aiResult.model}）` : (ctxTag ? '（已结合对话上下文）' : '');
@@ -823,14 +1085,15 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     const byId = new Map(entries.map((e, i) => [e.id || `item-${i}`, e]));
     const savedScroll = docScroll.scrollTop;
 
-    if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
+    if (targetKind === 'docx' && targetViewMode === 'word') {
       if (state.docxParagraphEdits.size > 0 || state.docxTableEdits.size > 0) {
         await callStudio('studio_write', 'saveDocx', {
-          workingDir: state.workingDir,
-          path: state.activeDoc.path,
+          workingDir: targetDir,
+          path: targetPath,
           paragraphEdits: [...state.docxParagraphEdits.values()],
           tableEdits: [...state.docxTableEdits.values()],
         });
+        if (isStale()) return false;
         state.docxParagraphEdits.clear();
         state.docxTableEdits.clear();
       }
@@ -851,10 +1114,11 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       }
 
       const patchRes = await callStudio('studio_write', 'patchDocx', {
-        workingDir: state.workingDir,
-        path: state.activeDoc.path,
+        workingDir: targetDir,
+        path: targetPath,
         patches,
       });
+      if (isStale()) return false;
 
       if (!patchRes.ok || !patchRes.appliedCount) {
         toast(patchRes.message || '未能定位到原词句，请刷新文档后重试');
@@ -863,7 +1127,9 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
 
       state.canUndoDisk = Boolean(patchRes.canUndo);
       state.flashPIndices = touchedP;
-      await openDocument(state.activeDoc.path, 'word', savedScroll);
+      await openDocument(targetPath, 'word', savedScroll, gen, { isReloadAfterMutation: true });
+      if (isStale()) return false;
+      schedulePersistSessionState(true);
       toast(`已原地修改 ${patchRes.appliedCount} 处${modelTag}，可随时撤销`, 3200);
       return true;
     }
@@ -897,12 +1163,13 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     if (state.mdUndoStack.length > 20) state.mdUndoStack.shift();
     state.mdDraft = nextDraft;
 
-    if (state.activeDoc.kind === 'markdown') {
+    if (targetKind === 'markdown') {
       const saveRes = await callStudio('studio_write', 'saveText', {
-        workingDir: state.workingDir,
-        path: state.activeDoc.path,
+        workingDir: targetDir,
+        path: targetPath,
         content: state.mdDraft,
       });
+      if (isStale()) return false;
       state.mdDirty = false;
       state.canUndoDisk = Boolean(saveRes.canUndo);
       if (saveRes.mtimeMs) state.activeDoc.mtimeMs = saveRes.mtimeMs;
@@ -912,63 +1179,87 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
 
     renderActiveDocument();
     docScroll.scrollTop = savedScroll;
+    schedulePersistSessionState(true);
     toast(`已原地修改 ${applied} 处${modelTag}，可随时撤销`, 3200);
     return true;
   } catch (err) {
-    toast(err instanceof Error ? err.message : '智能修改失败', 4000);
+    if (!isStale()) {
+      toast(err instanceof Error ? err.message : '智能修改失败', 4000);
+    }
     return false;
   } finally {
-    setAiBusy(false);
+    if (gen === loadGeneration) setAiBusy(false);
   }
 }
 
 // Undo handler
 btnUndo.onclick = async () => {
   if (!state.activeDoc || state.aiBusy) return;
+  const gen = loadGeneration;
+  const targetDir = state.workingDir;
+  const targetPath = state.activeDoc.path;
   const savedScroll = docScroll.scrollTop;
+  const isStale = () =>
+    gen !== loadGeneration ||
+    state.workingDir !== targetDir ||
+    state.activeDoc?.path !== targetPath;
+
   if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
     if (!state.canUndoDisk) return;
     try {
       const res = await callStudio('studio_write', 'undoDocx', {
-        workingDir: state.workingDir,
-        path: state.activeDoc.path,
+        workingDir: targetDir,
+        path: targetPath,
       });
+      if (isStale()) return;
       state.canUndoDisk = Boolean(res.canUndo);
-      await openDocument(state.activeDoc.path, 'word', savedScroll);
-      toast('已撤销上一次修改');
+      await openDocument(targetPath, 'word', savedScroll, gen, { isReloadAfterMutation: true });
+      if (!isStale()) {
+        schedulePersistSessionState(true);
+        toast('已撤销上一次修改');
+      }
     } catch (err) {
-      toast(err instanceof Error ? err.message : '撤销失败');
+      if (!isStale()) toast(err instanceof Error ? err.message : '撤销失败');
     }
   } else if (state.mdUndoStack.length > 0) {
     state.mdDraft = state.mdUndoStack.pop();
     if (state.activeDoc.kind === 'markdown') {
       try {
-        await callStudio('studio_write', 'saveText', {
-          workingDir: state.workingDir,
-          path: state.activeDoc.path,
+        const res = await callStudio('studio_write', 'saveText', {
+          workingDir: targetDir,
+          path: targetPath,
           content: state.mdDraft,
         });
+        if (isStale()) return;
         state.mdDirty = false;
+        if (res?.mtimeMs) state.activeDoc.mtimeMs = res.mtimeMs;
+        state.canUndoDisk = Boolean(res?.canUndo);
       } catch (err) {
-        toast(err instanceof Error ? err.message : '撤销保存失败');
+        if (!isStale()) toast(err instanceof Error ? err.message : '撤销保存失败');
       }
     } else {
       state.mdDirty = true;
     }
+    if (isStale()) return;
     renderActiveDocument();
     docScroll.scrollTop = savedScroll;
+    schedulePersistSessionState(true);
     toast('已撤销上一次修改');
   } else if (state.activeDoc.kind === 'markdown' && state.canUndoDisk) {
     try {
       const res = await callStudio('studio_write', 'undoText', {
-        workingDir: state.workingDir,
-        path: state.activeDoc.path,
+        workingDir: targetDir,
+        path: targetPath,
       });
+      if (isStale()) return;
       state.canUndoDisk = Boolean(res.canUndo);
-      await openDocument(state.activeDoc.path, 'md', savedScroll);
-      toast('已撤销上一次修改');
+      await openDocument(targetPath, 'md', savedScroll, gen, { isReloadAfterMutation: true, preserveMdSub: true });
+      if (!isStale()) {
+        schedulePersistSessionState(true);
+        toast('已撤销上一次修改');
+      }
     } catch (err) {
-      toast(err instanceof Error ? err.message : '撤销失败');
+      if (!isStale()) toast(err instanceof Error ? err.message : '撤销失败');
     }
   }
 };
@@ -1000,6 +1291,7 @@ function renderStash() {
     rm.onclick = () => {
       state.stash.splice(idx, 1);
       renderStash();
+      schedulePersistSessionState(true);
     };
     head.append(meta, rm);
 
@@ -1012,7 +1304,10 @@ function renderStash() {
     noteInput.type = 'text';
     noteInput.placeholder = '填写修改要求（可选）…';
     noteInput.value = item.note || '';
-    noteInput.addEventListener('input', () => { item.note = noteInput.value; });
+    noteInput.addEventListener('input', () => {
+      item.note = noteInput.value;
+      schedulePersistSessionState(false);
+    });
 
     card.append(head, quote, noteInput);
     stashList.append(card);
@@ -1201,6 +1496,7 @@ selBtnStash.onclick = () => {
     note,
   });
   renderStash();
+  schedulePersistSessionState(true);
   toast(`已暂存到右侧待改清单（共 ${state.stash.length} 处）`);
 };
 
@@ -1254,18 +1550,22 @@ optWord.onclick = () => {
   }
   state.viewMode = 'word';
   renderActiveDocument();
+  schedulePersistSessionState(true);
 };
 optMd.onclick = () => {
   state.viewMode = 'md';
   renderActiveDocument();
+  schedulePersistSessionState(true);
 };
 subMdRead.onclick = () => {
   state.mdSub = 'read';
   renderActiveDocument();
+  schedulePersistSessionState(true);
 };
 subMdSource.onclick = () => {
   state.mdSub = 'source';
   renderActiveDocument();
+  schedulePersistSessionState(true);
 };
 engSession.onclick = () => {
   state.aiEngine = 'session';
@@ -1281,69 +1581,97 @@ engFast.onclick = () => {
 };
 
 // Stash interactions
+stashGlobalNote.addEventListener('input', () => {
+  schedulePersistSessionState(false);
+});
+docScroll.addEventListener('scroll', () => {
+  if (state.activeDoc && !state.isRestoring) {
+    schedulePersistSessionState(false);
+  }
+}, { passive: true });
 btnStashClear.onclick = () => {
   state.stash = [];
   stashGlobalNote.value = '';
   renderStash();
+  schedulePersistSessionState(true);
 };
 btnStashDraft.onclick = async () => {
   if (!state.stash.length) return;
+  const gen = loadGeneration;
   const ok = await insertIntoDraft(buildBatchPrompt());
-  if (ok) {
+  if (ok && gen === loadGeneration) {
     state.stash = [];
     stashGlobalNote.value = '';
     renderStash();
+    schedulePersistSessionState(true);
   }
 };
 btnStashSendAll.onclick = async () => {
   if (!state.stash.length || state.aiBusy) return;
+  const gen = loadGeneration;
   const entries = state.stash.map((s) => ({ ...s }));
   const globalNote = stashGlobalNote.value.trim();
   const ok = await runInlineAiEdits(entries, globalNote);
-  if (ok) {
+  if (ok && gen === loadGeneration) {
     state.stash = [];
     stashGlobalNote.value = '';
     renderStash();
+    schedulePersistSessionState(true);
   }
 };
 
 // Save handlers
 async function saveCurrent() {
   if (!state.activeDoc) return;
+  syncOpenInlineEditorIntoState();
+  const gen = loadGeneration;
+  const targetDir = state.workingDir;
+  const targetPath = state.activeDoc.path;
+  const isStale = () =>
+    gen !== loadGeneration ||
+    state.workingDir !== targetDir ||
+    state.activeDoc?.path !== targetPath;
+
   if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
     btnSave.disabled = true;
     try {
       const res = await callStudio('studio_write', 'saveDocx', {
-        workingDir: state.workingDir,
-        path: state.activeDoc.path,
+        workingDir: targetDir,
+        path: targetPath,
         paragraphEdits: [...state.docxParagraphEdits.values()],
         tableEdits: [...state.docxTableEdits.values()],
       });
+      if (isStale()) return;
       state.docxParagraphEdits.clear();
       state.docxTableEdits.clear();
       state.canUndoDisk = Boolean(res.canUndo);
       toast('Word 文档已保存（原排版已保留）');
-      await openDocument(state.activeDoc.path, 'word', docScroll.scrollTop);
+      await openDocument(targetPath, 'word', docScroll.scrollTop, gen, { isReloadAfterMutation: true });
+      if (!isStale()) schedulePersistSessionState(true);
     } catch (err) {
-      toast(err.message);
+      if (!isStale()) toast(err.message);
     } finally {
-      btnSave.disabled = false;
+      if (gen === loadGeneration) btnSave.disabled = false;
     }
   } else if (state.activeDoc.kind === 'markdown') {
     btnSave.disabled = true;
     try {
-      await callStudio('studio_write', 'saveText', {
-        workingDir: state.workingDir,
-        path: state.activeDoc.path,
+      const res = await callStudio('studio_write', 'saveText', {
+        workingDir: targetDir,
+        path: targetPath,
         content: state.mdDraft,
       });
+      if (isStale()) return;
       state.mdDirty = false;
+      if (res?.mtimeMs) state.activeDoc.mtimeMs = res.mtimeMs;
+      state.canUndoDisk = Boolean(res?.canUndo);
       updateTopActions();
+      schedulePersistSessionState(true);
       toast('Markdown 文档已保存');
     } catch (err) {
-      toast(err.message);
+      if (!isStale()) toast(err.message);
     } finally {
-      btnSave.disabled = false;
+      if (gen === loadGeneration) btnSave.disabled = false;
     }
   }
 }
@@ -1351,24 +1679,28 @@ async function saveCurrent() {
 btnSave.onclick = saveCurrent;
 btnSaveMd.onclick = async () => {
   if (!state.activeDoc || !state.workingDir) return;
+  const gen = loadGeneration;
+  const targetDir = state.workingDir;
   const base = state.activeDoc.path.replace(/\.docx$/i, '');
   const mdPath = `${base}.md`;
   btnSaveMd.disabled = true;
   try {
     await callStudio('studio_write', 'saveText', {
-      workingDir: state.workingDir,
+      workingDir: targetDir,
       path: mdPath,
       content: state.mdDraft,
     });
+    if (gen !== loadGeneration || !isSameDir(state.workingDir, targetDir)) return;
     state.mdDirty = false;
     state.sessionPaths.add(mdPath);
+    captureActiveDocState();
     updateTopActions();
     toast(`已保存 Markdown：${mdPath}`);
     await loadDocuments(mdPath);
   } catch (err) {
-    toast(err.message);
+    if (gen === loadGeneration) toast(err.message);
   } finally {
-    btnSaveMd.disabled = false;
+    if (gen === loadGeneration) btnSaveMd.disabled = false;
   }
 };
 
@@ -1406,6 +1738,8 @@ window.addEventListener('keydown', (e) => {
 
 btnOpenLocal.onclick = async (e) => {
   if (!state.activeDoc || !state.workingDir) return;
+  const gen = loadGeneration;
+  const docName = state.activeDoc.name;
   const mode = e.altKey ? 'reveal' : 'open';
   btnOpenLocal.disabled = true;
   try {
@@ -1414,33 +1748,150 @@ btnOpenLocal.onclick = async (e) => {
       path: state.activeDoc.path,
       mode,
     });
+    if (gen !== loadGeneration) return;
     if (mode === 'reveal') {
-      toast(`已在文件夹中定位：${state.activeDoc.name}`);
+      toast(`已在文件夹中定位：${docName}`);
     } else if (isDirty()) {
-      toast(`已用本地应用打开：${state.activeDoc.name}（注意：侧栏还有未保存改动）`, 3600);
+      toast(`已用本地应用打开：${docName}（注意：侧栏还有未保存改动）`, 3600);
     } else {
-      toast(`已用本地应用打开：${state.activeDoc.name}`);
+      toast(`已用本地应用打开：${docName}`);
     }
   } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), 3400);
+    if (gen === loadGeneration) toast(err instanceof Error ? err.message : String(err), 3400);
   } finally {
-    btnOpenLocal.disabled = false;
+    if (gen === loadGeneration) btnOpenLocal.disabled = false;
   }
 };
+
+let loadGeneration = 0;
+
+function clearActiveDocumentState() {
+  hidePopover();
+  closeDocPopover();
+  window.getSelection()?.removeAllRanges();
+  setAiBusy(false);
+  btnSave.disabled = false;
+  btnSaveMd.disabled = false;
+  btnOpenLocal.disabled = false;
+  state.activeDoc = null;
+  state.viewMode = 'word';
+  state.mdSub = 'read';
+  state.docxParagraphEdits.clear();
+  state.docxTableEdits.clear();
+  state.mdDraft = '';
+  state.mdDirty = false;
+  state.mdUndoStack = [];
+  state.canUndoDisk = false;
+  state.stash = [];
+  state.flashPIndices.clear();
+  if (stashGlobalNote) stashGlobalNote.value = '';
+  if (docScroll) docScroll.scrollTop = 0;
+  renderStash();
+  syncTriggerHeader();
+  syncModeRail();
+  updateTopActions();
+}
+
+function resetSessionState() {
+  clearTimeout(persistTimer);
+  persistTimer = null;
+  loadGeneration++;
+  docListRefreshGen++;
+  lastAutoSyncAt = 0;
+  state.isRestoring = false;
+  clearToast();
+  state.docs = [];
+  state.sessionPaths.clear();
+  state.docStates.clear();
+  state.docFilter = 'session';
+  state.docQuery = '';
+  if (docSearch) docSearch.value = '';
+  state.showRepoDocs = false;
+  state.requestedPath = null;
+  state.lastConsumedInputPath = null;
+  clearActiveDocumentState();
+  docListEl.replaceChildren();
+  docRepoFooter.hidden = true;
+  docStage.replaceChildren();
+}
+
+function renderNoSessionDocEmpty() {
+  const userWorkspaceDocs = state.docs.filter((d) => !d.isRepoDoc || state.sessionPaths.has(d.path));
+  const browseCount = userWorkspaceDocs.length || state.docs.length;
+  if (state.docs.length === 0) {
+    renderEmpty(
+      '当前对话暂无文档',
+      '让 Cindy 生成一份 Word 或 Markdown 文档后，这里会自动展示并支持划词编辑。'
+    );
+    return;
+  }
+  renderEmpty(
+    '当前对话暂无文档',
+    '在当前对话中生成或提及 Word / Markdown 文档后会自动打开；也可以浏览并打开工作区已有文档。',
+    {
+      label: `浏览工作区文档（${browseCount}）`,
+      onClick: () => {
+        setDocFilter('all');
+        openDocPopover();
+      },
+    }
+  );
+}
 
 let lastAutoSyncAt = 0;
 async function syncActiveDocIfChanged() {
   const now = Date.now();
   if (now - lastAutoSyncAt < 1500) return;
-  if (!state.workingDir || !state.activeDoc || isDirty() || state.aiBusy) return;
+  if (!state.workingDir || state.aiBusy || state.isRestoring) return;
+  if (docStage?.querySelector?.('textarea.inline-editor')) return;
+  if (!state.activeDoc) {
+    lastAutoSyncAt = now;
+    const gen = loadGeneration;
+    const reqDir = state.workingDir;
+    const reqSession = state.sessionId;
+    try {
+      const [res, savedSnap] = await Promise.all([
+        callStudio('studio_read', 'listDocs', {
+          workingDir: reqDir,
+          ...(reqSession ? { sessionId: reqSession } : {}),
+        }),
+        fetchSavedSessionSnapshot(getSessionKey(reqSession, reqDir), reqDir),
+      ]);
+      if (gen !== loadGeneration || !isSameDir(reqDir, state.workingDir) || (reqSession && !isSameSession(reqSession, state.sessionId))) return;
+      if (savedSnap) mergeSavedSessionSnapshot(savedSnap);
+      state.docs = (Array.isArray(res.docs) ? res.docs : []).map((d) =>
+        state.sessionPaths.has(d.path) ? { ...d, inSession: true } : d
+      );
+      const targetDoc =
+        (savedSnap?.activeDocPath && state.docs.find((d) => d.path === savedSnap.activeDocPath)) ||
+        pickSessionDoc(state.docs);
+      if (targetDoc) {
+        await openDocument(targetDoc.path, null, null, gen);
+      } else {
+        syncTriggerHeader();
+        renderNoSessionDocEmpty();
+      }
+    } catch {
+      // Ignore transient list errors
+    }
+    return;
+  }
+  if (isDirty()) return;
   lastAutoSyncAt = now;
+  const gen = loadGeneration;
+  const activePath = state.activeDoc.path;
   try {
     const st = await callStudio('studio_read', 'stat', {
       workingDir: state.workingDir,
-      path: state.activeDoc.path,
+      path: activePath,
     });
+    if (gen !== loadGeneration || state.activeDoc?.path !== activePath) return;
+    if (isDirty() || docStage?.querySelector?.('textarea.inline-editor')) return;
     if (st?.mtimeMs && state.activeDoc.mtimeMs && Math.abs(st.mtimeMs - state.activeDoc.mtimeMs) > 50) {
-      await openDocument(state.activeDoc.path, state.viewMode, docScroll.scrollTop);
+      await openDocument(activePath, state.viewMode, docScroll.scrollTop, gen, {
+        isExternalSync: true,
+        preserveMdSub: true,
+      });
     }
   } catch {
     // Ignore transient stat errors
@@ -1448,15 +1899,63 @@ async function syncActiveDocIfChanged() {
 }
 
 window.addEventListener('focus', () => { void syncActiveDocIfChanged(); });
+window.addEventListener('blur', () => { flushPersistSessionState(); });
+window.addEventListener('pagehide', () => { flushPersistSessionState(); });
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') void syncActiveDocIfChanged();
+  if (document.visibilityState === 'hidden') {
+    flushPersistSessionState();
+  } else if (document.visibilityState === 'visible') {
+    void syncActiveDocIfChanged();
+  }
 });
 
+function mergeSavedSessionSnapshot(savedSnap) {
+  if (!savedSnap || typeof savedSnap !== 'object') return;
+  if (Array.isArray(savedSnap.sessionPaths)) {
+    for (const p of savedSnap.sessionPaths) {
+      if (typeof p === 'string' && p.trim()) state.sessionPaths.add(p.trim());
+    }
+  }
+  if (savedSnap.activeDocPath) {
+    state.sessionPaths.add(savedSnap.activeDocPath);
+  }
+  if (['session', 'docx', 'md', 'all'].includes(savedSnap.docFilter)) {
+    state.docFilter = savedSnap.docFilter;
+  }
+  if (typeof savedSnap.showRepoDocs === 'boolean') {
+    state.showRepoDocs = savedSnap.showRepoDocs;
+  }
+  if (savedSnap.consumedInputPath && !state.lastConsumedInputPath) {
+    state.lastConsumedInputPath = savedSnap.consumedInputPath;
+  }
+  if (savedSnap.docs && typeof savedSnap.docs === 'object') {
+    for (const [docPath, docSnap] of Object.entries(savedSnap.docs)) {
+      if (!docPath || !docSnap || typeof docSnap !== 'object') continue;
+      const existing = state.docStates.get(docPath);
+      if (!existing || (docSnap.updatedAt || 0) >= (existing.updatedAt || 0)) {
+        state.docStates.set(docPath, docSnap);
+      }
+    }
+  }
+}
+
 // Document loading
-async function openDocument(relPath, preserveMode = null, restoreScrollTop = 0) {
+async function openDocument(relPath, preserveMode = null, restoreScrollTop = null, expectedGen = null, opts = {}) {
   if (!state.workingDir || !relPath) return;
+  const gen = expectedGen ?? ++loadGeneration;
+  const reqDir = state.workingDir;
   const switchingDoc = state.activeDoc?.path !== relPath;
+  const isReloadAfterMutation = Boolean(opts.isReloadAfterMutation);
+  const isExternalSync = Boolean(opts.isExternalSync);
+  const preserveMdSub = Boolean(opts.preserveMdSub);
+  const prevMdSub = state.mdSub;
+
+  if (switchingDoc && state.activeDoc) {
+    captureActiveDocState();
+  }
+
   if (switchingDoc) {
+    hidePopover();
     docStage.replaceChildren();
     const loading = document.createElement('div');
     loading.className = 'paper empty-card';
@@ -1466,19 +1965,17 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = 0) 
 
   try {
     const file = await callStudio('studio_read', 'open', {
-      workingDir: state.workingDir,
+      workingDir: reqDir,
       path: relPath,
     });
+    if (gen !== loadGeneration || !isSameDir(reqDir, state.workingDir)) return;
+
     state.activeDoc = file;
+    state.sessionPaths.add(file.path);
     state.docxParagraphEdits.clear();
     state.docxTableEdits.clear();
     state.mdDirty = false;
     state.canUndoDisk = Boolean(file.canUndo);
-    if (switchingDoc) {
-      state.mdUndoStack = [];
-      state.stash = [];
-      renderStash();
-    }
 
     if (file.kind === 'docx') {
       state.mdDraft = file.doc?.markdown || '';
@@ -1487,74 +1984,219 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = 0) 
       state.mdDraft = file.content || '';
       state.viewMode = 'md';
     }
-    state.mdSub = 'read';
+    state.mdSub = (!switchingDoc && preserveMdSub) ? prevMdSub : 'read';
+
+    let finalScroll = typeof restoreScrollTop === 'number' && Number.isFinite(restoreScrollTop)
+      ? Math.max(0, restoreScrollTop)
+      : 0;
+    let restoredUnsavedOverChangedDisk = false;
+
+    if (!isReloadAfterMutation && !isExternalSync) {
+      const cached = state.docStates.get(file.path) || null;
+      if (switchingDoc) {
+        state.mdUndoStack = [];
+        state.stash = [];
+        if (stashGlobalNote) stashGlobalNote.value = '';
+      }
+
+      if (cached) {
+        if (Array.isArray(cached.stash)) {
+          state.stash = cached.stash.map((s) => ({ ...s }));
+        }
+        if (stashGlobalNote && typeof cached.stashGlobalNote === 'string') {
+          stashGlobalNote.value = cached.stashGlobalNote;
+        }
+        if (file.kind === 'docx' && !preserveMode && (cached.viewMode === 'word' || cached.viewMode === 'md')) {
+          state.viewMode = cached.viewMode;
+        }
+        if (cached.mdSub === 'read' || cached.mdSub === 'source') {
+          state.mdSub = cached.mdSub;
+        }
+        if (restoreScrollTop === null || restoreScrollTop === undefined) {
+          finalScroll = Number.isFinite(Number(cached.scrollTop)) ? Math.max(0, Number(cached.scrollTop)) : 0;
+        }
+
+        const diskChanged = Boolean(
+          cached.baseMtimeMs &&
+          file.mtimeMs &&
+          Math.abs(file.mtimeMs - cached.baseMtimeMs) > 50
+        );
+
+        let restoredAnyUnsaved = false;
+        if (file.kind === 'docx' && Array.isArray(file.doc?.blocks)) {
+          const validP = new Set(
+            file.doc.blocks.filter((b) => b.kind === 'paragraph').map((b) => b.pIndex)
+          );
+          const validTables = new Map(
+            file.doc.blocks.filter((b) => b.kind === 'table').map((b) => [b.tIndex, b])
+          );
+          if (Array.isArray(cached.docxParagraphEdits)) {
+            for (const ed of cached.docxParagraphEdits) {
+              if (ed && validP.has(ed.pIndex) && typeof ed.text === 'string') {
+                state.docxParagraphEdits.set(ed.pIndex, { pIndex: ed.pIndex, text: ed.text });
+                restoredAnyUnsaved = true;
+              }
+            }
+          }
+          if (Array.isArray(cached.docxTableEdits)) {
+            for (const ed of cached.docxTableEdits) {
+              const tbl = ed ? validTables.get(ed.tIndex) : null;
+              if (
+                tbl &&
+                ed.key &&
+                tbl.rows?.[ed.rowIndex]?.[ed.colIndex] !== undefined &&
+                typeof ed.text === 'string'
+              ) {
+                state.docxTableEdits.set(ed.key, {
+                  tIndex: ed.tIndex,
+                  rowIndex: ed.rowIndex,
+                  colIndex: ed.colIndex,
+                  text: ed.text,
+                });
+                restoredAnyUnsaved = true;
+              }
+            }
+          }
+        }
+
+        if (cached.mdDirty && typeof cached.mdDraft === 'string') {
+          state.mdDraft = cached.mdDraft;
+          state.mdDirty = true;
+          restoredAnyUnsaved = true;
+        }
+
+        if (Array.isArray(cached.mdUndoStack) && cached.mdUndoStack.length > 0 && (!diskChanged || state.mdDirty)) {
+          state.mdUndoStack = cached.mdUndoStack.slice(-20);
+        }
+
+        if (diskChanged && restoredAnyUnsaved) {
+          restoredUnsavedOverChangedDisk = true;
+        }
+      }
+      renderStash();
+    }
+
     renderActiveDocument();
-    if (restoreScrollTop > 0) docScroll.scrollTop = restoreScrollTop;
+    if (finalScroll > 0) docScroll.scrollTop = finalScroll;
+    if (!opts.skipPersist) {
+      schedulePersistSessionState(true);
+    }
+    if (restoredUnsavedOverChangedDisk) {
+      toast('检测到文件在外部被更新，已保留你的未保存草稿', 3800);
+    }
   } catch (err) {
+    if (gen !== loadGeneration) return;
+    clearActiveDocumentState();
     renderEmpty('打开失败', err instanceof Error ? err.message : String(err));
   }
 }
 
-function pickDefaultDoc(docs) {
+function pickSessionDoc(docs) {
   return (
     docs.find((d) => d.inSession && (!d.isRepoDoc || state.sessionPaths.has(d.path))) ||
     docs.find((d) => d.inSession) ||
-    docs.find((d) => d.kind === 'docx') ||
-    docs.find((d) => !d.isRepoDoc) ||
-    docs[0]
+    null
   );
 }
 
 async function loadDocuments(preferredPath = null, preserveMode = null) {
+  const gen = ++loadGeneration;
   if (!state.workingDir) {
+    clearActiveDocumentState();
     renderEmpty('未找到工作目录', '请在已绑定本地目录的 Cindy 任务中打开编辑模式。');
     return;
   }
+  state.isRestoring = true;
+  const reqDir = state.workingDir;
+  const reqSession = state.sessionId;
+  const sessionKey = getSessionKey(reqSession, reqDir);
   try {
-    const res = await callStudio('studio_read', 'listDocs', {
-      workingDir: state.workingDir,
-      ...(state.sessionId ? { sessionId: state.sessionId } : {}),
-    });
-    const wanted = preferredPath || state.requestedPath || state.activeDoc?.path || null;
-    if (preferredPath || state.requestedPath) {
-      state.sessionPaths.add(preferredPath || state.requestedPath);
+    const [res, savedSnap] = await Promise.all([
+      callStudio('studio_read', 'listDocs', {
+        workingDir: reqDir,
+        ...(reqSession ? { sessionId: reqSession } : {}),
+      }),
+      fetchSavedSessionSnapshot(sessionKey, reqDir),
+    ]);
+    if (
+      gen !== loadGeneration ||
+      !isSameDir(reqDir, state.workingDir) ||
+      (reqSession && !isSameSession(reqSession, state.sessionId))
+    ) return;
+
+    if (savedSnap) {
+      mergeSavedSessionSnapshot(savedSnap);
+    }
+
+    // Ignore stale hostContext input.path if it was already consumed for this session
+    let explicitPath = preferredPath || state.requestedPath || null;
+    if (
+      !preferredPath &&
+      explicitPath &&
+      savedSnap?.consumedInputPath &&
+      explicitPath === savedSnap.consumedInputPath &&
+      savedSnap.activeDocPath &&
+      savedSnap.activeDocPath !== explicitPath
+    ) {
+      explicitPath = null;
+    }
+    if (explicitPath) {
+      state.sessionPaths.add(explicitPath);
     }
     state.docs = (Array.isArray(res.docs) ? res.docs : []).map((d) =>
       state.sessionPaths.has(d.path) ? { ...d, inSession: true } : d
     );
+    state.requestedPath = null;
 
-    if (state.docs.length === 0) {
-      state.activeDoc = null;
-      syncTriggerHeader();
-      renderEmpty('工作区暂无文档', '让 Cindy 生成一份 Word 或 Markdown 文档后，打开左上角文档选择器即可开始编辑。');
+    const matched =
+      (explicitPath && state.docs.find((d) => d.path === explicitPath)) ||
+      (state.activeDoc?.path && state.docs.find((d) => d.path === state.activeDoc.path)) ||
+      (savedSnap?.activeDocPath && state.docs.find((d) => d.path === savedSnap.activeDocPath)) ||
+      pickSessionDoc(state.docs);
+
+    if (!matched) {
+      clearActiveDocumentState();
+      renderNoSessionDocEmpty();
       return;
     }
 
-    state.requestedPath = null;
-    const matched = (wanted && state.docs.find((d) => d.path === wanted)) || pickDefaultDoc(state.docs);
-    await openDocument(matched.path, preserveMode);
+    await openDocument(matched.path, preserveMode, null, gen, { skipPersist: true });
+    if (gen === loadGeneration) {
+      state.isRestoring = false;
+      schedulePersistSessionState(true);
+    }
   } catch (err) {
+    if (gen !== loadGeneration) return;
+    clearActiveDocumentState();
     renderEmpty('加载文档列表失败', err instanceof Error ? err.message : String(err));
+  } finally {
+    if (gen === loadGeneration) {
+      state.isRestoring = false;
+    }
   }
 }
 
-let resolving = false;
+let resolvingGen = -1;
 async function ensureWorkspace() {
-  if (state.workingDir || resolving) return;
-  resolving = true;
+  if (state.workingDir) return;
+  const gen = ++loadGeneration;
+  resolvingGen = gen;
+  const reqSession = state.sessionId || '';
   try {
-    const r = await callStudio('studio_read', 'resolveSession', { sessionId: state.sessionId || '' });
+    const r = await callStudio('studio_read', 'resolveSession', { sessionId: reqSession });
+    if (gen !== loadGeneration) return;
     if (r?.sessionId && !state.sessionId) state.sessionId = r.sessionId;
     if (r?.workingDir) {
-      state.workingDir = r.workingDir;
+      state.workingDir = normalizeDir(r.workingDir);
       await loadDocuments();
     } else {
+      clearActiveDocumentState();
       renderEmpty('未检测到本地工作目录', '请在绑定了本地项目目录的任务中打开编辑模式。');
     }
   } catch (err) {
+    if (gen !== loadGeneration) return;
+    clearActiveDocumentState();
     renderEmpty('无法读取任务目录', err instanceof Error ? err.message : String(err));
-  } finally {
-    resolving = false;
   }
 }
 
@@ -1572,26 +2214,110 @@ function syncHostContext() {
     cindyCtx.context?.task?.id ||
     cindyCtx.context?.task?.sessionId ||
     null;
-  if (nextSessionId) state.sessionId = nextSessionId;
-
-  if (cindyCtx.input?.path && !state.activeDoc) {
-    state.requestedPath = cindyCtx.input.path;
-    state.sessionPaths.add(cindyCtx.input.path);
-  }
-
-  const nextDir =
+  const nextDirRaw =
     cindyCtx.context?.workingDir ||
     cindyCtx.context?.workdir ||
     cindyCtx.context?.task?.workingDir ||
     cindyCtx.context?.task?.working_dir ||
     cindyCtx.context?.task?.workdir ||
     null;
+  const nextDir = normalizeDir(nextDirRaw) || null;
+  const inputPath = typeof cindyCtx.input?.path === 'string' && cindyCtx.input.path.trim()
+    ? cindyCtx.input.path.trim()
+    : null;
 
-  if (nextDir && nextDir !== state.workingDir) {
+  const hasExplicitNullSession = Boolean(
+    cindyCtx.source &&
+    Object.prototype.hasOwnProperty.call(cindyCtx.source, 'sessionId') &&
+    cindyCtx.source.sessionId === null
+  );
+  const sessionCleared = hasExplicitNullSession && !nextSessionId && state.sessionId !== null;
+  const sessionChanged = Boolean(nextSessionId && state.sessionId && !isSameSession(nextSessionId, state.sessionId));
+  const sessionHydratedWithDir = Boolean(nextSessionId && !state.sessionId && state.workingDir);
+  const dirChanged = Boolean(nextDir && state.workingDir && !isSameDir(nextDir, state.workingDir));
+
+  if (sessionCleared) {
+    flushPersistSessionState();
+    resetSessionState();
+    state.sessionId = null;
+    state.workingDir = null;
+    renderEmpty('当前对话暂无文档', '请在已绑定本地目录的 Cindy 对话中打开编辑模式。');
+    return;
+  }
+
+  if (sessionChanged) {
+    flushPersistSessionState();
+    resetSessionState();
+    state.sessionId = nextSessionId;
+    state.workingDir = nextDir || null;
+    if (inputPath) {
+      state.requestedPath = inputPath;
+      state.lastConsumedInputPath = inputPath;
+      state.sessionPaths.add(inputPath);
+    }
+    if (state.workingDir) {
+      void loadDocuments();
+    } else {
+      void ensureWorkspace();
+    }
+    return;
+  }
+
+  if (sessionHydratedWithDir) {
+    if (dirChanged) {
+      flushPersistSessionState();
+      resetSessionState();
+      state.sessionId = nextSessionId;
+      state.workingDir = nextDir;
+      if (inputPath) {
+        state.requestedPath = inputPath;
+        state.lastConsumedInputPath = inputPath;
+        state.sessionPaths.add(inputPath);
+      }
+      void loadDocuments();
+      return;
+    }
+    // Same workspace, sessionId arrived late: keep any active editing state intact
+    state.sessionId = nextSessionId;
+    if (state.activeDoc) {
+      schedulePersistSessionState(true);
+      void refreshDocListOnly();
+    } else {
+      void loadDocuments();
+    }
+    return;
+  }
+
+  if (nextSessionId && !state.sessionId) {
+    state.sessionId = nextSessionId;
+  }
+
+  const isNewInputPath = Boolean(inputPath && inputPath !== state.lastConsumedInputPath);
+  if (isNewInputPath && !state.activeDoc) {
+    state.requestedPath = inputPath;
+    state.lastConsumedInputPath = inputPath;
+    state.sessionPaths.add(inputPath);
+  }
+
+  if (dirChanged) {
+    flushPersistSessionState();
+    resetSessionState();
+    state.workingDir = nextDir;
+    if (inputPath) {
+      state.requestedPath = inputPath;
+      state.lastConsumedInputPath = inputPath;
+      state.sessionPaths.add(inputPath);
+    }
+    void loadDocuments();
+  } else if (nextDir && !state.workingDir) {
     state.workingDir = nextDir;
     void loadDocuments();
   } else if (!state.workingDir) {
     void ensureWorkspace();
+  } else if (isNewInputPath && state.activeDoc && inputPath !== state.activeDoc.path) {
+    state.lastConsumedInputPath = inputPath;
+    state.sessionPaths.add(inputPath);
+    void openDocument(inputPath);
   }
 }
 
@@ -1599,19 +2325,41 @@ app.onhostcontextchanged = syncHostContext;
 app.ontoolresult = (result) => {
   const init = result?._meta?.studioInit;
   if (!init) return;
-  if (init.sessionId && !state.sessionId) state.sessionId = init.sessionId;
-  if (init.initialPath) {
-    state.requestedPath = init.initialPath;
-    state.sessionPaths.add(init.initialPath);
+  const initDir = normalizeDir(init.workingDir) || null;
+  const initPath = typeof init.initialPath === 'string' && init.initialPath.trim() ? init.initialPath.trim() : null;
+
+  if (init.sessionId && state.sessionId && !isSameSession(init.sessionId, state.sessionId)) {
+    flushPersistSessionState();
+    resetSessionState();
+    state.sessionId = init.sessionId;
+    state.workingDir = initDir || null;
+  } else if (init.sessionId && !state.sessionId) {
+    state.sessionId = init.sessionId;
   }
-  if (init.workingDir && !state.workingDir) {
-    state.workingDir = init.workingDir;
-    void loadDocuments(init.initialPath);
-  } else if (init.initialPath && state.workingDir) {
-    void openDocument(init.initialPath);
+  if (initPath) {
+    state.requestedPath = initPath;
+    state.lastConsumedInputPath = initPath;
+    state.sessionPaths.add(initPath);
+  }
+  if (initDir && (!state.workingDir || !isSameDir(initDir, state.workingDir))) {
+    flushPersistSessionState();
+    resetSessionState();
+    state.workingDir = initDir;
+    if (init.sessionId) state.sessionId = init.sessionId;
+    if (initPath) {
+      state.requestedPath = initPath;
+      state.lastConsumedInputPath = initPath;
+      state.sessionPaths.add(initPath);
+    }
+    void loadDocuments(initPath);
+  } else if (initPath && state.workingDir) {
+    void openDocument(initPath);
+  } else if (initDir && !state.activeDoc) {
+    void loadDocuments(initPath);
   }
 };
 app.onteardown = async () => {
+  flushPersistSessionState();
   lifetime.abort();
   return {};
 };
@@ -1620,11 +2368,14 @@ async function boot() {
   initChips();
   renderStash();
   syncEngineRail();
+  syncTriggerHeader();
+  updateTopActions();
   try {
     await app.connect();
     syncHostContext();
-    if (!state.workingDir) await ensureWorkspace();
+    if (!state.workingDir && resolvingGen !== loadGeneration) await ensureWorkspace();
   } catch (err) {
+    clearActiveDocumentState();
     renderEmpty('连接未完成', err instanceof Error ? err.message : '请重新打开编辑模式');
   }
 }

@@ -905,6 +905,12 @@ html, body {
 }
 .empty-card h3 { margin: 0 0 8px; font-size: 16px; color: var(--text-0); }
 .empty-card p { margin: 0; font-size: 13px; line-height: 1.65; }
+.empty-card-actions {
+  margin-top: 18px;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
 
 /* Toast */
 .toast {

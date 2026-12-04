@@ -5,8 +5,9 @@
   "name": "Edit Mode",
   "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
   "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
-  "version": "2.4.0",
-  "releaseNotes": "Minimalist editorial redesign, categorized newest-first document picker defaulting to current-session docs (with one-click workspace view and collapsed code-repo docs), top-right Local Open button (Option/Alt+click to reveal in Finder/Explorer), automatic silent sync without a manual refresh button, and a cleaner top bar.",
+  "version": "2.4.3",
+  "icon": "assets/icon.png",
+  "releaseNotes": "Compared with 2.4.0: preserve active document, view mode, scroll position, unsaved Word/Markdown edits, undo history, and batch-edit stash across window switches, session switches, and sidebar reloads via per-session persistence; prevent false session resets, stale input path overrides, and post-save reload loops; add boundary-aware session document matching, clean async state isolation on session switch, a workspace document browse action on empty state, and deduplicated titlebar/menu/tab labels.",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -54,7 +55,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat"]
+            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat", "getSessionState"]
           },
           "payload": {
             "type": "object"
@@ -72,7 +73,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "undoText"]
+            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "undoText", "saveSessionState"]
           },
           "payload": {
             "type": "object"
@@ -165,7 +166,7 @@
       "views": [
         {
           "id": "studio",
-          "title": "编辑模式",
+          "title": "文档工作台",
           "resourceUri": "ui://sidecar-studio/v1",
           "scope": "task"
         }
@@ -173,7 +174,7 @@
       "contributions": [
         {
           "id": "titlebar-editor",
-          "title": "编辑模式",
+          "title": "打开文档",
           "position": "window.titlebar",
           "view": "studio",
           "icon": "chart-column"
@@ -182,7 +183,7 @@
       "commands": [
         {
           "id": "open-studio",
-          "title": "打开编辑模式",
+          "title": "打开文档",
           "view": "studio",
           "shortcut": "Mod+Alt+Shift+E"
         }

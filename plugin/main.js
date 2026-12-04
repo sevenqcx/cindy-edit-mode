@@ -50,6 +50,277 @@ function parseMcpJson(result) {
   }
 }
 
+// Per-session editor state persistence (full fidelity in memory + compact backup in /kv)
+const MAX_STORED_SESSIONS = 16;
+const MAX_DOCS_PER_SESSION = 12;
+const MAX_KV_STATE_BYTES = 44000;
+const sessionStateStore = new Map();
+let kvHydratePromise = null;
+let kvPersistTimer = null;
+
+function normalizeDirPath(dir) {
+  if (typeof dir !== 'string') return '';
+  const trimmed = dir.trim();
+  if (!trimmed) return '';
+  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') : trimmed;
+}
+
+function utf8ByteLength(str) {
+  try {
+    return new TextEncoder().encode(str).length;
+  } catch {
+    return str.length * 2;
+  }
+}
+
+function sanitizeDocState(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const viewMode = raw.viewMode === 'md' ? 'md' : 'word';
+  const mdSub = raw.mdSub === 'source' ? 'source' : 'read';
+  const scrollTop = Number.isFinite(Number(raw.scrollTop)) ? Math.max(0, Math.round(Number(raw.scrollTop))) : 0;
+  const baseMtimeMs = Number.isFinite(Number(raw.baseMtimeMs)) ? Number(raw.baseMtimeMs) : null;
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
+
+  const docxParagraphEdits = Array.isArray(raw.docxParagraphEdits)
+    ? raw.docxParagraphEdits
+      .filter((e) => e && Number.isInteger(Number(e.pIndex)) && typeof e.text === 'string')
+      .slice(0, 300)
+      .map((e) => ({ pIndex: Number(e.pIndex), text: e.text }))
+    : [];
+
+  const docxTableEdits = Array.isArray(raw.docxTableEdits)
+    ? raw.docxTableEdits
+      .filter((e) => e && typeof e.key === 'string' && typeof e.text === 'string')
+      .slice(0, 300)
+      .map((e) => ({
+        key: e.key,
+        tIndex: Number(e.tIndex) || 0,
+        rowIndex: Number(e.rowIndex) || 0,
+        colIndex: Number(e.colIndex) || 0,
+        text: e.text,
+      }))
+    : [];
+
+  const mdDirty = Boolean(raw.mdDirty);
+  const mdUndoStack = Array.isArray(raw.mdUndoStack)
+    ? raw.mdUndoStack.filter((s) => typeof s === 'string').slice(-20)
+    : [];
+  const mdDraft = (mdDirty || mdUndoStack.length > 0) && typeof raw.mdDraft === 'string'
+    ? raw.mdDraft
+    : null;
+
+  const stash = Array.isArray(raw.stash)
+    ? raw.stash
+      .filter((s) => s && typeof s.text === 'string' && s.text.length > 0)
+      .slice(0, 60)
+      .map((s) => ({
+        id: typeof s.id === 'string' ? s.id : `stash-${Date.now()}`,
+        text: s.text,
+        location: typeof s.location === 'string' ? s.location : '',
+        context: typeof s.context === 'string' ? s.context.slice(0, 800) : '',
+        target: s.target && typeof s.target === 'object' ? s.target : { kind: 'md-read' },
+        note: typeof s.note === 'string' ? s.note : '',
+      }))
+    : [];
+
+  const stashGlobalNote = typeof raw.stashGlobalNote === 'string' ? raw.stashGlobalNote.slice(0, 2000) : '';
+
+  return {
+    updatedAt,
+    viewMode,
+    mdSub,
+    scrollTop,
+    baseMtimeMs,
+    docxParagraphEdits,
+    docxTableEdits,
+    mdDraft,
+    mdDirty,
+    mdUndoStack,
+    stash,
+    stashGlobalNote,
+  };
+}
+
+function sanitizeSessionSnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const workingDir = normalizeDirPath(raw.workingDir);
+  const activeDocPath = typeof raw.activeDocPath === 'string' && raw.activeDocPath.trim() ? raw.activeDocPath.trim() : null;
+  const consumedInputPath = typeof raw.consumedInputPath === 'string' && raw.consumedInputPath.trim() ? raw.consumedInputPath.trim() : null;
+  const sessionPaths = Array.isArray(raw.sessionPaths)
+    ? [...new Set(raw.sessionPaths.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim()))].slice(0, 40)
+    : [];
+  const docFilter = ['session', 'docx', 'md', 'all'].includes(raw.docFilter) ? raw.docFilter : 'session';
+  const showRepoDocs = Boolean(raw.showRepoDocs);
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
+
+  const docs = {};
+  if (raw.docs && typeof raw.docs === 'object') {
+    const entries = Object.entries(raw.docs)
+      .filter(([k, v]) => typeof k === 'string' && k.trim() && v && typeof v === 'object')
+      .map(([k, v]) => [k.trim(), sanitizeDocState(v)])
+      .filter(([, v]) => Boolean(v))
+      .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+      .slice(0, MAX_DOCS_PER_SESSION);
+    for (const [k, v] of entries) {
+      docs[k] = v;
+    }
+  }
+
+  return {
+    updatedAt,
+    workingDir,
+    activeDocPath,
+    consumedInputPath,
+    sessionPaths,
+    docFilter,
+    showRepoDocs,
+    docs,
+  };
+}
+
+function pruneSessionStore() {
+  if (sessionStateStore.size <= MAX_STORED_SESSIONS) return;
+  const ordered = [...sessionStateStore.entries()].sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  sessionStateStore.clear();
+  for (const [k, v] of ordered.slice(0, MAX_STORED_SESSIONS)) {
+    sessionStateStore.set(k, v);
+  }
+}
+
+async function hydrateSessionStoreFromKv() {
+  if (kvHydratePromise) return kvHydratePromise;
+  kvHydratePromise = (async () => {
+    try {
+      if (typeof fetch !== 'function') return;
+      const res = await fetch('/kv');
+      if (!res || !res.ok) return;
+      const kv = await res.json();
+      const saved = kv && typeof kv === 'object' ? kv.studioSessionStates : null;
+      if (!saved || typeof saved !== 'object') return;
+      for (const [key, raw] of Object.entries(saved)) {
+        if (!key || typeof key !== 'string') continue;
+        const clean = sanitizeSessionSnapshot(raw);
+        if (!clean) continue;
+        const existing = sessionStateStore.get(key);
+        if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
+          sessionStateStore.set(key, clean);
+        }
+      }
+      pruneSessionStore();
+    } catch {
+      // Non-fatal: in-memory store still works
+    }
+  })();
+  return kvHydratePromise;
+}
+
+function buildCompactKvPayload() {
+  const ordered = [...sessionStateStore.entries()]
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+    .slice(0, 10);
+
+  const cloneWithLimits = (sessions, opts) => {
+    const out = {};
+    for (const [key, snap] of sessions) {
+      const docsOut = {};
+      const docEntries = Object.entries(snap.docs || {})
+        .sort((a, b) => {
+          if (a[0] === snap.activeDocPath) return -1;
+          if (b[0] === snap.activeDocPath) return 1;
+          return (b[1].updatedAt || 0) - (a[1].updatedAt || 0);
+        })
+        .slice(0, opts.maxDocs);
+
+      for (const [docPath, d] of docEntries) {
+        const keepDraft = opts.maxDraftLen > 0 && typeof d.mdDraft === 'string' && d.mdDraft.length <= opts.maxDraftLen;
+        const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack)
+          ? d.mdUndoStack.slice(-opts.maxUndo).filter((s) => s.length <= opts.maxDraftLen)
+          : [];
+        docsOut[docPath] = {
+          updatedAt: d.updatedAt,
+          viewMode: d.viewMode,
+          mdSub: d.mdSub,
+          scrollTop: d.scrollTop,
+          baseMtimeMs: d.baseMtimeMs,
+          docxParagraphEdits: opts.keepEdits ? d.docxParagraphEdits : [],
+          docxTableEdits: opts.keepEdits ? d.docxTableEdits : [],
+          mdDraft: keepDraft ? d.mdDraft : null,
+          mdDirty: keepDraft ? d.mdDirty : false,
+          mdUndoStack: keepUndo,
+          stash: d.stash,
+          stashGlobalNote: d.stashGlobalNote,
+        };
+      }
+      out[key] = {
+        updatedAt: snap.updatedAt,
+        workingDir: snap.workingDir,
+        activeDocPath: snap.activeDocPath,
+        consumedInputPath: snap.consumedInputPath || null,
+        sessionPaths: snap.sessionPaths.slice(0, 20),
+        docFilter: snap.docFilter,
+        showRepoDocs: snap.showRepoDocs,
+        docs: docsOut,
+      };
+    }
+    return out;
+  };
+
+  const tiers = [
+    { limit: 10, maxDocs: 6, maxDraftLen: 16000, maxUndo: 3, keepEdits: true },
+    { limit: 8, maxDocs: 4, maxDraftLen: 10000, maxUndo: 0, keepEdits: true },
+    { limit: 5, maxDocs: 3, maxDraftLen: 4000, maxUndo: 0, keepEdits: true },
+    { limit: 3, maxDocs: 2, maxDraftLen: 0, maxUndo: 0, keepEdits: true },
+    { limit: 1, maxDocs: 1, maxDraftLen: 0, maxUndo: 0, keepEdits: false },
+  ];
+
+  for (const tier of tiers) {
+    const candidate = cloneWithLimits(ordered.slice(0, tier.limit), tier);
+    if (utf8ByteLength(JSON.stringify(candidate)) <= MAX_KV_STATE_BYTES) {
+      return candidate;
+    }
+  }
+  // Minimal fallback: active doc pointer only for the most recent session
+  const minimal = {};
+  for (const [key, snap] of ordered.slice(0, 4)) {
+    minimal[key] = {
+      updatedAt: snap.updatedAt,
+      workingDir: snap.workingDir,
+      activeDocPath: snap.activeDocPath,
+      consumedInputPath: snap.consumedInputPath || null,
+      sessionPaths: snap.sessionPaths.slice(0, 10),
+      docFilter: snap.docFilter,
+      showRepoDocs: snap.showRepoDocs,
+      docs: {},
+    };
+  }
+  return minimal;
+}
+
+function scheduleKvPersist() {
+  if (typeof fetch !== 'function') return;
+  clearTimeout(kvPersistTimer);
+  kvPersistTimer = setTimeout(async () => {
+    kvPersistTimer = null;
+    try {
+      await hydrateSessionStoreFromKv();
+      let kv = {};
+      try {
+        const res = await fetch('/kv');
+        if (res && res.ok) {
+          const parsed = await res.json();
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            kv = parsed;
+          }
+        }
+      } catch {}
+      kv.studioSessionStates = buildCompactKvPayload();
+      await fetch('/kv', { method: 'PUT', body: JSON.stringify(kv) });
+    } catch {
+      // Non-fatal: in-memory persistence remains intact
+    }
+  }, 300);
+}
+
 cindy.onHostMessage(async (msg) => {
   if (msg.type !== 'tool-call') return;
   const { callId, tool, args = {} } = msg;
@@ -161,16 +432,22 @@ cindy.onHostMessage(async (msg) => {
                 roles: ['user', 'assistant'],
                 order: 'desc',
                 limit: 120,
+                include_rewound: false,
+                include_full_history: false,
               }),
               cindy.host.call('cindy_helper', 'get_chat_history', {
                 session_ids: [sessionId],
                 roles: ['tool_use'],
                 order: 'desc',
                 limit: 80,
+                include_rewound: false,
+                include_full_history: false,
               }),
             ]);
-            const convMsgs = Array.isArray(parseMcpJson(rawConv)?.messages) ? parseMcpJson(rawConv).messages : [];
-            const toolMsgs = Array.isArray(parseMcpJson(rawTools)?.messages) ? parseMcpJson(rawTools).messages : [];
+            const convParsed = parseMcpJson(rawConv);
+            const toolParsed = parseMcpJson(rawTools);
+            const convMsgs = Array.isArray(convParsed?.messages) ? convParsed.messages : [];
+            const toolMsgs = Array.isArray(toolParsed?.messages) ? toolParsed.messages : [];
             const rawCorpus = [...convMsgs, ...toolMsgs]
               .map((m) => {
                 if (typeof m.content === 'string') return m.content;
@@ -186,11 +463,27 @@ cindy.onHostMessage(async (msg) => {
               });
             }
 
+            const hasBoundedMatch = (haystack, needle) => {
+              if (!needle) return false;
+              const startsAscii = /^[A-Za-z0-9_]/.test(needle);
+              let from = 0;
+              while (true) {
+                const idx = haystack.indexOf(needle, from);
+                if (idx < 0) return false;
+                const before = idx > 0 ? haystack[idx - 1] : '';
+                const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : '';
+                const beforeOk = !before || !(startsAscii && /[A-Za-z0-9_-]/.test(before));
+                const afterOk = !after || !/[A-Za-z0-9_.-]/.test(after);
+                if (beforeOk && afterOk) return true;
+                from = idx + 1;
+              }
+            };
+
             if (decodedCorpus) {
               for (const doc of data.docs) {
                 if (
-                  decodedCorpus.includes(doc.path) ||
-                  (!doc.isRepoDoc && doc.name.length >= 4 && decodedCorpus.includes(doc.name))
+                  hasBoundedMatch(decodedCorpus, doc.path) ||
+                  (!doc.isRepoDoc && doc.name.length >= 4 && hasBoundedMatch(decodedCorpus, doc.name))
                 ) {
                   doc.inSession = true;
                 }
@@ -247,6 +540,19 @@ cindy.onHostMessage(async (msg) => {
           path: p.path,
         }, 10000);
         await replyOk(callId, data, `Stat ${data.path}`);
+        return;
+      }
+
+      if (op === 'getSessionState') {
+        await hydrateSessionStoreFromKv();
+        const key = typeof p.sessionKey === 'string' ? p.sessionKey.trim() : '';
+        const reqDir = normalizeDirPath(p.workingDir);
+        const stored = key ? sessionStateStore.get(key) || null : null;
+        if (stored && (!reqDir || !stored.workingDir || stored.workingDir === reqDir)) {
+          await replyOk(callId, { found: true, state: stored }, 'Loaded saved session state.');
+          return;
+        }
+        await replyOk(callId, { found: false, state: null }, 'No saved session state.');
         return;
       }
 
@@ -403,6 +709,32 @@ cindy.onHostMessage(async (msg) => {
         return;
       }
 
+      if (op === 'saveSessionState') {
+        await hydrateSessionStoreFromKv();
+        const key = typeof p.sessionKey === 'string' ? p.sessionKey.trim() : '';
+        if (!key) {
+          await replyOk(callId, { ok: false }, 'Missing sessionKey.');
+          return;
+        }
+        const clean = sanitizeSessionSnapshot({
+          ...(p.state && typeof p.state === 'object' ? p.state : {}),
+          workingDir: p.workingDir || p.state?.workingDir || '',
+          updatedAt: Number.isFinite(Number(p.state?.updatedAt)) ? Number(p.state.updatedAt) : Date.now(),
+        });
+        if (!clean) {
+          await replyOk(callId, { ok: false }, 'Invalid session state.');
+          return;
+        }
+        const prev = sessionStateStore.get(key);
+        if (!prev || clean.updatedAt >= (prev.updatedAt || 0)) {
+          sessionStateStore.set(key, clean);
+          pruneSessionStore();
+          scheduleKvPersist();
+        }
+        await replyOk(callId, { ok: true, updatedAt: clean.updatedAt }, 'Saved session state.');
+        return;
+      }
+
       throw new Error(`Unknown write op: ${op}`);
     }
 
@@ -424,6 +756,8 @@ cindy.onHostMessage(async (msg) => {
             roles: ['user', 'assistant'],
             order: 'desc',
             limit: 12,
+            include_rewound: false,
+            include_full_history: false,
           });
           const hist = parseMcpJson(rawHist);
           const msgs = Array.isArray(hist?.messages) ? hist.messages.slice().reverse() : [];
