@@ -1,0 +1,26 @@
+{
+  "name": "Edit Mode",
+  "description": "Clean native right-sidebar document editor: switch between Word layout and Markdown, apply silent surgical AI edits with persistent selection highlights, batch-stash revisions, and undo in one click.",
+  "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, apply silent surgical AI edits, batch-stash passages, or patch specific document spans.",
+  "tools": {
+    "open_studio": {
+      "description": "Open Edit Mode for a Word (.docx) or Markdown (.md) document in the workspace.",
+      "parameters": {
+        "/properties/path": {
+          "description": "Optional relative file path inside the workspace to open immediately."
+        }
+      }
+    },
+    "patch_document": {
+      "description": "Surgically replace specific text spans in a workspace Word (.docx) or Markdown (.md) document without rewriting the whole file.",
+      "parameters": {
+        "/properties/path": {
+          "description": "Relative path of the .docx or .md document inside the workspace."
+        },
+        "/properties/patches": {
+          "description": "List of exact local substring replacements (oldText / newText and optional paragraph or table index)."
+        }
+      }
+    }
+  }
+}

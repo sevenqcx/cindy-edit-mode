@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.157",
+  "id": "sidecar-studio",
+  "name": "Edit Mode",
+  "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
+  "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
+  "version": "2.2.3",
+  "releaseNotes": "Renamed buttons to 🤖 智能修改 and 📬 暂存待改, and added Cmd+Enter shortcut for stashing selections.",
+  "entry": "main.js",
+  "command": "edit",
+  "sessionContext": true,
+  "readme": {
+    "en": "README.md",
+    "zh-CN": "README.zh-CN.md"
+  },
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "cindy": {
+    "text": ["oneshot"]
+  },
+  "agent": {
+    "hostTools": ["history"]
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 180
+  },
+  "tools": [
+    {
+      "name": "open_studio",
+      "description": "Open Edit Mode for a Word (.docx) or Markdown (.md) document in the workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Optional relative file path inside the workspace to open immediately.",
+            "maxLength": 1024
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "studio_read",
+      "description": "App-only read gateway for resolving workspace, listing documents, and opening files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": ["resolveSession", "listDocs", "open", "stat"]
+          },
+          "payload": {
+            "type": "object"
+          }
+        },
+        "required": ["op"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "studio_write",
+      "description": "App-only write gateway for saving Word (.docx) and Markdown (.md) documents.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "undoText"]
+          },
+          "payload": {
+            "type": "object"
+          }
+        },
+        "required": ["op"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "studio_ai_edit",
+      "description": "App-only surgical inline AI text rewrite using Cindy fast text channel without disturbing the main chat.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "selectedText": { "type": "string" },
+                "context": { "type": "string" },
+                "instruction": { "type": "string" }
+              },
+              "required": ["id", "selectedText"],
+              "additionalProperties": false
+            }
+          },
+          "globalInstruction": { "type": "string" },
+          "docKind": { "type": "string" },
+          "includeSessionContext": { "type": "boolean" },
+          "sessionId": { "type": "string" }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "patch_document",
+      "description": "Surgically replace specific text spans in a workspace Word (.docx) or Markdown (.md) document without rewriting the whole file. Preserves Word run/table formatting and records an Undo snapshot for Edit Mode.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Relative path of the .docx or .md document inside the workspace.",
+            "maxLength": 1024
+          },
+          "patches": {
+            "type": "array",
+            "description": "Exact local substring replacements to apply.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "oldText": { "type": "string", "description": "Exact existing text to replace." },
+                "newText": { "type": "string", "description": "Replacement text for oldText only." },
+                "pIndex": { "type": "integer", "description": "Optional 0-based Word paragraph index." },
+                "tIndex": { "type": "integer", "description": "Optional 0-based Word table index." }
+              },
+              "required": ["oldText", "newText"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["path", "patches"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "mcpApps": {
+    "ui": {
+      "resources": [
+        {
+          "uri": "ui://sidecar-studio/v1",
+          "file": "ui/studio.html",
+          "prefersBorder": false,
+          "initialHeight": 640
+        }
+      ],
+      "tools": {
+        "open_studio": { "resourceUri": "ui://sidecar-studio/v1", "visibility": ["model"] },
+        "patch_document": { "visibility": ["model"] },
+        "studio_read": { "visibility": ["app"] },
+        "studio_write": { "visibility": ["app"] },
+        "studio_ai_edit": { "visibility": ["app"] }
+      }
+    },
+    "host": {
+      "views": [
+        {
+          "id": "studio",
+          "title": "编辑模式",
+          "resourceUri": "ui://sidecar-studio/v1",
+          "scope": "task"
+        }
+      ],
+      "contributions": [
+        {
+          "id": "header-editor",
+          "title": "编辑模式",
+          "position": "session.header",
+          "view": "studio"
+        },
+        {
+          "id": "titlebar-editor",
+          "title": "编辑模式",
+          "position": "window.titlebar",
+          "view": "studio",
+          "icon": "puzzle"
+        }
+      ],
+      "commands": [
+        {
+          "id": "open-studio",
+          "title": "打开编辑模式",
+          "view": "studio",
+          "shortcut": "Mod+Alt+Shift+E"
+        }
+      ],
+      "capabilities": ["context", "draft"]
+    }
+  }
+}

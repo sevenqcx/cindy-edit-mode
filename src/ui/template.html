@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>编辑模式</title>
+  <style>
+/*__STUDIO_CSS__*/
+  </style>
+</head>
+<body>
+  <div id="app" class="editor-shell">
+    <!-- Minimal Clean Topbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="doc-picker-wrap">
+          <span class="doc-icon" id="doc-icon">📄</span>
+          <select id="doc-select" class="doc-select" aria-label="选择文档"></select>
+        </div>
+        <span id="dirty-badge" class="status-pill warn" hidden>未保存</span>
+        <span id="ai-busy-pill" class="status-pill ai" hidden>🤖 智能修改中…</span>
+      </div>
+      <div class="topbar-right">
+        <button id="btn-undo" class="btn subtle small" type="button" hidden title="撤销上一次修改">↩ 撤销</button>
+        <button id="btn-save" class="btn primary" hidden>保存</button>
+        <button id="btn-save-md" class="btn subtle" hidden>另存为 .md</button>
+        <button id="btn-refresh" class="icon-btn" title="刷新文档" aria-label="刷新文档">↻</button>
+      </div>
+    </header>
+
+    <!-- Main Reading & Editing Stage + Right-Side Mode & Stash Rail -->
+    <div class="stage-container">
+      <main id="doc-scroll" class="doc-scroll">
+        <div id="doc-stage" class="doc-stage"></div>
+      </main>
+
+      <!-- Right-side Mode Switch + Stash Queue Rail -->
+      <aside id="right-rail" class="right-rail" hidden>
+        <div class="rail-card mode-card">
+          <div class="rail-title" id="rail-mode-title">排版模式</div>
+          <button id="opt-word" class="mode-option active" type="button">
+            <span class="mode-dot"></span>
+            <span class="mode-copy">
+              <strong id="opt-word-title">保持 Word 排版</strong>
+              <small id="opt-word-desc">保留原格式，双击段落或改表格</small>
+            </span>
+          </button>
+          <button id="opt-md" class="mode-option" type="button">
+            <span class="mode-dot"></span>
+            <span class="mode-copy">
+              <strong id="opt-md-title">转为 MD 文档</strong>
+              <small id="opt-md-desc">清爽排版，方便划词修改</small>
+            </span>
+          </button>
+
+          <div id="md-submode" class="md-submode" hidden>
+            <button id="sub-md-read" class="sub-pill active" type="button">划词润色</button>
+            <button id="sub-md-source" class="sub-pill" type="button">源码直编</button>
+          </div>
+        </div>
+
+        <div class="rail-card engine-card" aria-label="AI 修改方式">
+          <div class="rail-title">AI 修改方式（静默原地改）</div>
+          <div class="engine-segment">
+            <button id="eng-session" class="eng-pill active" type="button">💬 带对话上下文</button>
+            <button id="eng-fast" class="eng-pill" type="button">⚡ 纯局部速改</button>
+          </div>
+          <div id="engine-desc" class="engine-desc">静默读取当前对话上下文，原地局部替换，不发主对话</div>
+        </div>
+
+        <section class="rail-card stash-card" aria-label="待改清单">
+          <div class="stash-card-head">
+            <div class="stash-card-title">
+              <span>📬</span>
+              <span id="rail-stash-label">待改清单</span>
+              <span id="rail-stash-count" class="count-badge">0</span>
+            </div>
+            <button id="btn-stash-clear" class="btn ghost small" type="button" hidden>清空</button>
+          </div>
+
+          <div id="stash-empty" class="stash-empty">
+            划选左侧文字后点击 <strong>📬 暂存待改</strong>（⌘↵），可攒多处修改一次性智能修改。
+          </div>
+
+          <div id="stash-body" class="stash-body" hidden>
+            <div id="stash-list" class="stash-list"></div>
+            <div class="stash-footer">
+              <input id="stash-global-note" class="text-input" type="text" placeholder="整体补充要求（可选）…">
+              <div class="stash-footer-btns">
+                <button id="btn-stash-draft" class="btn subtle small" type="button" title="填入主对话输入框">填入主对话</button>
+                <button id="btn-stash-send-all" class="btn primary small" type="button">🤖 智能修改 (0)</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- Sleek Floating Selection Popover -->
+    <div id="sel-popover" class="sel-popover" hidden>
+      <div class="sel-input-row">
+        <div id="sel-preview" class="sel-preview" hidden></div>
+        <div class="sel-chips" id="sel-chips"></div>
+        <form id="sel-form" class="sel-form">
+          <input id="sel-note-input" class="text-input" type="text" autocomplete="off" placeholder="输入修改要求（可选）：Enter 智能修改 / ⌘↵ 暂存…">
+          <div class="sel-btn-row">
+            <button type="submit" id="sel-btn-ai" class="btn primary small" title="快捷键：Enter">🤖 智能修改</button>
+            <button type="button" id="sel-btn-stash" class="btn subtle small" title="快捷键：⌘ + Enter">📬 暂存待改</button>
+            <button type="button" id="sel-cancel-btn" class="btn ghost small sel-cancel">取消</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script type="module">
+/*__STUDIO_JS__*/
+  </script>
+</body>
+</html>

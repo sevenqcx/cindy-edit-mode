@@ -1,0 +1,26 @@
+{
+  "name": "编辑模式",
+  "description": "极简右侧边栏文档编辑模式：支持「保持 Word 排版」与「转为 MD 文档」一键切换，划词原地静默智能修改或暂存多处批量修改，完整保留原排版并支持一键撤销。",
+  "whenToUse": "需要在右侧边栏预览与编辑 Word/Markdown 文档、切换 Word 排版与 MD 模式、划词原地静默智能修改或暂存多处选中内容批量修改，以及精准局部替换文档片段时找我。",
+  "tools": {
+    "open_studio": {
+      "description": "打开文档编辑模式，可选直接定位并打开当前工作区内的指定 Word 或 Markdown 文档。",
+      "parameters": {
+        "/properties/path": {
+          "description": "可选：工作区内要直接打开的相对文件路径。"
+        }
+      }
+    },
+    "patch_document": {
+      "description": "在不重写全文的前提下，精准局部替换工作区内 Word（.docx）或 Markdown（.md）文档中的指定片段，保留原有排版并记录撤销快照。",
+      "parameters": {
+        "/properties/path": {
+          "description": "工作区内目标 .docx 或 .md 文档的相对路径。"
+        },
+        "/properties/patches": {
+          "description": "要执行的精确局部替换列表（oldText / newText 及可选段落或表格索引）。"
+        }
+      }
+    }
+  }
+}
