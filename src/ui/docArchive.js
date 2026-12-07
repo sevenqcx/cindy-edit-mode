@@ -26,11 +26,19 @@ function baseNameWithoutExt(name = '') {
   return (idx > 0 ? name.slice(0, idx) : name).trim().toLowerCase();
 }
 
-function compareWithinFamily(a, b) {
-  const aArch = a.isArchiveFolder ? 1 : 0;
-  const bArch = b.isArchiveFolder ? 1 : 0;
+function getEffectiveTime(doc, promotedLatestMap) {
+  const mtime = doc?.mtimeMs || 0;
+  const promoted = promotedLatestMap instanceof Map ? (promotedLatestMap.get(doc?.path) || 0) : 0;
+  return Math.max(mtime, promoted);
+}
+
+function compareWithinFamily(a, b, promotedLatestMap) {
+  const aPromoted = promotedLatestMap instanceof Map ? (promotedLatestMap.get(a.path) || 0) : 0;
+  const bPromoted = promotedLatestMap instanceof Map ? (promotedLatestMap.get(b.path) || 0) : 0;
+  const aArch = a.isArchiveFolder && !(aPromoted > 0) ? 1 : 0;
+  const bArch = b.isArchiveFolder && !(bPromoted > 0) ? 1 : 0;
   if (aArch !== bArch) return aArch - bArch;
-  const dt = (b.mtimeMs || 0) - (a.mtimeMs || 0);
+  const dt = getEffectiveTime(b, promotedLatestMap) - getEffectiveTime(a, promotedLatestMap);
   if (dt !== 0) return dt;
   const aDocx = a.kind === 'docx' ? 0 : 1;
   const bDocx = b.kind === 'docx' ? 0 : 1;
@@ -71,10 +79,13 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   const activePath = options.activePath || null;
   const dirtyPaths = options.dirtyPaths instanceof Set ? options.dirtyPaths : new Set();
   const manualEditMap = options.manualEditMap instanceof Map ? options.manualEditMap : new Map();
+  const promotedLatestMap = options.promotedLatestMap instanceof Map ? options.promotedLatestMap : new Map();
   const activeDaySpanMs = options.activeDaySpanMs ?? DEFAULT_ACTIVE_DAY_SPAN_MS;
   const crowdedGapMs = options.crowdedGapMs ?? DEFAULT_CROWDED_GAP_MS;
   const crowdedLimit = options.crowdedLimit ?? DEFAULT_CROWDED_LIMIT;
   const siblingSeriesSpanMs = options.siblingSeriesSpanMs ?? DEFAULT_SIBLING_SERIES_SPAN_MS;
+  const compareDocs = (a, b) => compareWithinFamily(a, b, promotedLatestMap);
+  const effTime = (doc) => getEffectiveTime(doc, promotedLatestMap);
 
   if (!Array.isArray(docs) || docs.length === 0) {
     return {
@@ -167,7 +178,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   for (let i = 0; i < n; i++) {
     const r = find(i);
     const cur = newestByRoot.get(r);
-    if (!cur || compareWithinFamily(docs[i], cur) < 0) {
+    if (!cur || compareDocs(docs[i], cur) < 0) {
       newestByRoot.set(r, docs[i]);
     }
   }
@@ -203,7 +214,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
     const maxCluster = (edge.score || 0) >= 0.45 ? 30 : 12;
     if (union(ia, ib, maxCluster)) {
       const mergedRoot = find(ia);
-      const bestTop = compareWithinFamily(topA, topB) <= 0 ? topA : topB;
+      const bestTop = compareDocs(topA, topB) <= 0 ? topA : topB;
       newestByRoot.set(mergedRoot, bestTop);
     }
   }
@@ -221,7 +232,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   const families = [];
 
   for (const members of membersByRoot.values()) {
-    members.sort(compareWithinFamily);
+    members.sort(compareDocs);
     const primary = members[0];
     const history = members.slice(1).map((older) => ({
       doc: older,
@@ -233,6 +244,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
     // Only mark primary with dirty/manual badge when the primary itself was edited (never pin older copies above newer versions)
     const isDirty = dirtyPaths.has(primary.path);
     const manualEditedAt = manualEditMap.get(primary.path) || 0;
+    const isPromoted = (promotedLatestMap.get(primary.path) || 0) > 0;
     if (containsActive) {
       activeFamilyPrimary = primary;
       if (primary.path !== activePath) {
@@ -246,11 +258,11 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
       containsActive,
       isDirty,
       manualEditedAt,
-      inArchiveFolder: Boolean(primary.isArchiveFolder),
+      inArchiveFolder: Boolean(primary.isArchiveFolder && !isPromoted),
     });
   }
 
-  families.sort((a, b) => (b.primary.mtimeMs || 0) - (a.primary.mtimeMs || 0));
+  families.sort((a, b) => effTime(b.primary) - effTime(a.primary));
 
   // 4. Separate latest active batch from older / archive-folder families strictly by latest timestamp
   const folderArchived = [];
@@ -267,12 +279,12 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   let staleArchived = [];
 
   if (activePool.length > 0) {
-    const anchorTime = activePool[0].primary.mtimeMs || 0;
+    const anchorTime = effTime(activePool[0].primary);
     let splitIdx = activePool.length;
 
     for (let i = 1; i < activePool.length; i++) {
-      const prevTime = activePool[i - 1].primary.mtimeMs || 0;
-      const curTime = activePool[i].primary.mtimeMs || 0;
+      const prevTime = effTime(activePool[i - 1].primary);
+      const curTime = effTime(activePool[i].primary);
       const gap = Math.max(0, prevTime - curTime);
       const span = Math.max(0, anchorTime - curTime);
 
@@ -304,7 +316,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
 
       for (const fam of remaining) {
         const slotNum = fam.primary.slotNumber;
-        const span = Math.max(0, anchorTime - (fam.primary.mtimeMs || 0));
+        const span = Math.max(0, anchorTime - effTime(fam.primary));
         if (slotNum && Number(slotNum) <= 20 && !currentSlots.has(slotNum) && span <= siblingSeriesSpanMs) {
           const famDirKeys = collectFamilyDirKeys(fam);
           let sharesDir = false;
@@ -328,7 +340,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   }
 
   const archived = [...staleArchived, ...folderArchived].sort(
-    (a, b) => (b.primary.mtimeMs || 0) - (a.primary.mtimeMs || 0)
+    (a, b) => effTime(b.primary) - effTime(a.primary)
   );
 
   const inlineHistoryCount = current.reduce((acc, f) => acc + f.history.length, 0);

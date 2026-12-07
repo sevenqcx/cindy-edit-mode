@@ -5,9 +5,10 @@
   "name": "Edit Mode",
   "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
   "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
-  "version": "2.7.5",
+  "version": "2.7.10",
   "icon": "assets/icon.png",
-  "releaseNotes": "相比 2.4.3 的核心更新：1）无框双击原地直改：双击 Word 段落直接把光标落在点击位置原地编辑，不再弹出蓝框或出现长段压缩与跳动，支持纯文本粘贴洗格式与失焦自动落盘；2）划词浮窗与待改清单升级为多行自适应输入框，字多时向上平滑增高不遮挡选中原文，支持 Enter 提交、Shift+Enter 换行与中文输入法防误触；3）顶部新增「在文件夹中打开」按钮与完整路径悬停提示，可一键在访达/资源管理器中定位当前文件；4）支持插件与本地 Word/Markdown 编辑器实时双向同步（自动落盘与 2 秒静默感知外部修改，带并发防覆盖保护）；5）升级智能视图归档与会话严格隔离：默认仅展示当前会话相关文档与最新定稿，同名/同系列旧版本自动折叠进历史版本，去掉冗余「本对话」与顶部标题行，文件类型标签按实际文档动态生成；6）支持「+ 文件夹」关联外部目录与直接拖拽文档，拖拽时自动通过本机聚焦与内容校验直连电脑原文件路径（不再往工作区乱复制副本），同时修复深色模式阅读配色与暗色文字可读性。",
+  "launch": "resident",
+  "releaseNotes": "相比 2.7.5 的核心更新：1）全面精修 Markdown 阅读排版与无框双击原地直改（优化中文字号与行距层级、表格自动横向滚动容器、YAML 前言卡片与分割线/链接样式，双击段落可直接原地落光标改字并自动落盘）；2）过滤 Cindy 内部系统与机器人配置文件（如 SOUL.md、IDENTITY.md、MEMORY.md 等），不再误入外部列表或把真实文稿挤进历史版本，并优化最新文档归档排序；3）聊天历史扫描增加 20 秒缓存，打开或切换会话时并行秒开上次文档并降低后台轮询频率，大幅消除开启动画卡顿感；4）修复窗口右上角「打开文档」按钮在插件页面、设置页或空闲休眠后误显示的问题，改为默认隐藏并随主逻辑常驻按真实对话动态显隐；5）优化插件图标体积以提升跨端加载速度。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -178,7 +179,8 @@
           "title": "打开文档",
           "position": "window.titlebar",
           "view": "studio",
-          "icon": "chart-column"
+          "icon": "chart-column",
+          "visible": false
         }
       ],
       "commands": [

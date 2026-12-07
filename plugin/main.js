@@ -88,6 +88,22 @@ function getOrCreateSet(map, scopeKey) {
   return s;
 }
 
+function isCindyInternalHostPath(p) {
+  const norm = String(p || '').replace(/\\/g, '/');
+  return (
+    norm.includes('/Library/Application Support/Cindy/') ||
+    norm.includes('/Library/Application Support/CindyGlobal/') ||
+    norm.includes('/.agents/') ||
+    norm.includes('/.claude/') ||
+    norm.includes('/.codex/') ||
+    norm.includes('/.gemini/') ||
+    norm.includes('/.config/magpie/')
+  );
+}
+
+const sessionCorpusCache = new Map(); // sessionId -> { corpus, fetchedAt }
+const SESSION_CORPUS_TTL_MS = 20_000;
+
 function getAuthPayload(sessionId, workingDir) {
   const k = resolveScopeKey(sessionId, workingDir);
   const picked = pickedDirsByScope.get(k);
@@ -101,12 +117,16 @@ function getAuthPayload(sessionId, workingDir) {
   const autoRoots = new Set();
   if (autoD) {
     for (const d of autoD) {
+      if (isCindyInternalHostPath(d)) continue;
       if (!dismissed?.has(d) && !manualRoots.has(d)) autoRoots.add(d);
     }
   }
   const files = new Set();
   if (autoF) {
-    for (const f of autoF) files.add(f);
+    for (const f of autoF) {
+      if (isCindyInternalHostPath(f)) continue;
+      files.add(f);
+    }
   }
   return {
     extraRoots: [...manualRoots],
@@ -576,57 +596,68 @@ cindy.onHostMessage(async (msg) => {
         let decodedCorpus = '';
         // Auto-discover documents and external target folders created/copied/mentioned in the current conversation
         if (sessionId && cindy.host && typeof cindy.host.call === 'function') {
-          try {
-            const [rawConv, rawTools] = await Promise.all([
-              cindy.host.call('cindy_helper', 'get_chat_history', {
-                session_ids: [sessionId],
-                roles: ['user', 'assistant'],
-                order: 'desc',
-                limit: 140,
-                include_rewound: false,
-                include_full_history: false,
-              }),
-              cindy.host.call('cindy_helper', 'get_chat_history', {
-                session_ids: [sessionId],
-                roles: ['tool_use'],
-                order: 'desc',
-                limit: 100,
-                include_rewound: false,
-                include_full_history: false,
-              }),
-            ]);
-            const convParsed = parseMcpJson(rawConv);
-            const toolParsed = parseMcpJson(rawTools);
-            const convMsgs = Array.isArray(convParsed?.messages) ? convParsed.messages : [];
-            const toolMsgs = Array.isArray(toolParsed?.messages) ? toolParsed.messages : [];
-            const rawCorpus = [...convMsgs, ...toolMsgs]
-              .map((m) => {
-                if (typeof m.content === 'string') return m.content;
-                try { return JSON.stringify(m.content || m); } catch { return ''; }
-              })
-              .join('\n');
+          const cachedCorpus = sessionCorpusCache.get(sessionId);
+          const nowMs = Date.now();
+          if (cachedCorpus && !p.forceHistory && nowMs - cachedCorpus.fetchedAt < SESSION_CORPUS_TTL_MS) {
+            decodedCorpus = cachedCorpus.corpus;
+          } else {
+            try {
+              const [rawConv, rawTools] = await Promise.all([
+                cindy.host.call('cindy_helper', 'get_chat_history', {
+                  session_ids: [sessionId],
+                  roles: ['user', 'assistant'],
+                  order: 'desc',
+                  limit: 80,
+                  include_rewound: false,
+                  include_full_history: false,
+                }),
+                cindy.host.call('cindy_helper', 'get_chat_history', {
+                  session_ids: [sessionId],
+                  roles: ['tool_use'],
+                  order: 'desc',
+                  limit: 60,
+                  include_rewound: false,
+                  include_full_history: false,
+                }),
+              ]);
+              const convParsed = parseMcpJson(rawConv);
+              const toolParsed = parseMcpJson(rawTools);
+              const convMsgs = Array.isArray(convParsed?.messages) ? convParsed.messages : [];
+              const toolMsgs = Array.isArray(toolParsed?.messages) ? toolParsed.messages : [];
+              const rawCorpus = [...convMsgs, ...toolMsgs]
+                .map((m) => {
+                  if (typeof m.content === 'string') return m.content;
+                  try { return JSON.stringify(m.content || m); } catch { return ''; }
+                })
+                .join('\n');
 
-            decodedCorpus = rawCorpus;
-            if (rawCorpus.includes('%')) {
-              decodedCorpus = rawCorpus.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seg) => {
-                try { return decodeURIComponent(seg); } catch { return seg; }
-              });
-            }
+              decodedCorpus = rawCorpus;
+              if (rawCorpus.includes('%')) {
+                decodedCorpus = rawCorpus.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seg) => {
+                  try { return decodeURIComponent(seg); } catch { return seg; }
+                });
+              }
+              sessionCorpusCache.set(sessionId, { corpus: decodedCorpus, fetchedAt: nowMs });
+              if (sessionCorpusCache.size > 20) {
+                const oldestSid = sessionCorpusCache.keys().next().value;
+                sessionCorpusCache.delete(oldestSid);
+              }
 
-            const candidates = extractCandidatePathsFromCorpus(decodedCorpus);
-            if (candidates.length > 0 && p.workingDir) {
-              const disc = await callWorker('fs/discoverExternal', {
-                workingDir: p.workingDir,
-                candidates,
-                allowBareDirs: false,
-              });
-              const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
-              const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
-              for (const d of disc?.dirs || []) dSet.add(d);
-              for (const f of disc?.files || []) fSet.add(f);
+              const candidates = extractCandidatePathsFromCorpus(decodedCorpus);
+              if (candidates.length > 0 && p.workingDir) {
+                const disc = await callWorker('fs/discoverExternal', {
+                  workingDir: p.workingDir,
+                  candidates,
+                  allowBareDirs: false,
+                });
+                const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
+                const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+                for (const d of disc?.dirs || []) dSet.add(d);
+                for (const f of disc?.files || []) fSet.add(f);
+              }
+            } catch {
+              if (cachedCorpus) decodedCorpus = cachedCorpus.corpus;
             }
-          } catch {
-            // Non-fatal: still return manually linked / opened session docs
           }
         }
 
@@ -1183,27 +1214,40 @@ cindy.onHostMessage(async (msg) => {
   }
 });
 
+let titlebarConsumerRevision = 0;
+
 function syncTitlebarVisibility(consumers) {
   if (!Array.isArray(consumers) || !cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
   for (const c of consumers) {
     if (c?.id !== 'titlebar-editor') continue;
-    const hasSession = typeof c.sessionId === 'string' && c.sessionId.length > 0;
+    const rawSid = typeof c.sessionId === 'string'
+      ? c.sessionId
+      : (typeof c.session_id === 'string' ? c.session_id : null);
+    const hasSession = Boolean(rawSid && rawSid.trim().length > 0);
+    const target = {
+      sessionId: hasSession ? rawSid : null,
+      ...(c.clientId ? { clientId: String(c.clientId) } : {}),
+    };
     void cindy.ui.updateContribution(
       'titlebar-editor',
       () => ({ visible: hasSession }),
-      { sessionId: c.sessionId ?? null }
+      target
     ).catch(() => {});
   }
 }
 
 cindy.onHostMessage((msg) => {
   if (msg?.type === 'ui-consumers' && Array.isArray(msg.consumers)) {
+    titlebarConsumerRevision++;
     syncTitlebarVisibility(msg.consumers);
   }
 });
 
-void cindy.ping().then((res) => {
-  if (res && Array.isArray(res.nativeUiConsumers)) {
-    syncTitlebarVisibility(res.nativeUiConsumers);
-  }
-}).catch(() => {});
+if (typeof cindy.ping === 'function') {
+  const rev = titlebarConsumerRevision;
+  void cindy.ping().then((res) => {
+    if (rev === titlebarConsumerRevision && res && Array.isArray(res.nativeUiConsumers)) {
+      syncTitlebarVisibility(res.nativeUiConsumers);
+    }
+  }).catch(() => {});
+}

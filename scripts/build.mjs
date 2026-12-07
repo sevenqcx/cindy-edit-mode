@@ -48,5 +48,28 @@ async function buildUi() {
   console.log(`Built ${path.relative(root, outPath)} (${sizeKb} KB)`);
 }
 
+function verifyManifestContract() {
+  const manifestPath = path.join(pluginDir, 'ghost.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const views = new Map((manifest?.mcpApps?.host?.views || []).map((v) => [v.id, v]));
+  const contributions = manifest?.mcpApps?.host?.contributions || [];
+  for (const c of contributions) {
+    const view = c?.view ? views.get(c.view) : null;
+    if (c?.position === 'window.titlebar' && view?.scope === 'task') {
+      if (c.visible !== false) {
+        throw new Error(
+          `[manifest guard] window.titlebar contribution "${c.id}" targets task-scoped view "${c.view}" and must declare "visible": false to avoid appearing on non-chat pages.`
+        );
+      }
+      if (manifest.launch !== 'resident') {
+        throw new Error(
+          `[manifest guard] ghost.json must declare "launch": "resident" when dynamically toggling "${c.id}" visibility, otherwise idle eviction hides/stales the button.`
+        );
+      }
+    }
+  }
+}
+
+verifyManifestContract();
 await buildWorker();
 await buildUi();

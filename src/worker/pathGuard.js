@@ -295,8 +295,22 @@ export function friendlyRootLabel(absDir) {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
+export function isCindyOrAgentInternalPath(absPath) {
+  const norm = path.resolve(String(absPath || '')).replace(/\\/g, '/');
+  return (
+    norm.includes('/Library/Application Support/Cindy/') ||
+    norm.includes('/Library/Application Support/CindyGlobal/') ||
+    norm.includes('/.agents/') ||
+    norm.includes('/.claude/') ||
+    norm.includes('/.codex/') ||
+    norm.includes('/.gemini/') ||
+    norm.includes('/.config/magpie/')
+  );
+}
+
 export function isBroadSystemDir(absDir) {
   const clean = path.resolve(String(absDir || ''));
+  if (isCindyOrAgentInternalPath(clean)) return true;
   const home = os.homedir();
   const baseLower = path.basename(clean).toLowerCase();
   const blocked = new Set([
@@ -432,7 +446,7 @@ export function scanTree(workingDir, { maxDepth = 4, maxEntries = 600, showHidde
 
 const DOC_EXTS = new Set(['.docx', '.md', '.markdown']);
 const REPO_DOC_NAME_RE =
-  /^(readme(\.[a-z-]+)?|agents|claude|changelog|license|third_party_notices|contributing|security|code_of_conduct|testing|glossary|locale_notes|mobile-parity-checklist)\.md$/i;
+  /^(readme(\.[a-z-]+)?|agents|claude|soul|identity|user|memory|tools|heartbeat|boot|bootstrap|skill|changelog|license|third_party_notices|contributing|security|code_of_conduct|testing|glossary|locale_notes|mobile-parity-checklist)\.md$/i;
 
 export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
   const realRoot = resolveWorkspaceRoot(workingDir);
@@ -545,10 +559,13 @@ export function discoverExternalCandidates(workingDir, rawCandidates = [], { all
     }
 
     if (realWorkspace && isInside(realPath, realWorkspace)) continue;
+    // Never auto-track Cindy's internal bot/config files (e.g. bots/.../SOUL.md) as external user docs
+    if (!allowBareDirs && isCindyOrAgentInternalPath(realPath)) continue;
 
     if (st.isFile()) {
       const ext = path.extname(realPath).toLowerCase();
       if (!DOC_EXTS.has(ext)) continue;
+      if (!allowBareDirs && REPO_DOC_NAME_RE.test(path.basename(realPath))) continue;
       files.add(realPath);
       const parentDir = path.dirname(realPath);
       if (!isBroadSystemDir(parentDir) && !(realWorkspace && isInside(parentDir, realWorkspace))) {
@@ -598,6 +615,7 @@ export function listDocumentsMulti(
       const rp = fs.realpathSync(path.resolve(r.trim()));
       if (!fs.statSync(rp).isDirectory()) continue;
       if (isInside(rp, realWorkspace)) continue;
+      if (isCindyOrAgentInternalPath(rp)) continue;
       if (!rootPlans.has(rp)) {
         rootPlans.set(rp, { maxDepth: 0, source: 'auto' });
       }
@@ -639,14 +657,19 @@ export function listDocumentsMulti(
       if (!st.isFile()) continue;
       const ext = path.extname(realFile).toLowerCase();
       if (!DOC_EXTS.has(ext)) continue;
+      if (isCindyOrAgentInternalPath(realFile)) continue;
+      const baseFileName = path.basename(realFile);
+      const kind = ext === '.docx' ? 'docx' : 'markdown';
+      const isRepoDoc = kind === 'markdown' && REPO_DOC_NAME_RE.test(baseFileName);
+      if (isRepoDoc) continue;
       seenAbs.add(realFile);
       const dirAbs = path.dirname(realFile);
       const label = friendlyRootLabel(dirAbs);
       allDocs.push({
-        name: path.basename(realFile),
+        name: baseFileName,
         path: realFile,
         folder: label,
-        kind: ext === '.docx' ? 'docx' : 'markdown',
+        kind,
         ext,
         isRepoDoc: false,
         size: st.size,
