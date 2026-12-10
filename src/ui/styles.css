@@ -1040,6 +1040,24 @@ textarea.sel-note-textarea {
 }
 
 .word-img { max-width: 100%; height: auto; border-radius: 10px; margin: 16px 0; display: block; }
+.word-img.word-img-center { margin-left: auto; margin-right: auto; }
+.word-img.word-img-right { margin-left: auto; margin-right: 0; }
+.word-img.word-img-table { margin: 6px auto; border-radius: 6px; }
+.word-img-loading {
+  margin: 16px 0;
+  min-height: 96px;
+  padding: 16px 20px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--surface-1);
+  color: var(--text-2);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.word-img-loading.word-img-center { margin-left: auto; margin-right: auto; }
+.word-img-loading.error { color: var(--danger, #c64b3c); }
 
 /* Markdown Editorial Typography */
 .md-frontmatter {

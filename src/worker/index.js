@@ -15,7 +15,7 @@ import {
   scanTree,
 } from './pathGuard.js';
 import { enrichDocumentsWithFingerprints } from './docFingerprint.js';
-import { canUndoDocx, patchDocxSubstrings, readDocx, saveDocx, undoDocx } from './docxHandler.js';
+import { canUndoDocx, patchDocxSubstrings, readDocx, readDocxMediaChunk, saveDocx, undoDocx } from './docxHandler.js';
 import { readSpreadsheet, saveSpreadsheet } from './xlsxHandler.js';
 import { readPptx, savePptx } from './pptxHandler.js';
 
@@ -439,6 +439,14 @@ async function handleMethod(method, params = {}) {
       }
 
       return { ...baseInfo, unsupported: true };
+    }
+
+    case 'fs/readDocxMediaChunk': {
+      const { absPath } = resolveAllowedPath(workingDir, params.path, authOpts);
+      return await readDocxMediaChunk(absPath, params.zipPath, {
+        offset: params.offset,
+        length: params.length,
+      });
     }
 
     case 'fs/readChunk': {

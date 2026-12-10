@@ -1,7 +1,36 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import JSZip from 'jszip';
 import { XMLParser } from 'fast-xml-parser';
 import { atomicWriteFile } from './pathGuard.js';
+
+const INLINE_IMAGE_MAX_BYTES = 140_000;
+const INLINE_IMAGE_TOTAL_BUDGET = 320_000;
+const MEDIA_CACHE_TTL_MS = 60_000;
+const MEDIA_CACHE_MAX_ENTRIES = 24;
+const docxMediaCache = new Map(); // cacheKey -> { buf, mime, cachedAt }
+
+function mimeForMediaPath(zipPath = '') {
+  const lower = String(zipPath || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.tif') || lower.endsWith('.tiff')) return 'image/tiff';
+  return null;
+}
+
+function resolveDocxRelZipPath(target = '') {
+  const raw = String(target || '').trim().replace(/\\/g, '/');
+  if (!raw || /^https?:\/\//i.test(raw)) return null;
+  const resolved = raw.startsWith('/')
+    ? path.posix.normalize(raw.replace(/^\/+/, ''))
+    : path.posix.normalize(`word/${raw}`);
+  if (!resolved || resolved.startsWith('..') || resolved.includes('/../')) return null;
+  return resolved;
+}
 
 const orderedParser = new XMLParser({
   preserveOrder: true,
@@ -96,7 +125,7 @@ function parseRelsMap(relsXml) {
 function extractTextFromRun(runNode) {
   const children = childrenOf(runNode, 'w:r');
   let text = '';
-  let imageRelId = null;
+  const imageRelIds = [];
 
   for (const ch of children) {
     const t = tagNameOf(ch);
@@ -117,16 +146,16 @@ function extractTextFromRun(runNode) {
         if (!cur || typeof cur !== 'object') continue;
         const attrs = cur[':@'];
         if (attrs?.['@_r:embed']) {
-          imageRelId = attrs['@_r:embed'];
-          break;
+          imageRelIds.push(attrs['@_r:embed']);
+          continue;
         }
         if (attrs?.['@_r:id']) {
-          imageRelId = attrs['@_r:id'];
-          break;
+          imageRelIds.push(attrs['@_r:id']);
+          continue;
         }
         const k = tagNameOf(cur);
         if (k && Array.isArray(cur[k])) {
-          for (const sub of cur[k]) stack.push(sub);
+          for (let i = cur[k].length - 1; i >= 0; i--) stack.push(cur[k][i]);
         }
       }
     }
@@ -155,7 +184,7 @@ function extractTextFromRun(runNode) {
     }
   }
 
-  return { text, style, imageRelId };
+  return { text, style, imageRelIds };
 }
 
 function parseParagraphNode(pNode, stylesMap) {
@@ -207,7 +236,7 @@ function parseParagraphNode(pNode, stylesMap) {
       const ct = tagNameOf(ch);
       if (ct === 'w:r') {
         const r = extractTextFromRun(ch);
-        if (r.imageRelId) imageRelIds.push(r.imageRelId);
+        if (r.imageRelIds.length) imageRelIds.push(...r.imageRelIds);
         if (r.text) runs.push({ text: r.text, style: r.style });
       } else if (ct === 'w:hyperlink' || ct === 'w:sdt' || ct === 'w:ins') {
         const inner = childrenOf(ch, ct);
@@ -254,11 +283,63 @@ function parseTableNode(tblNode, stylesMap) {
       }
       const paras = findAllChildren(tcChildren, 'w:p').map((p) => parseParagraphNode(p, stylesMap));
       const text = paras.map((p) => p.text).join('\n');
-      cells.push({ text, colSpan });
+      const imageRelIds = paras.flatMap((p) => p.imageRelIds || []);
+      cells.push({ text, colSpan, imageRelIds });
     }
     rows.push(cells);
   }
   return { type: 'table', rows };
+}
+
+export async function readDocxMediaChunk(absPath, zipPath, { offset = 0, length = 360_000 } = {}) {
+  const normalized = path.posix.normalize(String(zipPath || '').replace(/\\/g, '/').replace(/^\/+/, ''));
+  if (!normalized.startsWith('word/media/') || normalized.includes('..')) {
+    throw new Error('Invalid docx media path');
+  }
+  const mime = mimeForMediaPath(normalized);
+  if (!mime) throw new Error('Unsupported docx image format');
+
+  const st = fs.statSync(absPath);
+  const cacheKey = `${absPath}\0${st.mtimeMs}\0${normalized}`;
+  const now = Date.now();
+  let cached = docxMediaCache.get(cacheKey);
+  if (cached && now - cached.cachedAt > MEDIA_CACHE_TTL_MS) {
+    docxMediaCache.delete(cacheKey);
+    cached = null;
+  }
+
+  if (!cached) {
+    const buf = fs.readFileSync(absPath);
+    const zip = await JSZip.loadAsync(buf);
+    const entry = zip.file(normalized);
+    if (!entry) throw new Error(`Image not found in document: ${normalized}`);
+    const mediaBuf = await entry.async('nodebuffer');
+    cached = { buf: mediaBuf, mime, cachedAt: now };
+    docxMediaCache.set(cacheKey, cached);
+    if (docxMediaCache.size > MEDIA_CACHE_MAX_ENTRIES) {
+      const oldestKey = docxMediaCache.keys().next().value;
+      if (oldestKey) docxMediaCache.delete(oldestKey);
+    }
+  } else {
+    cached.cachedAt = now;
+  }
+
+  const totalSize = cached.buf.length;
+  const start = Math.max(0, Number(offset) || 0);
+  const maxLen = Math.min(360_000, Math.max(1, Number(length) || 360_000));
+  if (start >= totalSize) {
+    return { base64: '', mime: cached.mime, offset: start, bytesRead: 0, totalSize, done: true };
+  }
+  const end = Math.min(totalSize, start + maxLen);
+  const slice = cached.buf.subarray(start, end);
+  return {
+    base64: slice.toString('base64'),
+    mime: cached.mime,
+    offset: start,
+    bytesRead: slice.length,
+    totalSize,
+    done: end >= totalSize,
+  };
 }
 
 export async function readDocx(absPath) {
@@ -276,25 +357,28 @@ export async function readDocx(absPath) {
   const stylesMap = parseStylesMap(stylesXml);
   const relsMap = parseRelsMap(relsXml);
 
-  // Load small embedded images (budget 350 KB total to keep JSON-RPC under 1MB)
-  let mediaBudget = 350_000;
-  const mediaDataUris = {};
+  // Inline small images immediately; emit lazy chunked refs for large images so high-res scans/photos always render
+  let mediaBudget = INLINE_IMAGE_TOTAL_BUDGET;
+  const mediaEntries = {};
   for (const [rId, target] of Object.entries(relsMap)) {
-    const normalized = target.replace(/^\/+/, '');
-    const zipPath = normalized.startsWith('word/') ? normalized : `word/${normalized}`;
+    const zipPath = resolveDocxRelZipPath(target);
+    if (!zipPath) continue;
     const entry = zip.file(zipPath);
     if (!entry) continue;
-    const lower = zipPath.toLowerCase();
-    let mime = null;
-    if (lower.endsWith('.png')) mime = 'image/png';
-    else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mime = 'image/jpeg';
-    else if (lower.endsWith('.gif')) mime = 'image/gif';
-    else if (lower.endsWith('.webp')) mime = 'image/webp';
+    const mime = mimeForMediaPath(zipPath);
     if (!mime) continue;
     const raw = await entry.async('nodebuffer');
-    if (raw.length <= 160_000 && mediaBudget - raw.length >= 0) {
+    if (raw.length <= INLINE_IMAGE_MAX_BYTES && mediaBudget - raw.length >= 0) {
       mediaBudget -= raw.length;
-      mediaDataUris[rId] = `data:${mime};base64,${raw.toString('base64')}`;
+      mediaEntries[rId] = `data:${mime};base64,${raw.toString('base64')}`;
+    } else if (zipPath.startsWith('word/media/')) {
+      mediaEntries[rId] = {
+        kind: 'docx-media',
+        rId,
+        zipPath,
+        mime,
+        size: raw.length,
+      };
     }
   }
 
@@ -314,7 +398,7 @@ export async function readDocx(absPath) {
     if (tag === 'w:p') {
       const parsed = parseParagraphNode(node, stylesMap);
       const images = parsed.imageRelIds
-        .map((id) => mediaDataUris[id])
+        .map((id) => mediaEntries[id])
         .filter(Boolean);
       blocks.push({
         id: `p:${pCounter}`,
@@ -333,11 +417,19 @@ export async function readDocx(absPath) {
       pCounter++;
     } else if (tag === 'w:tbl') {
       const parsed = parseTableNode(node, stylesMap);
+      const rows = parsed.rows.map((row) =>
+        row.map((cell) => {
+          const images = (cell.imageRelIds || []).map((id) => mediaEntries[id]).filter(Boolean);
+          return images.length > 0
+            ? { text: cell.text, colSpan: cell.colSpan, images }
+            : { text: cell.text, colSpan: cell.colSpan };
+        })
+      );
       blocks.push({
         id: `tbl:${tCounter}`,
         kind: 'table',
         tIndex: tCounter,
-        rows: parsed.rows,
+        rows,
       });
       tCounter++;
     }

@@ -30,8 +30,28 @@ export function isArchiveFolderPath(relFolder = '') {
   return parts.some((seg) => ARCHIVE_DIR_SEGMENT_RE.test(seg.trim()));
 }
 
+export function isTempCopyPath(absPath = '', relFolder = '') {
+  const p = String(absPath || '').replace(/\\/g, '/');
+  const f = String(relFolder || '').replace(/\\/g, '/');
+  return (
+    p.includes('/Library/Containers/') ||
+    p.includes('/Library/Group Containers/') ||
+    p.includes('/Library/Caches/') ||
+    p.includes('/.workspace-mcp/attachments/') ||
+    p.startsWith('/tmp/') ||
+    p.startsWith('/private/tmp/') ||
+    p.startsWith('/var/folders/') ||
+    p.startsWith('/private/var/folders/') ||
+    /(?:^|\/)temp\/drag(?:\/|$)/i.test(p) ||
+    /(?:^|\/)temp\/drag(?:\/|$)/i.test(f) ||
+    /(?:^|\/)\.workspace-mcp\/attachments(?:\/|$)/i.test(f)
+  );
+}
+
 const SLOT_TWO_PART_RE = /^0*(\d{1,3})[_\-\s.、]+([^\s_\-.、]{2,20})(?:[_\-\s.、]+.+)?$/;
 const SLOT_NUM_ONLY_RE = /^0*(\d{1,3})[_\-\s.、]+(.+)$/;
+const VERSION_TAIL_RE =
+  /[\s._-]+(?:v\d+(?:\.\d+)*|ver\d+|rev\d+|第[一二三四五六七八九十\d]+[版稿])(?:[\s._-].+)$/i;
 
 export function extractDocSlot(fileName = '') {
   const rawBase = path.basename(String(fileName || ''), path.extname(String(fileName || ''))).trim();
@@ -59,6 +79,28 @@ export function extractDocSlot(fileName = '') {
   return { slotNumber: '', slotPrefix: '' };
 }
 
+export function extractFolderSlot(relFolder = '', absPath = '') {
+  const clean = String(relFolder || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = clean.split('/').filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const seg = parts[i].trim();
+    if (!seg || ARCHIVE_DIR_SEGMENT_RE.test(seg)) continue;
+    const slot = extractDocSlot(seg);
+    if (slot.slotNumber) {
+      let parentDir = parts.slice(0, i).join('/');
+      if (!parentDir && absPath && path.isAbsolute(absPath)) {
+        const absParent = path.dirname(path.dirname(absPath)).replace(/\\/g, '/');
+        if (absParent && absParent !== '/') parentDir = absParent;
+      }
+      return {
+        folderSlotNumber: slot.slotNumber,
+        folderSlotParent: parentDir,
+      };
+    }
+  }
+  return { folderSlotNumber: '', folderSlotParent: '' };
+}
+
 export function normalizeDocStem(fileName = '') {
   const rawBase = path.basename(String(fileName || ''), path.extname(String(fileName || ''))).trim();
   if (!rawBase) return '';
@@ -67,6 +109,16 @@ export function normalizeDocStem(fileName = '') {
   const strippedDatePrefix = s.replace(DATE_PREFIX_RE, '').trim();
   if (strippedDatePrefix.length >= 2) {
     s = strippedDatePrefix;
+  }
+
+  // Strip version marker plus trailing freeform notes (e.g. _v9_cnki74, _v10_thirdparty_0pct, _v4_最终版)
+  const versionTailMatch = s.match(VERSION_TAIL_RE);
+  if (versionTailMatch && typeof versionTailMatch.index === 'number') {
+    const head = s.slice(0, versionTailMatch.index).trim();
+    const headCompactLen = head.replace(/[\s_\-.·—–]+/g, '').length;
+    if (headCompactLen >= 4) {
+      s = head;
+    }
   }
 
   for (let i = 0; i < 6; i++) {
@@ -148,13 +200,18 @@ function extractLinesSummary(rawText) {
   const joined = lines.join('\n');
   const normAll = normalizeForNgrams(joined);
   let sample = normAll;
-  if (normAll.length > 2000) {
-    sample = normAll.slice(0, 1400) + normAll.slice(Math.floor(normAll.length * 0.55), Math.floor(normAll.length * 0.55) + 600);
+  if (normAll.length > 6000) {
+    const midStart = Math.floor(normAll.length * 0.45);
+    sample =
+      normAll.slice(0, 2500) +
+      normAll.slice(midStart, midStart + 2000) +
+      normAll.slice(Math.max(0, normAll.length - 1500));
   }
 
   const titleNorm = normalizeForNgrams(docTitle);
   return {
     docTitle,
+    titleNorm,
     charCount: normAll.length,
     ngrams: buildNgramSet(sample, 4),
     titleNgrams: titleNorm.length >= 4 ? buildNgramSet(titleNorm, 2) : new Set(),
@@ -184,7 +241,7 @@ async function readDocxSnippet(absPath, size) {
   const xml = await docFile.async('string');
 
   const chunks = [];
-  let charBudget = 6000;
+  let charBudget = 12000;
   const tokenRe = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<\/w:p>|<w:br(?:\s[^>]*)?\/>/g;
   let m;
   while ((m = tokenRe.exec(xml)) !== null) {
@@ -252,13 +309,64 @@ function extractSeriesMarker(name = '') {
   return m[0].toLowerCase().replace(/\s+/g, '');
 }
 
+function extractBookTitleTokens(text = '') {
+  const out = new Set();
+  const re = /《([^《》]{2,30})》/g;
+  let m;
+  while ((m = re.exec(String(text || ''))) !== null) {
+    const norm = normalizeForNgrams(m[1]);
+    if (norm.length >= 3) out.add(norm);
+  }
+  return out;
+}
+
+function hasSharedProjectTopic(docA, fpA, docB, fpB, titleSim) {
+  if (titleSim >= 0.28) return true;
+  const booksA = extractBookTitleTokens(`${docA.name} ${fpA?.docTitle || ''}`);
+  const booksB = extractBookTitleTokens(`${docB.name} ${fpB?.docTitle || ''}`);
+  for (const b of booksA) {
+    if (booksB.has(b)) return true;
+  }
+  const stemA = docA.normalizedStem || '';
+  const stemB = docB.normalizedStem || '';
+  if (stemA.length >= 4 && stemB.length >= 4) {
+    let commonPrefix = 0;
+    const maxLen = Math.min(stemA.length, stemB.length);
+    while (commonPrefix < maxLen && stemA[commonPrefix] === stemB[commonPrefix]) {
+      commonPrefix++;
+    }
+    if (commonPrefix >= 4) return true;
+    // Also match when one filename contains the other's book title token (e.g. 中原过来人_v3 vs 1204-MV《中原过来人》)
+    for (const b of booksA) {
+      if (stemB.includes(b)) return true;
+    }
+    for (const b of booksB) {
+      if (stemA.includes(b)) return true;
+    }
+  }
+  return false;
+}
+
 export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
   if (!fpA || !fpB) return null;
   const minChars = Math.min(fpA.charCount, fpB.charCount);
   if (minChars < 24) return null;
 
   const { jaccard, containment } = setOverlap(fpA.ngrams, fpB.ngrams);
-  if (jaccard < 0.18 && containment < 0.32) return null;
+  const exactTitleMatch = Boolean(
+    fpA.titleNorm && fpA.titleNorm.length >= 8 && fpA.titleNorm === fpB.titleNorm
+  );
+  const sameFolderCrossIter = Boolean(
+    docA.folder &&
+    docB.folder &&
+    docA.folder === docB.folder &&
+    !docA.isTempCopy &&
+    !docB.isTempCopy &&
+    Math.abs((docA.mtimeMs || 0) - (docB.mtimeMs || 0)) > SAME_BATCH_WINDOW_MS
+  );
+  if (!exactTitleMatch && !(sameFolderCrossIter && containment >= 0.24) && jaccard < 0.18 && containment < 0.32) {
+    return null;
+  }
 
   const titleOverlap = setOverlap(fpA.titleNgrams, fpB.titleNgrams);
   const titleSim = titleOverlap.jaccard;
@@ -266,9 +374,9 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
   const seriesA = extractSeriesMarker(docA.name);
   const seriesB = extractSeriesMarker(docB.name);
   const distinctSeriesSlot = Boolean(seriesA && seriesB && seriesA !== seriesB);
-  const distinctNumberSlot = Boolean(
-    docA.slotNumber && docB.slotNumber && docA.slotNumber !== docB.slotNumber
-  );
+  const slotA = docA.seriesSlotNumber || docA.slotNumber || '';
+  const slotB = docB.seriesSlotNumber || docB.slotNumber || '';
+  const distinctNumberSlot = Boolean(slotA && slotB && slotA !== slotB);
   const sameNumberSlotCrossIter = Boolean(
     docA.slotNumber &&
     docB.slotNumber &&
@@ -285,13 +393,38 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
     docB.normalizedStem &&
     docA.normalizedStem !== docB.normalizedStem;
 
+  const stemA = docA.normalizedStem || '';
+  const stemB = docB.normalizedStem || '';
+  const sharedStemPrefix = Boolean(
+    stemA.length >= 6 &&
+    stemB.length >= 6 &&
+    (stemA.startsWith(stemB) || stemB.startsWith(stemA))
+  );
+
   let matched = false;
+  let scoreFloor = 0;
   if (distinctSeriesSlot || distinctNumberSlot) {
     // Distinct numbered episodes/chapters/slots (e.g. 01_ vs 02_) should never merge unless nearly identical
     matched = jaccard >= 0.85;
   } else if (sameBatchDistinctName) {
     // Guard against merging distinct sibling docs generated in the same batch from a shared template
     matched = jaccard >= 0.72 || (jaccard >= 0.58 && titleSim >= 0.78);
+  } else if (
+    exactTitleMatch &&
+    (docA.isArchiveFolder || docB.isArchiveFolder || containment >= 0.08 || jaccard >= 0.05 || sharedStemPrefix || (slotA && slotA === slotB))
+  ) {
+    // Same exact long title across iterations/backups survives heavy rewrites (e.g. de-AIGC passes)
+    matched = true;
+    scoreFloor = 0.55;
+  } else if (
+    sameFolderCrossIter &&
+    minChars >= 120 &&
+    hasSharedProjectTopic(docA, fpA, docB, fpB, titleSim) &&
+    (containment >= 0.26 || (containment >= 0.20 && jaccard >= 0.13))
+  ) {
+    // Same project subfolder + shared work topic + significant body continuity across version iterations
+    matched = true;
+    scoreFloor = 0.48;
   } else if (sameNumberSlotCrossIter && minChars >= 40) {
     // Same numbered slot across different batches/folders (e.g. 02_oldTitle vs 02_newTitle) allows heavier rewrites
     matched = jaccard >= 0.14 || containment >= 0.24 || (titleSim >= 0.45 && containment >= 0.16);
@@ -305,7 +438,7 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
   }
 
   if (!matched) return null;
-  const score = Number(Math.min(1, Math.max(jaccard, containment * 0.88)).toFixed(3));
+  const score = Number(Math.min(1, Math.max(scoreFloor, jaccard, containment * 0.88)).toFixed(3));
   return {
     a: docA.path,
     b: docB.path,
@@ -319,12 +452,17 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
 export async function enrichDocumentsWithFingerprints(realRoot, docs) {
   const enriched = docs.map((d) => {
     const slot = extractDocSlot(d.name);
+    const folderSlot = extractFolderSlot(d.folder, d.path);
     return {
       ...d,
       normalizedStem: normalizeDocStem(d.name),
       slotNumber: slot.slotNumber,
       slotPrefix: slot.slotPrefix,
+      folderSlotNumber: folderSlot.folderSlotNumber,
+      folderSlotParent: folderSlot.folderSlotParent,
+      seriesSlotNumber: slot.slotNumber || folderSlot.folderSlotNumber,
       isArchiveFolder: isArchiveFolderPath(d.folder),
+      isTempCopy: isTempCopyPath(d.path, d.folder),
       docTitle: '',
     };
   });

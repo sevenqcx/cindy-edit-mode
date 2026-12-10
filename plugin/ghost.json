@@ -5,10 +5,10 @@
   "name": "Edit Mode",
   "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
   "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
-  "version": "2.7.10",
+  "version": "2.7.16",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "相比 2.7.5 的核心更新：1）全面精修 Markdown 阅读排版与无框双击原地直改（优化中文字号与行距层级、表格自动横向滚动容器、YAML 前言卡片与分割线/链接样式，双击段落可直接原地落光标改字并自动落盘）；2）过滤 Cindy 内部系统与机器人配置文件（如 SOUL.md、IDENTITY.md、MEMORY.md 等），不再误入外部列表或把真实文稿挤进历史版本，并优化最新文档归档排序；3）聊天历史扫描增加 20 秒缓存，打开或切换会话时并行秒开上次文档并降低后台轮询频率，大幅消除开启动画卡顿感；4）修复窗口右上角「打开文档」按钮在插件页面、设置页或空闲休眠后误显示的问题，改为默认隐藏并随主逻辑常驻按真实对话动态显隐；5）优化插件图标体积以提升跨端加载速度。",
+  "releaseNotes": "升级全新东方云瓷黛青风格应用图标（384×384 高清无损优化，兼顾桌面端与手机端清晰辨识度）。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -57,7 +57,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat", "getSessionState"]
+            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat", "getSessionState", "docxMedia"]
           },
           "payload": {
             "type": "object"

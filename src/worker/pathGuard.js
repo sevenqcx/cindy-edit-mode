@@ -308,9 +308,26 @@ export function isCindyOrAgentInternalPath(absPath) {
   );
 }
 
+export function isSharedTempDropDir(absDir) {
+  const norm = path.resolve(String(absDir || '')).replace(/\\/g, '/');
+  return (
+    norm.includes('/Library/Containers/') ||
+    norm.includes('/Library/Group Containers/') ||
+    norm.includes('/Library/Caches/') ||
+    norm.includes('/.workspace-mcp/attachments') ||
+    norm === '/tmp' ||
+    norm === '/private/tmp' ||
+    norm === '/var/folders' ||
+    norm === '/private/var/folders' ||
+    /(?:^|\/)temp\/drag(?:\/|$)/i.test(norm) ||
+    /(?:^|\/)(?:temp|tmp)$/i.test(norm)
+  );
+}
+
 export function isBroadSystemDir(absDir) {
   const clean = path.resolve(String(absDir || ''));
   if (isCindyOrAgentInternalPath(clean)) return true;
+  if (isSharedTempDropDir(clean)) return true;
   const home = os.homedir();
   const baseLower = path.basename(clean).toLowerCase();
   const blocked = new Set([
@@ -545,9 +562,16 @@ export function discoverExternalCandidates(workingDir, rawCandidates = [], { all
     }
     if (!path.isAbsolute(p)) continue;
 
-    // Trim trailing punctuation occasionally captured from prose
-    p = p.replace(/[),.;:!?'"`\]）】》。，；：！？]+$/, '');
-    if (!fs.existsSync(p)) continue;
+    // Strip stray trailing backslashes / angle brackets first
+    p = p.replace(/[\\>]+$/, '').trim();
+    if (!p) continue;
+
+    // Check exact path BEFORE trimming punctuation so valid folder/file names ending in ） or ) are preserved
+    if (!fs.existsSync(p)) {
+      const trimmed = p.replace(/[),.;:!?'"`\]）】》。，；：！？\\>]+$/, '').trim();
+      if (!trimmed || !fs.existsSync(trimmed)) continue;
+      p = trimmed;
+    }
 
     let realPath;
     let st;
@@ -579,8 +603,8 @@ export function discoverExternalCandidates(workingDir, rawCandidates = [], { all
   }
 
   return {
-    dirs: [...dirs].slice(0, 12),
-    files: [...files].slice(0, 40),
+    dirs: [...dirs].slice(0, 24),
+    files: [...files].slice(0, 80),
   };
 }
 

@@ -1,7 +1,11 @@
 const DEFAULT_ACTIVE_DAY_SPAN_MS = 18 * 60 * 60 * 1000; // Same working day (18h) stays together in Current
 const DEFAULT_CROWDED_GAP_MS = 3 * 60 * 60 * 1000;      // Only split same-day docs at >= 3h gap when > 8 families
 const DEFAULT_CROWDED_LIMIT = 8;
-const DEFAULT_SIBLING_SERIES_SPAN_MS = 7 * 24 * 60 * 60 * 1000; // Keep 01/02/03 sibling set together up to 7d
+const DEFAULT_SIBLING_SERIES_SPAN_MS = 30 * 24 * 60 * 60 * 1000; // Keep 01/02/03 sibling set together up to 30d
+
+function getSeriesSlot(doc) {
+  return doc?.seriesSlotNumber || doc?.slotNumber || doc?.folderSlotNumber || '';
+}
 
 function parentDirOf(folder = '') {
   const clean = String(folder || '').replace(/\/+$/, '');
@@ -9,16 +13,27 @@ function parentDirOf(folder = '') {
   return idx > 0 ? clean.slice(0, idx) : '';
 }
 
-function collectFamilyDirKeys(family) {
+function collectDocDirKeys(doc) {
   const keys = new Set();
-  const members = [family.primary, ...family.history.map((h) => h.doc)];
-  for (const d of members) {
-    const f = d.folder || '';
-    keys.add(f);
-    const parent = parentDirOf(f);
-    if (parent) keys.add(parent);
-  }
+  if (!doc) return keys;
+  if (doc.folderSlotParent) keys.add(doc.folderSlotParent);
+  if (doc.isArchiveFolder) return keys;
+  const f = doc.folder || '';
+  if (f) keys.add(f);
+  const parent = parentDirOf(f);
+  if (parent) keys.add(parent);
   return keys;
+}
+
+function collectFamilyDirKeys(family) {
+  const primaryKeys = collectDocDirKeys(family.primary);
+  const historyKeys = new Set();
+  for (const h of family.history) {
+    for (const k of collectDocDirKeys(h.doc)) {
+      if (!primaryKeys.has(k)) historyKeys.add(k);
+    }
+  }
+  return { primaryKeys, historyKeys };
 }
 
 function baseNameWithoutExt(name = '') {
@@ -32,18 +47,44 @@ function getEffectiveTime(doc, promotedLatestMap) {
   return Math.max(mtime, promoted);
 }
 
+const TEMP_COPY_GRACE_MS = 10 * 60 * 1000;
+
 function compareWithinFamily(a, b, promotedLatestMap) {
   const aPromoted = promotedLatestMap instanceof Map ? (promotedLatestMap.get(a.path) || 0) : 0;
   const bPromoted = promotedLatestMap instanceof Map ? (promotedLatestMap.get(b.path) || 0) : 0;
   const aArch = a.isArchiveFolder && !(aPromoted > 0) ? 1 : 0;
   const bArch = b.isArchiveFolder && !(bPromoted > 0) ? 1 : 0;
   if (aArch !== bArch) return aArch - bArch;
+  const aTemp = a.isTempCopy && !(aPromoted > 0) ? 1 : 0;
+  const bTemp = b.isTempCopy && !(bPromoted > 0) ? 1 : 0;
   const dt = getEffectiveTime(b, promotedLatestMap) - getEffectiveTime(a, promotedLatestMap);
+  // Real project documents always outrank app temp/drag copies (e.g. WeChat temp/drag) unless the temp copy is clearly newer
+  if (aTemp !== bTemp) {
+    if (aTemp === 1 && dt >= -TEMP_COPY_GRACE_MS) return 1;
+    if (bTemp === 1 && dt <= TEMP_COPY_GRACE_MS) return -1;
+  }
   if (dt !== 0) return dt;
   const aDocx = a.kind === 'docx' ? 0 : 1;
   const bDocx = b.kind === 'docx' ? 0 : 1;
   if (aDocx !== bDocx) return aDocx - bDocx;
   return String(a.name || '').localeCompare(String(b.name || ''));
+}
+
+function isRedundantTempMirror(older, keptMembers, edgeMap) {
+  if (!older?.isTempCopy) return false;
+  for (const m of keptMembers) {
+    if (m.isTempCopy) continue;
+    const sameBytesAndTime =
+      typeof m.size === 'number' &&
+      typeof older.size === 'number' &&
+      m.size === older.size &&
+      Math.abs((m.mtimeMs || 0) - (older.mtimeMs || 0)) <= 2 * 60 * 1000;
+    if (sameBytesAndTime) return true;
+    const pairKey = m.path < older.path ? `${m.path}\0${older.path}` : `${older.path}\0${m.path}`;
+    const edge = edgeMap.get(pairKey);
+    if (edge && (edge.jaccard || 0) >= 0.96) return true;
+  }
+  return false;
 }
 
 function classifyHistoryRelation(primary, older, edgeMap) {
@@ -211,7 +252,7 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
     }
     const key = edge.a < edge.b ? `${edge.a}\0${edge.b}` : `${edge.b}\0${edge.a}`;
     edgeMap.set(key, edge);
-    const maxCluster = (edge.score || 0) >= 0.45 ? 30 : 12;
+    const maxCluster = (edge.score || 0) >= 0.45 ? 60 : 35;
     if (union(ia, ib, maxCluster)) {
       const mergedRoot = find(ia);
       const bestTop = compareDocs(topA, topB) <= 0 ? topA : topB;
@@ -234,10 +275,14 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   for (const members of membersByRoot.values()) {
     members.sort(compareDocs);
     const primary = members[0];
-    const history = members.slice(1).map((older) => ({
-      doc: older,
-      relation: classifyHistoryRelation(primary, older, edgeMap),
-    }));
+    const keptNonTemp = members.filter((m) => !m.isTempCopy);
+    const history = members
+      .slice(1)
+      .filter((older) => older.path === activePath || !isRedundantTempMirror(older, keptNonTemp, edgeMap))
+      .map((older) => ({
+        doc: older,
+        relation: classifyHistoryRelation(primary, older, edgeMap),
+      }));
     const containsActive = Boolean(
       activePath && (primary.path === activePath || history.some((h) => h.doc.path === activePath))
     );
@@ -304,26 +349,47 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
     current = activePool.slice(0, splitIdx);
     const remaining = activePool.slice(splitIdx);
 
-    // Protect sibling numbered sets (e.g. 01_, 02_, 03_) so editing 01 alone never hides 02/03
+    // Protect sibling numbered sets (e.g. 01_, 02_, 03_ in filename or subfolder) so editing 01 alone never hides 02/03
     const currentSlots = new Set(
-      current.map((f) => f.primary.slotNumber).filter((s) => Boolean(s))
+      current.map((f) => getSeriesSlot(f.primary)).filter((s) => Boolean(s))
     );
     if (currentSlots.size > 0 && remaining.length > 0) {
-      const currentDirKeys = new Set();
+      const currentPrimaryDirKeys = new Set();
+      const currentHistoryDirKeysByKind = new Map();
       for (const f of current) {
-        for (const k of collectFamilyDirKeys(f)) currentDirKeys.add(k);
+        const { primaryKeys, historyKeys } = collectFamilyDirKeys(f);
+        for (const k of primaryKeys) currentPrimaryDirKeys.add(k);
+        const kind = f.primary.kind || '';
+        if (!currentHistoryDirKeysByKind.has(kind)) currentHistoryDirKeysByKind.set(kind, new Set());
+        const kindSet = currentHistoryDirKeysByKind.get(kind);
+        for (const k of primaryKeys) kindSet.add(k);
+        for (const k of historyKeys) kindSet.add(k);
       }
 
       for (const fam of remaining) {
-        const slotNum = fam.primary.slotNumber;
+        const slotNum = getSeriesSlot(fam.primary);
+        const slotInt = Number(slotNum);
         const span = Math.max(0, anchorTime - effTime(fam.primary));
-        if (slotNum && Number(slotNum) <= 20 && !currentSlots.has(slotNum) && span <= siblingSeriesSpanMs) {
-          const famDirKeys = collectFamilyDirKeys(fam);
+        if (slotNum && slotInt <= 20 && !currentSlots.has(slotNum) && span <= siblingSeriesSpanMs) {
+          const { primaryKeys: famPrimaryKeys, historyKeys: famHistoryKeys } = collectFamilyDirKeys(fam);
           let sharesDir = false;
-          for (const k of famDirKeys) {
-            if (currentDirKeys.has(k)) {
+          // Primary-to-primary directory match (e.g. 副高论文/01_xxx & 副高论文/02_yyy)
+          for (const k of famPrimaryKeys) {
+            if (currentPrimaryDirKeys.has(k)) {
               sharesDir = true;
               break;
+            }
+          }
+          // Fallback: cross-folder history linkage for same-kind numbered siblings (slots 1..20)
+          if (!sharesDir && slotInt >= 1) {
+            const kindSet = currentHistoryDirKeysByKind.get(fam.primary.kind || '');
+            if (kindSet) {
+              for (const k of [...famPrimaryKeys, ...famHistoryKeys]) {
+                if (kindSet.has(k)) {
+                  sharesDir = true;
+                  break;
+                }
+              }
             }
           }
           if (sharesDir) {

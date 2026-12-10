@@ -952,7 +952,7 @@ function closeDocPopover() {
 }
 
 let docListRefreshGen = 0;
-async function refreshDocListOnly() {
+async function refreshDocListOnly({ forceHistory = false } = {}) {
   if (!state.workingDir) return;
   const gen = loadGeneration;
   const refreshId = ++docListRefreshGen;
@@ -962,6 +962,7 @@ async function refreshDocListOnly() {
     const res = await callStudio('studio_read', 'listDocs', {
       workingDir: reqDir,
       ...(reqSession ? { sessionId: reqSession } : {}),
+      ...(forceHistory ? { forceHistory: true } : {}),
       sessionPaths: [...state.sessionPaths],
     });
     if (
@@ -997,7 +998,7 @@ function openDocPopover() {
   docPopover.hidden = false;
   docPickerBtn.setAttribute('aria-expanded', 'true');
   docSearch.focus();
-  void refreshDocListOnly();
+  void refreshDocListOnly({ forceHistory: true });
 }
 
 if (btnAddFolder) {
@@ -1550,8 +1551,171 @@ function renderEmpty(title, desc, action = null) {
   docStage.append(card);
 }
 
+const docxMediaUrlCache = new Map(); // cacheKey -> dataUrl
+const docxMediaInflight = new Map(); // cacheKey -> Promise<string>
+const MAX_CACHED_DOCX_MEDIA_URLS = 16;
+
+function decodeBase64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function encodeBytesToBase64(bytes) {
+  const parts = [];
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const sub = bytes.subarray(i, Math.min(bytes.length, i + step));
+    let bin = '';
+    for (let j = 0; j < sub.length; j++) bin += String.fromCharCode(sub[j]);
+    parts.push(bin);
+  }
+  return btoa(parts.join(''));
+}
+
+function formatByteSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+async function loadDocxMediaDataUrl(docPath, mtimeMs, zipPath, fallbackMime = 'image/png') {
+  const cacheKey = `${docPath}\0${mtimeMs || 0}\0${zipPath}`;
+  const hit = docxMediaUrlCache.get(cacheKey);
+  if (hit) return hit;
+  const existingPromise = docxMediaInflight.get(cacheKey);
+  if (existingPromise) return existingPromise;
+
+  const task = (async () => {
+    const rawB64Parts = [];
+    let canConcatBase64 = true;
+    let totalBytes = 0;
+    let offset = 0;
+    let mime = fallbackMime;
+    for (let guard = 0; guard < 120; guard++) {
+      const res = await callStudio('studio_read', 'docxMedia', {
+        workingDir: state.workingDir,
+        ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        path: docPath,
+        zipPath,
+        offset,
+        length: 360000,
+      });
+      if (res?.mime) mime = res.mime;
+      const b64 = typeof res?.base64 === 'string' ? res.base64 : '';
+      const bytesRead = Number(res?.bytesRead) || 0;
+      const done = Boolean(res?.done);
+      if (b64) {
+        rawB64Parts.push(b64);
+        if (!done && (bytesRead % 3 !== 0 || b64.endsWith('='))) {
+          canConcatBase64 = false;
+        }
+        totalBytes += bytesRead;
+      }
+      offset += bytesRead;
+      if (!res || done || bytesRead <= 0) break;
+    }
+    if (rawB64Parts.length === 0 || totalBytes === 0) {
+      throw new Error('图片内容为空');
+    }
+
+    let fullBase64;
+    if (canConcatBase64) {
+      fullBase64 = rawB64Parts.join('');
+    } else {
+      const decodedParts = rawB64Parts.map((s) => decodeBase64ToBytes(s));
+      const merged = new Uint8Array(decodedParts.reduce((acc, p) => acc + p.length, 0));
+      let pos = 0;
+      for (const p of decodedParts) {
+        merged.set(p, pos);
+        pos += p.length;
+      }
+      fullBase64 = encodeBytesToBase64(merged);
+    }
+
+    // Use data: URI (not blob: URL) so sandboxed MCP Apps iframes with strict img-src CSP always render reliably
+    const dataUrl = `data:${mime};base64,${fullBase64}`;
+    docxMediaUrlCache.set(cacheKey, dataUrl);
+    if (docxMediaUrlCache.size > MAX_CACHED_DOCX_MEDIA_URLS) {
+      const oldestKey = docxMediaUrlCache.keys().next().value;
+      if (oldestKey) docxMediaUrlCache.delete(oldestKey);
+    }
+    return dataUrl;
+  })();
+
+  docxMediaInflight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    docxMediaInflight.delete(cacheKey);
+  }
+}
+
+function createWordImageElement(imgItem, { align = null, docPath = '', mtimeMs = 0, inTable = false } = {}) {
+  const applyAlign = (el) => {
+    if (align === 'center') el.classList.add('word-img-center');
+    else if (align === 'right') el.classList.add('word-img-right');
+    if (inTable) el.classList.add('word-img-table');
+    return el;
+  };
+
+  const makeImgNode = (src) => {
+    const img = document.createElement('img');
+    img.className = 'word-img';
+    img.addEventListener('error', () => {
+      if (!img.isConnected) return;
+      const errBox = document.createElement('div');
+      errBox.className = 'word-img-loading error';
+      errBox.textContent = '图片解码失败（可点击右上角在 Word 中查看）';
+      applyAlign(errBox);
+      img.replaceWith(errBox);
+    });
+    img.src = src;
+    return applyAlign(img);
+  };
+
+  if (typeof imgItem === 'string') {
+    return makeImgNode(imgItem);
+  }
+
+  if (imgItem && imgItem.kind === 'docx-media' && imgItem.zipPath) {
+    const cacheKey = `${docPath}\0${mtimeMs || 0}\0${imgItem.zipPath}`;
+    const cachedUrl = docxMediaUrlCache.get(cacheKey);
+    if (cachedUrl) {
+      return makeImgNode(cachedUrl);
+    }
+
+    const placeholder = document.createElement('div');
+    placeholder.className = 'word-img-loading';
+    placeholder.textContent = imgItem.size
+      ? `正在加载图片（${formatByteSize(imgItem.size)}）…`
+      : '正在加载图片…';
+    applyAlign(placeholder);
+
+    void loadDocxMediaDataUrl(docPath, mtimeMs, imgItem.zipPath, imgItem.mime || 'image/png')
+      .then((dataUrl) => {
+        if (!placeholder.isConnected) return;
+        placeholder.replaceWith(makeImgNode(dataUrl));
+      })
+      .catch((err) => {
+        if (!placeholder.isConnected) return;
+        placeholder.classList.add('error');
+        placeholder.textContent = isPluginEngineColdError(err)
+          ? '图片加载需先在左侧唤醒对话后重试'
+          : '图片加载失败';
+      });
+    return placeholder;
+  }
+
+  return null;
+}
+
 function renderWordMode() {
   const doc = state.activeDoc.doc;
+  const activeDocPath = state.activeDoc.path || '';
+  const activeDocMtime = state.activeDoc.mtimeMs || 0;
   const paper = document.createElement('article');
   paper.className = 'paper';
 
@@ -1586,11 +1750,13 @@ function renderWordMode() {
       if (edit) el.classList.add('dirty');
 
       if (block.images?.length) {
-        for (const src of block.images) {
-          const img = document.createElement('img');
-          img.className = 'word-img';
-          img.src = src;
-          el.append(img);
+        for (const item of block.images) {
+          const imgEl = createWordImageElement(item, {
+            align: block.align,
+            docPath: activeDocPath,
+            mtimeMs: activeDocMtime,
+          });
+          if (imgEl) el.append(imgEl);
         }
       }
 
@@ -1621,6 +1787,7 @@ function renderWordMode() {
       el.append(contentWrap);
 
       el.addEventListener('dblclick', (dblEvent) => {
+        if (dblEvent.target?.closest?.('.word-img, .word-img-loading')) return;
         if (el.classList.contains('editing')) return;
         hidePopover();
         el.classList.add('editing');
@@ -1796,6 +1963,16 @@ function renderWordMode() {
               }
             }
           });
+          if (cell.images?.length) {
+            for (const item of cell.images) {
+              const imgEl = createWordImageElement(item, {
+                docPath: activeDocPath,
+                mtimeMs: activeDocMtime,
+                inTable: true,
+              });
+              if (imgEl) td.append(imgEl);
+            }
+          }
           td.append(ta);
           tr.append(td);
         });

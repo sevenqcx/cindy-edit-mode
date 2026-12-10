@@ -102,7 +102,7 @@ function isCindyInternalHostPath(p) {
 }
 
 const sessionCorpusCache = new Map(); // sessionId -> { corpus, fetchedAt }
-const SESSION_CORPUS_TTL_MS = 20_000;
+const SESSION_CORPUS_TTL_MS = 8_000;
 
 function getAuthPayload(sessionId, workingDir) {
   const k = resolveScopeKey(sessionId, workingDir);
@@ -151,23 +151,80 @@ function hasBoundedMatch(haystack, needle) {
   }
 }
 
+function collectTextLeaves(value, out, depth = 0) {
+  if (value === null || value === undefined || depth > 8 || out.length >= 2000) return;
+  if (typeof value === 'string') {
+    if (value) out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectTextLeaves(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const val of Object.values(value)) {
+      collectTextLeaves(val, out, depth + 1);
+    }
+  }
+}
+
+function extractMessageCorpusText(messages) {
+  const parts = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m) continue;
+    const content = m.content !== undefined ? m.content : m;
+    collectTextLeaves(content, parts, 0);
+  }
+  return parts.join('\n');
+}
+
+const DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|pdf|xlsx|pptx|csv)$/i;
+
 function extractCandidatePathsFromCorpus(corpus) {
   if (!corpus || typeof corpus !== 'string') return [];
-  const out = new Set();
+  const docCandidates = new Set();
+  const otherCandidates = new Set();
+  const MAX_TOTAL = 400;
+
+  const pushCandidate = (rawVal) => {
+    if (docCandidates.size + otherCandidates.size >= MAX_TOTAL) return;
+    let val = String(rawVal || '').trim();
+    // Strip trailing backslashes left over from escaped JSON quotes (e.g. \"...docx\")
+    val = val.replace(/\\+$/, '').trim();
+    if (!val || val.length < 4) return;
+    if (DOC_EXT_TAIL_RE.test(val)) {
+      docCandidates.add(val);
+    } else {
+      otherCandidates.add(val);
+    }
+  };
+
+  // Ordered from most explicit delimiters (supporting spaces & CJK/ASCII parens) to bare fallbacks
   const patterns = [
-    /file:\/\/[^\s"'<>()\[\]）]+/gi,
-    /["']((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'\r\n]{3,320})["']/g,
-    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()（）\[\]【】]{3,320}/g,
+    // 1. Angle-bracketed paths (standard Markdown links for paths with spaces: [name](</Users/...>))
+    /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,420})>/gi,
+    // 2. Markdown link targets without angle brackets (supports one level of balanced ASCII parens & CJK parens)
+    /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,420})\)/gi,
+    // 3. Backtick-quoted paths
+    /`((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^`\r\n]{3,420})`/gi,
+    // 4. Single/double-quoted paths (supports spaces & parens inside shell/Python commands)
+    /["']((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'\r\n]{3,420})["']/gi,
+    // 5. Bare file:// URLs
+    /file:\/\/[^\s"'<>|`\r\n,;，；。！？]+/gi,
+    // 6. Bare paths with spaces ending in a known document extension
+    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
+    // 7. Generic bare path fallback (allows CJK parens inside folder/file names)
+    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()\[\]【】]{3,320}/g,
   ];
+
   for (const re of patterns) {
     let m;
     while ((m = re.exec(corpus)) !== null) {
-      const val = (m[1] || m[0] || '').trim();
-      if (val) out.add(val);
-      if (out.size >= 160) break;
+      pushCandidate(m[1] || m[0] || '');
+      if (docCandidates.size + otherCandidates.size >= MAX_TOTAL) break;
     }
   }
-  return [...out];
+  return [...docCandidates, ...otherCandidates];
 }
 
 function normalizeDirPath(dir) {
@@ -624,12 +681,7 @@ cindy.onHostMessage(async (msg) => {
               const toolParsed = parseMcpJson(rawTools);
               const convMsgs = Array.isArray(convParsed?.messages) ? convParsed.messages : [];
               const toolMsgs = Array.isArray(toolParsed?.messages) ? toolParsed.messages : [];
-              const rawCorpus = [...convMsgs, ...toolMsgs]
-                .map((m) => {
-                  if (typeof m.content === 'string') return m.content;
-                  try { return JSON.stringify(m.content || m); } catch { return ''; }
-                })
-                .join('\n');
+              const rawCorpus = extractMessageCorpusText([...convMsgs, ...toolMsgs]);
 
               decodedCorpus = rawCorpus;
               if (rawCorpus.includes('%')) {
@@ -787,6 +839,21 @@ cindy.onHostMessage(async (msg) => {
           return;
         }
         await replyOk(callId, { found: false, state: null }, 'No saved session state.');
+        return;
+      }
+
+      if (op === 'docxMedia') {
+        await hydrateSessionStoreFromKv();
+        const sid = p.sessionId || args.session_context?.session_id || '';
+        const data = await callWorker('fs/readDocxMediaChunk', {
+          workingDir: p.workingDir,
+          path: p.path,
+          zipPath: p.zipPath,
+          offset: p.offset || 0,
+          length: p.length || 360000,
+          ...getAuthPayload(sid, p.workingDir),
+        }, 30000);
+        await replyOk(callId, data, `Read docx media chunk at offset ${data.offset}`);
         return;
       }
 
