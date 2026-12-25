@@ -3,3 +3,4 @@ node_modules/
 *.cindy
 plugin/node/worker.cjs
 plugin/ui/studio.html
+plugin/ui/pdf-engine.mjs

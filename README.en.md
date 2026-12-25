@@ -8,7 +8,7 @@
 
 [![release](https://img.shields.io/github/v/release/sevenqcx/cindy-edit-mode?color=2563eb&label=Release)](https://github.com/sevenqcx/cindy-edit-mode/releases)
 [![Cindy](https://img.shields.io/badge/Cindy-%3E%3D%200.1.157-10b981)](https://github.com/makecindy/cindy)
-[![Formats](https://img.shields.io/badge/Formats-DOCX%20%C2%B7%20Markdown-64748b)](#highlights)
+[![Formats](https://img.shields.io/badge/Formats-DOCX%20%C2%B7%20MD%20%C2%B7%20TXT%20%C2%B7%20SRT%20%C2%B7%20HTML%20%C2%B7%20PDF-64748b)](#highlights)
 
 [中文说明](README.md) · [Releases](https://github.com/sevenqcx/cindy-edit-mode/releases) · [Issues](https://github.com/sevenqcx/cindy-edit-mode/issues)
 
@@ -71,11 +71,14 @@ Editing long Word or Markdown drafts alongside an AI assistant usually hits two 
 
 | Area | Details |
 | :--- | :--- |
-| **Quick Launch** | Click the top-right titlebar icon in Cindy or press `Cmd/Ctrl + Alt + Shift + E`; supports native floating and fullscreen windows. |
+| **Quick Launch & `fileOpener`** | Click the top-right titlebar icon in Cindy or press `Cmd/Ctrl + Alt + Shift + E`; registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without hijacking `.html` or `.pdf` OS defaults. |
 | **Word (`.docx`)** | Frameless double-click inline editing, plain-text paste cleanup, editable table cells, and XML style/structure preservation. |
 | **Markdown (`.md`)** | Instant Word-to-Markdown preview toggle, highlight-to-polish and raw source editing, plus one-click `.md` export. |
+| **TXT & SRT Subtitles** | Pure-text editing with word count & spoken duration estimate; dedicated SRT cue view with locked indices/timecodes, >20-char gentle alerts, one-click plain dialogue copy, and CRLF/LF preservation. |
+| **HTML Preview & Patch** | Isolated sandboxed preview + raw source toggle; highlight visible copy to safely patch only visible HTML text nodes while protecting `<style>`, `<script>`, and attributes. |
+| **Read-Only PDF Review** | Lazy-loaded PDF.js engine, safe chunked streaming (<920 KB/frame), Canvas + selectable transparent TextLayer, quick Ask/Excerpt/Copy actions, and one-click extract to `.md`. |
 | **Silent AI Edits** | 5 quick rewrite chips + multi-line auto-growing popover powered by `patch_document` and Cindy's fast oneshot text channel. |
-| **Sync & Safety** | Session isolation, smart revision grouping, original-path drag binding, 2s live bidirectional sync, and byte-level undo snapshots. |
+| **Sync & Safety** | Session isolation, smart revision grouping, dynamic format pills, original-path drag binding, 2s live bidirectional sync, and byte-level undo snapshots. |
 
 ---
 

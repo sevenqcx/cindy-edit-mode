@@ -1,10 +1,10 @@
 {
   "name": "编辑模式",
-  "description": "极简右侧边栏文档编辑模式：支持「保持 Word 排版」与「转为 MD 文档」一键切换，划词原地静默智能修改或暂存多处批量修改，完整保留原排版并支持一键撤销。",
-  "whenToUse": "需要在右侧边栏预览与编辑 Word/Markdown 文档、切换 Word 排版与 MD 模式、划词原地静默智能修改或暂存多处选中内容批量修改，以及精准局部替换文档片段时找我。",
+  "description": "极简右侧边栏多格式文档编辑模式：支持 Word（.docx）、Markdown（.md）、TXT/SRT 字幕剧本、HTML 沙箱预览改字与 PDF 只读划词审阅，划词原地静默智能修改、批量暂存改稿与一键撤销。",
+  "whenToUse": "需要在右侧边栏预览与编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告，或只读翻页划词审阅 PDF、提取全文草稿、划词原地静默智能修改与暂存批量改稿时找我。",
   "tools": {
     "open_studio": {
-      "description": "打开文档编辑模式，可选直接定位并打开当前工作区内的指定 Word 或 Markdown 文档。",
+      "description": "打开文档编辑模式，可选直接定位并打开当前工作区内的 Word、Markdown、TXT、SRT、HTML 或 PDF 文档。",
       "parameters": {
         "/properties/path": {
           "description": "可选：工作区内要直接打开的相对文件路径。"
@@ -12,10 +12,10 @@
       }
     },
     "patch_document": {
-      "description": "在不重写全文的前提下，精准局部替换工作区内 Word（.docx）或 Markdown（.md）文档中的指定片段，保留原有排版并记录撤销快照。",
+      "description": "在不重写全文的前提下，精准局部替换工作区内 Word（.docx）、Markdown（.md）、TXT、SRT（锁时间轴）或 HTML（仅可见文本）中的指定片段，保留原有排版并记录撤销快照。",
       "parameters": {
         "/properties/path": {
-          "description": "工作区内目标 .docx 或 .md 文档的相对路径。"
+          "description": "工作区内目标 .docx / .md / .txt / .srt / .html 文档的相对路径。"
         },
         "/properties/patches": {
           "description": "要执行的精确局部替换列表（oldText / newText 及可选段落或表格索引）。"

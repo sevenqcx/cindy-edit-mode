@@ -1,8 +1,16 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { marked } from 'marked';
 import { organizeDocuments } from './docArchive.js';
+import {
+  computeTextStats,
+  extractSrtPlainText,
+  mountPdfReviewView,
+  renderHtmlSandboxedPreview,
+  renderSrtStructuredView,
+  renderTxtReadView,
+} from './richFormatViews.js';
 
-const app = new App({ name: '编辑模式', version: '2.7.9' }, {}, { autoResize: false });
+const app = new App({ name: '编辑模式', version: '2.8.0' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -24,6 +32,9 @@ const dirtyBadge = document.querySelector('#dirty-badge');
 const btnGotoLatest = document.querySelector('#btn-goto-latest');
 const btnSetLatest = document.querySelector('#btn-set-latest');
 const aiBusyPill = document.querySelector('#ai-busy-pill');
+const txtStatsPill = document.querySelector('#txt-stats-pill');
+const btnCopySrtText = document.querySelector('#btn-copy-srt-text');
+const btnPdfExtractMd = document.querySelector('#btn-pdf-extract-md');
 const btnUndo = document.querySelector('#btn-undo');
 const btnSave = document.querySelector('#btn-save');
 const btnSaveMd = document.querySelector('#btn-save-md');
@@ -32,6 +43,12 @@ const btnRevealLocal = document.querySelector('#btn-reveal-local');
 const docScroll = document.querySelector('#doc-scroll');
 const docStage = document.querySelector('#doc-stage');
 const rightRail = document.querySelector('#right-rail');
+const railModeSection = document.querySelector('#rail-mode-section');
+const railModeLabel = document.querySelector('#rail-mode-label');
+const railEngineDivider = document.querySelector('#rail-engine-divider');
+const railEngineSection = document.querySelector('#rail-engine-section');
+const railStashIcon = document.querySelector('#rail-stash-icon');
+const railStashTitleText = document.querySelector('#rail-stash-title-text');
 const optWord = document.querySelector('#opt-word');
 const optMd = document.querySelector('#opt-md');
 const optModeHint = document.querySelector('#opt-mode-hint');
@@ -60,20 +77,29 @@ const selNoteInput = document.querySelector('#sel-note-input');
 const selBtnAi = document.querySelector('#sel-btn-ai');
 const selBtnStash = document.querySelector('#sel-btn-stash');
 const selCancelBtn = document.querySelector('#sel-cancel-btn');
+const pdfSelPopover = document.querySelector('#pdf-sel-popover');
+const pdfSelAsk = document.querySelector('#pdf-sel-ask');
+const pdfSelStash = document.querySelector('#pdf-sel-stash');
+const pdfSelCopy = document.querySelector('#pdf-sel-copy');
+const pdfSelCancel = document.querySelector('#pdf-sel-cancel');
 const toastEl = document.querySelector('#toast');
 
 const QUICK_CHIPS = ['改得更精炼', '语气更正式', '表达更自然', '扩写补充细节', '修正错别字'];
+const EDITABLE_TEXT_KINDS = new Set(['markdown', 'text', 'srt', 'html']);
+const WPM_PRESETS = [240, 280, 220];
 
 const DOC_KIND_META = {
   docx: { label: 'Word', groupLabel: 'Word 文档', badge: 'DOCX', badgeClass: 'docx' },
   markdown: { label: 'MD', groupLabel: 'Markdown 文稿', badge: 'MD', badgeClass: 'md' },
+  text: { label: 'TXT', groupLabel: '纯文本 / 剧本稿', badge: 'TXT', badgeClass: 'txt' },
+  srt: { label: 'SRT', groupLabel: 'SRT 字幕文件', badge: 'SRT', badgeClass: 'srt' },
+  html: { label: 'HTML', groupLabel: 'HTML 单页报告', badge: 'HTML', badgeClass: 'html' },
+  pdf: { label: 'PDF', groupLabel: 'PDF 文档（只读）', badge: 'PDF', badgeClass: 'pdf' },
   xlsx: { label: 'Excel', groupLabel: 'Excel 表格', badge: 'XLSX', badgeClass: 'md' },
   pptx: { label: 'PPT', groupLabel: 'PPT 演示文稿', badge: 'PPTX', badgeClass: 'md' },
-  pdf: { label: 'PDF', groupLabel: 'PDF 文档', badge: 'PDF', badgeClass: 'md' },
-  text: { label: '文本', groupLabel: '纯文本文档', badge: 'TXT', badgeClass: 'md' },
 };
 
-const DOC_KIND_ORDER = ['docx', 'markdown', 'xlsx', 'pptx', 'pdf', 'text'];
+const DOC_KIND_ORDER = ['docx', 'markdown', 'text', 'srt', 'html', 'pdf', 'xlsx', 'pptx'];
 
 function getKindMeta(kind) {
   return DOC_KIND_META[kind] || {
@@ -223,10 +249,13 @@ function saveSessionViewCache(sessionKey = getSessionKey()) {
     sessionViewCache.delete(oldestKey);
   }
   try {
+    const compactActiveDoc = snap.activeDoc?.kind === 'pdf'
+      ? { ...snap.activeDoc, firstChunkB64: '' }
+      : snap.activeDoc;
     const compact = {
       savedAt: snap.savedAt,
       workingDir: snap.workingDir,
-      activeDoc: snap.activeDoc,
+      activeDoc: compactActiveDoc,
       viewMode: snap.viewMode,
       mdSub: snap.mdSub,
       scrollTop: snap.scrollTop,
@@ -249,6 +278,7 @@ function hydrateSessionViewFromCache(sessionKey, workingDir, preferredPath = nul
   const validMem = memSnap && (!memSnap.workingDir || isSameDir(memSnap.workingDir, workingDir)) ? memSnap : null;
   const cached = validMem || readLocalRenderCache(sessionKey, workingDir);
   if (!cached || !cached.activeDoc?.path) return false;
+  if (cached.activeDoc.kind === 'pdf' && !cached.activeDoc.firstChunkB64) return false;
   if (preferredPath && cached.activeDoc.path !== preferredPath) return false;
 
   if (!validMem) {
@@ -351,6 +381,8 @@ const state = {
   docxTableEdits: new Map(),
   stash: [],             // [{ id, text, location, context, target, note }]
   pendingSelection: null,
+  pdfPendingSelection: null,
+  spokenWpm: 240,
   requestedPath: null,
   lastConsumedInputPath: null,
   isRestoring: false,
@@ -358,6 +390,15 @@ const state = {
   aiBusy: false,
   flashPIndices: new Set(),
 };
+
+let activeViewerHandle = null;
+
+function disposeActiveViewerHandle() {
+  if (activeViewerHandle && typeof activeViewerHandle.destroy === 'function') {
+    try { activeViewerHandle.destroy(); } catch {}
+  }
+  activeViewerHandle = null;
+}
 
 function autoSizeTextarea(ta, minHeight = 0) {
   if (!ta || !ta.isConnected) return;
@@ -437,7 +478,7 @@ function placeCaretAtPoint(container, x, y) {
 }
 
 function hasActiveInlineParagraphEditor() {
-  return Boolean(docStage?.querySelector?.('.word-block.editing, .md-editable-block.editing, textarea.inline-editor'));
+  return Boolean(docStage?.querySelector?.('.word-block.editing, .md-editable-block.editing, .txt-block.editing, .srt-cue.editing, textarea.inline-editor'));
 }
 
 function syncOpenInlineEditorIntoState() {
@@ -784,7 +825,8 @@ function sanitizeHtmlToFragment(html) {
 }
 
 function isDirty() {
-  if (state.viewMode === 'word') {
+  if (!state.activeDoc || state.activeDoc.kind === 'pdf') return false;
+  if (state.viewMode === 'word' && state.activeDoc.kind === 'docx') {
     return state.docxParagraphEdits.size > 0 || state.docxTableEdits.size > 0;
   }
   return state.mdDirty;
@@ -801,12 +843,29 @@ function setAiBusy(busy, label = '🤖 智能修改中…') {
   }
 }
 
+function syncTxtStatsPill() {
+  if (!txtStatsPill) return;
+  if (!state.activeDoc || state.activeDoc.kind !== 'text') {
+    txtStatsPill.hidden = true;
+    return;
+  }
+  const st = computeTextStats(state.mdDraft, state.spokenWpm);
+  txtStatsPill.hidden = false;
+  txtStatsPill.textContent = `${st.charCount} 字 · ${st.durationLabel}`;
+  txtStatsPill.title = `当前语速 ${st.speed} 字/分（共 ${st.totalLines} 行），点击切换 220 / 240 / 280 字/分`;
+}
+
 function updateTopActions() {
   const dirty = isDirty();
   dirtyBadge.hidden = !dirty;
 
-  const canUndo = state.canUndoDisk || state.mdUndoStack.length > 0;
+  const isPdf = state.activeDoc?.kind === 'pdf';
+  const canUndo = !isPdf && (state.canUndoDisk || state.mdUndoStack.length > 0);
   btnUndo.hidden = !canUndo;
+
+  syncTxtStatsPill();
+  if (btnCopySrtText) btnCopySrtText.hidden = state.activeDoc?.kind !== 'srt';
+  if (btnPdfExtractMd) btnPdfExtractMd.hidden = !isPdf;
 
   if (!state.activeDoc) {
     btnSave.hidden = true;
@@ -829,9 +888,18 @@ function updateTopActions() {
       btnSaveMd.hidden = false;
       btnSaveMd.textContent = state.mdDirty ? '保存为 .md *' : '保存为 .md';
     }
+  } else if (isPdf) {
+    btnSave.hidden = true;
+    btnSaveMd.hidden = true;
   } else {
+    const saveLabels = {
+      markdown: '保存 MD',
+      text: '保存 TXT',
+      srt: '保存 SRT',
+      html: '保存 HTML',
+    };
     btnSave.hidden = !dirty;
-    btnSave.textContent = '保存 MD';
+    btnSave.textContent = saveLabels[state.activeDoc.kind] || '保存';
     btnSaveMd.hidden = true;
   }
 }
@@ -901,10 +969,10 @@ function syncTriggerHeader() {
     updateHistoryAlertPill();
     return;
   }
-  const isDocx = state.activeDoc.kind === 'docx';
+  const kindMeta = getKindMeta(state.activeDoc.kind);
   docKindBadge.hidden = false;
-  docKindBadge.className = `kind-badge ${isDocx ? 'docx' : 'md'}`;
-  docKindBadge.textContent = isDocx ? 'DOCX' : 'MD';
+  docKindBadge.className = `kind-badge ${kindMeta.badgeClass}`;
+  docKindBadge.textContent = kindMeta.badge;
   docTriggerName.textContent = state.activeDoc.name;
   if (docPickerBtn) docPickerBtn.title = state.activeDoc.path || state.activeDoc.name;
   if (btnRevealLocal) btnRevealLocal.title = `在文件夹中打开：${state.activeDoc.path || state.activeDoc.name}`;
@@ -925,20 +993,83 @@ function syncModeRail() {
     return;
   }
   rightRail.hidden = false;
-  const isDocx = state.activeDoc.kind === 'docx';
-  optWord.disabled = !isDocx;
-  optWord.classList.toggle('active', isDocx && state.viewMode === 'word');
-  optMd.classList.toggle('active', !isDocx || state.viewMode === 'md');
-  mdSubmode.hidden = isDocx && state.viewMode === 'word';
-  subMdRead.classList.toggle('active', state.mdSub === 'read');
-  subMdSource.classList.toggle('active', state.mdSub === 'source');
+  const kind = state.activeDoc.kind;
+  const isPdf = kind === 'pdf';
 
-  if (!isDocx) {
+  if (railModeSection) railModeSection.hidden = isPdf;
+  if (railEngineDivider) railEngineDivider.hidden = isPdf;
+  if (railEngineSection) railEngineSection.hidden = isPdf;
+
+  if (railStashIcon) railStashIcon.textContent = isPdf ? '📌' : '📬';
+  if (railStashTitleText) railStashTitleText.textContent = isPdf ? '摘录 / 待问' : '待改清单';
+  if (stashEmpty) {
+    stashEmpty.innerHTML = isPdf
+      ? '在左侧 PDF 拖选任意文字后点 <strong>📌 收进摘录清单</strong>，可攒多条摘录统一填入主对话追问。'
+      : '划选左侧文字后点 <strong>📬 暂存待改</strong>（⌘↵），可攒多处修改一次性智能修改。';
+  }
+  if (stashGlobalNote) {
+    stashGlobalNote.placeholder = isPdf ? '整体追问或汇总要求（可选）…' : '整体补充要求（可选）…';
+  }
+  if (btnStashSendAll) btnStashSendAll.hidden = isPdf;
+  if (btnStashDraft) btnStashDraft.textContent = isPdf ? '💬 填入主对话追问' : '填入主对话';
+
+  if (kind === 'docx') {
+    if (railModeLabel) railModeLabel.textContent = '排版模式';
+    optWord.textContent = 'Word 排版';
+    optMd.textContent = 'MD 文档';
+    optWord.disabled = false;
+    optWord.classList.toggle('active', state.viewMode === 'word');
+    optMd.classList.toggle('active', state.viewMode === 'md');
+    mdSubmode.hidden = state.viewMode === 'word';
+    subMdRead.classList.toggle('active', state.mdSub === 'read');
+    subMdSource.classList.toggle('active', state.mdSub === 'source');
+    optModeHint.textContent = state.viewMode === 'word'
+      ? '保留原 Word 格式，双击段落或点击表格可改字'
+      : '转为简洁 Markdown 排版，方便划词润色与另存';
+  } else if (kind === 'markdown') {
+    if (railModeLabel) railModeLabel.textContent = '排版模式';
+    optWord.textContent = 'Word 排版';
+    optMd.textContent = 'MD 文档';
+    optWord.disabled = true;
+    optWord.classList.remove('active');
+    optMd.classList.add('active');
+    mdSubmode.hidden = false;
+    subMdRead.classList.toggle('active', state.mdSub === 'read');
+    subMdSource.classList.toggle('active', state.mdSub === 'source');
     optModeHint.textContent = '当前为 MD 文件，打开 .docx 可切回 Word 排版';
-  } else if (state.viewMode === 'word') {
-    optModeHint.textContent = '保留原 Word 格式，双击段落或点击表格可改字';
-  } else {
-    optModeHint.textContent = '转为简洁 Markdown 排版，方便划词润色与另存';
+  } else if (kind === 'text') {
+    if (railModeLabel) railModeLabel.textContent = '纯文本视图';
+    optWord.textContent = '无框直编';
+    optMd.textContent = '源码全文';
+    optWord.disabled = false;
+    optWord.classList.toggle('active', state.mdSub !== 'source');
+    optMd.classList.toggle('active', state.mdSub === 'source');
+    mdSubmode.hidden = true;
+    optModeHint.textContent = state.mdSub !== 'source'
+      ? '保持纯文本段落与空行，不做 Markdown 渲染，双击原地改'
+      : '纯文本全文源码模式，支持自由排版与划词改写';
+  } else if (kind === 'srt') {
+    if (railModeLabel) railModeLabel.textContent = '字幕视图';
+    optWord.textContent = '字幕专享';
+    optMd.textContent = '源码直编';
+    optWord.disabled = false;
+    optWord.classList.toggle('active', state.mdSub !== 'source');
+    optMd.classList.toggle('active', state.mdSub === 'source');
+    mdSubmode.hidden = true;
+    optModeHint.textContent = state.mdSub !== 'source'
+      ? '序号与时间码已锁定防误改，只改台词正文并保留原换行'
+      : '应急源码模式：可手动调整时间码与原始结构';
+  } else if (kind === 'html') {
+    if (railModeLabel) railModeLabel.textContent = '网页视图';
+    optWord.textContent = '页面预览';
+    optMd.textContent = '源码直编';
+    optWord.disabled = false;
+    optWord.classList.toggle('active', state.mdSub !== 'source');
+    optMd.classList.toggle('active', state.mdSub === 'source');
+    mdSubmode.hidden = true;
+    optModeHint.textContent = state.mdSub !== 'source'
+      ? '沙箱隔离预览，划词改字只替换源码中可见文本节点'
+      : '直接编辑 HTML 源码，实时双向同步并保留撤销';
   }
 
   syncEngineRail();
@@ -2196,12 +2327,222 @@ function renderMarkdownMode() {
   requestAnimationFrame(() => autoSizeAllEditorsInStage());
 }
 
+function renderRawSourceMode(titleLabel, subtitleLabel) {
+  const paper = document.createElement('article');
+  paper.className = 'paper';
+
+  const eyebrow = document.createElement('div');
+  eyebrow.className = 'paper-eyebrow';
+  const left = document.createElement('span');
+  const dot = document.createElement('span');
+  dot.className = 'eyebrow-dot';
+  left.append(dot, document.createTextNode(titleLabel));
+  const right = document.createElement('span');
+  right.textContent = subtitleLabel;
+  eyebrow.append(left, right);
+  paper.append(eyebrow);
+
+  const ta = document.createElement('textarea');
+  ta.className = 'md-source-area';
+  ta.value = state.mdDraft;
+  ta.spellcheck = false;
+  ta.addEventListener('input', () => {
+    autoSizeTextarea(ta, 480);
+    state.mdDraft = ta.value;
+    state.mdDirty = true;
+    updateTopActions();
+    schedulePersistSessionState(false);
+    if (canAutoSaveActiveDoc()) {
+      scheduleAutoSave(800);
+    }
+  });
+  ta.addEventListener('blur', () => {
+    if (state.mdDirty && canAutoSaveActiveDoc()) {
+      flushAutoSave();
+    }
+  });
+  ta.addEventListener('mouseup', () => {
+    if (ta.selectionStart !== ta.selectionEnd) {
+      const selected = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      if (selected.trim().length >= 1) {
+        const line = ta.value.slice(0, ta.selectionStart).split('\n').length;
+        const lineStart = ta.value.lastIndexOf('\n', ta.selectionStart - 1) + 1;
+        const lineEndIdx = ta.value.indexOf('\n', ta.selectionEnd);
+        const lineEnd = lineEndIdx < 0 ? ta.value.length : lineEndIdx;
+        const rect = ta.getBoundingClientRect();
+        showSelectionPopover(rect.left + rect.width / 2, rect.top + 80, rect.top + 104, {
+          text: selected,
+          location: `第 ${line} 行`,
+          context: ta.value.slice(lineStart, lineEnd),
+          target: { kind: 'md-source', selStart: ta.selectionStart, selEnd: ta.selectionEnd },
+        });
+      }
+    }
+  });
+  paper.append(ta);
+
+  docStage.replaceChildren(paper);
+  autoSizeAllEditorsInStage();
+  requestAnimationFrame(() => autoSizeAllEditorsInStage());
+}
+
+function commitDraftWithUndoAndAutoSave(nextContent) {
+  const prevDraft = state.mdDraft;
+  if (nextContent === prevDraft) return;
+  const savedScroll = docScroll ? docScroll.scrollTop : 0;
+  state.mdUndoStack.push(prevDraft);
+  if (state.mdUndoStack.length > 20) state.mdUndoStack.shift();
+  state.mdDraft = nextContent;
+  state.mdDirty = true;
+  updateTopActions();
+  renderActiveDocument();
+  if (docScroll) docScroll.scrollTop = savedScroll;
+  schedulePersistSessionState(true);
+  if (canAutoSaveActiveDoc()) {
+    void saveCurrent({ auto: true });
+  }
+}
+
+function cycleSpokenWpm() {
+  const idx = WPM_PRESETS.indexOf(state.spokenWpm);
+  state.spokenWpm = WPM_PRESETS[(idx + 1) % WPM_PRESETS.length];
+  syncTxtStatsPill();
+  if (state.activeDoc?.kind === 'text' && state.mdSub !== 'source') {
+    const savedScroll = docScroll ? docScroll.scrollTop : 0;
+    renderActiveDocument();
+    if (docScroll) docScroll.scrollTop = savedScroll;
+  }
+  toast(`口播语速已切换为 ${state.spokenWpm} 字/分`);
+}
+
+function renderTxtPaperMode() {
+  if (state.mdSub === 'source') {
+    renderRawSourceMode('TXT 源码全文编辑', '自由编辑纯文本 · 支持划词智能修改');
+    return;
+  }
+  const paper = document.createElement('article');
+  paper.className = 'paper';
+  renderTxtReadView({
+    content: state.mdDraft,
+    wpm: state.spokenWpm,
+    paper,
+    onCommitContent: commitDraftWithUndoAndAutoSave,
+    onCancelEdit: () => {
+      const savedScroll = docScroll ? docScroll.scrollTop : 0;
+      renderActiveDocument();
+      if (docScroll) docScroll.scrollTop = savedScroll;
+    },
+    onCycleWpm: cycleSpokenWpm,
+    readInlineEditableText,
+    placeCaretAtPoint,
+    hidePopover,
+  });
+  docStage.replaceChildren(paper);
+  renderStashMarksInDoc();
+}
+
+function renderSrtPaperMode() {
+  if (state.mdSub === 'source') {
+    renderRawSourceMode('SRT 源码直编（应急改时间码）', '直接编辑完整 SRT 文本 · 自动保留撤销快照');
+    return;
+  }
+  const paper = document.createElement('article');
+  paper.className = 'paper';
+  renderSrtStructuredView({
+    content: state.mdDraft,
+    paper,
+    onCommitContent: commitDraftWithUndoAndAutoSave,
+    onCancelEdit: () => {
+      const savedScroll = docScroll ? docScroll.scrollTop : 0;
+      renderActiveDocument();
+      if (docScroll) docScroll.scrollTop = savedScroll;
+    },
+    onSwitchToSource: () => {
+      state.mdSub = 'source';
+      renderActiveDocument();
+      schedulePersistSessionState(true);
+    },
+    readInlineEditableText,
+    placeCaretAtPoint,
+    hidePopover,
+  });
+  docStage.replaceChildren(paper);
+  renderStashMarksInDoc();
+}
+
+function renderHtmlPreviewMode() {
+  if (state.mdSub === 'source') {
+    renderRawSourceMode('HTML 源码直编', '直接编辑 HTML 原文 · 支持划词改写与一键撤销');
+    return;
+  }
+  const paper = document.createElement('article');
+  paper.className = 'paper';
+  activeViewerHandle = renderHtmlSandboxedPreview({
+    content: state.mdDraft,
+    paper,
+    onSelectText: (sel) => {
+      showSelectionPopover(sel.cx, sel.topY, sel.bottomY, {
+        text: sel.text,
+        location: sel.location,
+        context: sel.context,
+        target: sel.target,
+        charOffset: -1,
+      });
+    },
+    onClearSelection: () => {
+      hidePopover();
+    },
+  });
+  docStage.replaceChildren(paper);
+}
+
+function renderPdfReviewMode() {
+  const file = state.activeDoc;
+  activeViewerHandle = mountPdfReviewView({
+    file,
+    stage: docStage,
+    scrollContainer: docScroll,
+    isDarkTheme: isDarkThemeActive(),
+    callReadChunk: ({ path: p, offset, length }) =>
+      callStudio('studio_read', 'readChunk', {
+        workingDir: state.workingDir,
+        path: p,
+        offset,
+        length,
+      }),
+    onSelectText: (sel) => {
+      showPdfSelectionPopover(sel.cx, sel.topY, sel.bottomY, sel);
+    },
+    onClearSelection: () => {
+      hidePdfPopover();
+    },
+    onReady: ({ numPages }) => {
+      if (btnPdfExtractMd && state.activeDoc?.path === file.path) {
+        btnPdfExtractMd.title = `提取全部 ${numPages} 页文本存为 .md 草稿并切入编辑`;
+      }
+    },
+  });
+}
+
 function renderActiveDocument() {
   if (!state.activeDoc) return;
+  disposeActiveViewerHandle();
+  hidePdfPopover();
   syncTriggerHeader();
   syncModeRail();
-  if (state.viewMode === 'word' && state.activeDoc.kind === 'docx') {
+  const kind = state.activeDoc.kind;
+  docStage.classList.toggle('wide-stage', kind === 'html' || kind === 'pdf');
+
+  if (state.viewMode === 'word' && kind === 'docx') {
     renderWordMode();
+  } else if (kind === 'text') {
+    renderTxtPaperMode();
+  } else if (kind === 'srt') {
+    renderSrtPaperMode();
+  } else if (kind === 'html') {
+    renderHtmlPreviewMode();
+  } else if (kind === 'pdf') {
+    renderPdfReviewMode();
   } else {
     renderMarkdownMode();
   }
@@ -2356,6 +2697,116 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       return true;
     }
 
+    if (targetKind === 'html' && state.mdSub !== 'source') {
+      if (state.mdDirty) {
+        await callStudio('studio_write', 'saveText', {
+          workingDir: targetDir,
+          path: targetPath,
+          content: state.mdDraft,
+        });
+        if (isStale()) return false;
+        state.mdDirty = false;
+      }
+
+      const patches = [];
+      for (const ed of edits) {
+        const entry = byId.get(ed.id);
+        if (!entry) continue;
+        patches.push({
+          oldText: entry.text,
+          newText: ed.replacement,
+          context: entry.context || '',
+          contextBefore: entry.target?.contextBefore || '',
+          contextAfter: entry.target?.contextAfter || '',
+          ...(Number.isInteger(entry.target?.occurrenceIndex) ? { occurrenceIndex: entry.target.occurrenceIndex } : {}),
+        });
+      }
+
+      const patchRes = await callStudio('studio_write', 'patchHtml', {
+        workingDir: targetDir,
+        path: targetPath,
+        patches,
+      });
+      if (isStale()) return false;
+
+      if (!patchRes?.ok || !patchRes.appliedCount) {
+        toast(patchRes?.message || '未能唯一定位 HTML 文本节点，已取消写入', 4600);
+        return false;
+      }
+
+      state.mdUndoStack.push(state.mdDraft);
+      if (state.mdUndoStack.length > 20) state.mdUndoStack.shift();
+      if (typeof patchRes.content === 'string') {
+        state.mdDraft = patchRes.content;
+        state.activeDoc.content = patchRes.content;
+      }
+      state.mdDirty = false;
+      state.canUndoDisk = Boolean(patchRes.canUndo);
+      if (patchRes.mtimeMs) state.activeDoc.mtimeMs = patchRes.mtimeMs;
+      if (typeof patchRes.bytes === 'number') state.activeDoc.size = patchRes.bytes;
+      syncListedDocMeta(targetPath, patchRes.mtimeMs, patchRes.bytes);
+      markManualEdited(targetPath);
+      renderActiveDocument();
+      docScroll.scrollTop = savedScroll;
+      schedulePersistSessionState(true);
+      toast(`已安全替换 HTML 可见文案 ${patchRes.appliedCount} 处${modelTag}，可随时撤销`, 3400);
+      return true;
+    }
+
+    if (targetKind === 'srt' && state.mdSub !== 'source') {
+      if (state.mdDirty) {
+        await callStudio('studio_write', 'saveText', {
+          workingDir: targetDir,
+          path: targetPath,
+          content: state.mdDraft,
+        });
+        if (isStale()) return false;
+        state.mdDirty = false;
+      }
+
+      const patches = [];
+      for (const ed of edits) {
+        const entry = byId.get(ed.id);
+        if (!entry) continue;
+        patches.push({
+          oldText: entry.text,
+          newText: ed.replacement,
+          context: entry.context || '',
+          ...(Number.isInteger(entry.target?.cueIndex) ? { cueIndex: entry.target.cueIndex } : {}),
+        });
+      }
+
+      const patchRes = await callStudio('studio_write', 'patchSrt', {
+        workingDir: targetDir,
+        path: targetPath,
+        patches,
+      });
+      if (isStale()) return false;
+
+      if (!patchRes?.ok || !patchRes.appliedCount) {
+        toast(patchRes?.message || '未能在字幕台词中定位目标词句（时间码已锁定）', 4000);
+        return false;
+      }
+
+      state.mdUndoStack.push(state.mdDraft);
+      if (state.mdUndoStack.length > 20) state.mdUndoStack.shift();
+      if (typeof patchRes.content === 'string') {
+        state.mdDraft = patchRes.content;
+        state.activeDoc.content = patchRes.content;
+      }
+      state.mdDirty = false;
+      state.canUndoDisk = Boolean(patchRes.canUndo);
+      if (patchRes.mtimeMs) state.activeDoc.mtimeMs = patchRes.mtimeMs;
+      if (typeof patchRes.bytes === 'number') state.activeDoc.size = patchRes.bytes;
+      syncListedDocMeta(targetPath, patchRes.mtimeMs, patchRes.bytes);
+      markManualEdited(targetPath);
+      renderActiveDocument();
+      docScroll.scrollTop = savedScroll;
+      schedulePersistSessionState(true);
+      toast(`已原地修改 ${patchRes.appliedCount} 条字幕台词（时间轴已锁定）${modelTag}`, 3200);
+      return true;
+    }
+
     const prevDraft = state.mdDraft;
     let nextDraft = state.mdDraft;
     let applied = 0;
@@ -2377,7 +2828,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     }
 
     if (applied === 0) {
-      toast('未能匹配到原 Markdown 片段，可切到「源码直编」后划词重试');
+      toast('未能匹配到原文片段，可切到「源码直编」后划词重试');
       return false;
     }
 
@@ -2385,7 +2836,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     if (state.mdUndoStack.length > 20) state.mdUndoStack.shift();
     state.mdDraft = nextDraft;
 
-    if (targetKind === 'markdown') {
+    if (EDITABLE_TEXT_KINDS.has(targetKind)) {
       const saveRes = await callStudio('studio_write', 'saveText', {
         workingDir: targetDir,
         path: targetPath,
@@ -2393,6 +2844,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       });
       if (isStale()) return false;
       state.mdDirty = false;
+      state.activeDoc.content = state.mdDraft;
       state.canUndoDisk = Boolean(saveRes.canUndo);
       if (saveRes.mtimeMs) state.activeDoc.mtimeMs = saveRes.mtimeMs;
       if (typeof saveRes.bytes === 'number') state.activeDoc.size = saveRes.bytes;
@@ -2449,7 +2901,7 @@ btnUndo.onclick = async () => {
     }
   } else if (state.mdUndoStack.length > 0) {
     state.mdDraft = state.mdUndoStack.pop();
-    if (state.activeDoc.kind === 'markdown') {
+    if (EDITABLE_TEXT_KINDS.has(state.activeDoc.kind)) {
       try {
         const res = await callStudio('studio_write', 'saveText', {
           workingDir: targetDir,
@@ -2458,6 +2910,7 @@ btnUndo.onclick = async () => {
         });
         if (isStale()) return;
         state.mdDirty = false;
+        state.activeDoc.content = state.mdDraft;
         if (res?.mtimeMs) state.activeDoc.mtimeMs = res.mtimeMs;
         if (typeof res?.bytes === 'number') state.activeDoc.size = res.bytes;
         syncListedDocMeta(targetPath, res?.mtimeMs, res?.bytes);
@@ -2473,7 +2926,7 @@ btnUndo.onclick = async () => {
     docScroll.scrollTop = savedScroll;
     schedulePersistSessionState(true);
     toast('已撤销上一次修改');
-  } else if (state.activeDoc.kind === 'markdown' && state.canUndoDisk) {
+  } else if (EDITABLE_TEXT_KINDS.has(state.activeDoc.kind) && state.canUndoDisk) {
     try {
       const res = await callStudio('studio_write', 'undoText', {
         workingDir: targetDir,
@@ -2481,7 +2934,7 @@ btnUndo.onclick = async () => {
       });
       if (isStale()) return;
       state.canUndoDisk = Boolean(res.canUndo);
-      await openDocument(targetPath, 'md', savedScroll, gen, { isReloadAfterMutation: true, preserveMdSub: true });
+      await openDocument(targetPath, state.viewMode, savedScroll, gen, { isReloadAfterMutation: true, preserveMdSub: true });
       if (!isStale()) {
         schedulePersistSessionState(true);
         toast('已撤销上一次修改');
@@ -2609,12 +3062,29 @@ function wrapTextRangeAsStashMark(container, startAbs, endAbs, stashId, stashNum
 
 function resolveStashContainer(item) {
   if (!docStage || !item) return null;
-  if (state.viewMode === 'word' && state.activeDoc?.kind === 'docx') {
+  const kind = state.activeDoc?.kind;
+  if (state.viewMode === 'word' && kind === 'docx') {
     if (item.target?.kind === 'docx-p' && Number.isInteger(item.target.pIndex)) {
       const blockEl = docStage.querySelector(`.word-block[data-p-index="${item.target.pIndex}"]`);
       if (blockEl && !blockEl.classList.contains('editing')) return blockEl;
     }
     return null;
+  }
+  if (kind === 'srt' && state.mdSub !== 'source') {
+    if (item.target?.kind === 'srt-cue' && Number.isInteger(item.target.cueIndex)) {
+      const cueEl = docStage.querySelector(`.srt-cue[data-srt-cue-index="${item.target.cueIndex}"]`);
+      if (cueEl && !cueEl.classList.contains('editing')) return cueEl.querySelector('.srt-cue-text');
+    }
+    return docStage.querySelector('.srt-list');
+  }
+  if (kind === 'text' && state.mdSub !== 'source') {
+    if (item.location) {
+      const blocks = docStage.querySelectorAll('.txt-doc [data-loc]');
+      for (const b of blocks) {
+        if (b.dataset.loc === item.location && !b.classList.contains('editing')) return b;
+      }
+    }
+    return docStage.querySelector('.txt-doc');
   }
   if (state.mdSub === 'read') {
     if (item.location) {
@@ -2631,7 +3101,8 @@ function resolveStashContainer(item) {
 function renderStashMarksInDoc() {
   clearStashMarks();
   if (!docStage || !state.stash.length || !state.activeDoc) return;
-  if (state.viewMode === 'md' && state.mdSub === 'source') return;
+  if (state.activeDoc.kind === 'pdf' || state.activeDoc.kind === 'html') return;
+  if (state.mdSub === 'source') return;
 
   state.stash.forEach((item, idx) => {
     const container = resolveStashContainer(item);
@@ -2741,9 +3212,30 @@ function renderStash() {
 
 function buildBatchPrompt() {
   const docPath = state.activeDoc?.path || '当前文档';
-  const modeHint = state.activeDoc?.kind === 'docx' && state.viewMode === 'word'
+  const kind = state.activeDoc?.kind;
+  if (kind === 'pdf') {
+    const lines = [`请结合 PDF 文档 \`${docPath}\` 中的以下 ${state.stash.length} 处摘录帮我解答或分析：\n`];
+    state.stash.forEach((item, idx) => {
+      lines.push(`${idx + 1}. 【${item.location || `摘录 #${idx + 1}`}】`);
+      lines.push(item.text.split('\n').map((l) => `> ${l}`).join('\n'));
+      if (item.note?.trim()) {
+        lines.push(`问题/备注：${item.note.trim()}`);
+      }
+      lines.push('');
+    });
+    const globalNote = stashGlobalNote.value.trim();
+    if (globalNote) {
+      lines.push(`整体追问：${globalNote}`);
+    }
+    return lines.join('\n').trim();
+  }
+  const modeHint = kind === 'docx' && state.viewMode === 'word'
     ? '（请保留原 Word 排版，仅局部修改指定内容）'
-    : '（请仅局部修改指定内容，不要重写全文）';
+    : kind === 'srt'
+      ? '（请严守原 SRT 序号、时间码和换行格式，仅修改台词正文）'
+      : kind === 'html'
+        ? '（请保留 HTML 样式、脚本与标签结构，仅替换对应可见文本节点）'
+        : '（请仅局部修改指定内容，不要重写全文）';
   const lines = [`请帮我局部修改文档 \`${docPath}\` 中的以下 ${state.stash.length} 处内容${modeHint}：\n`];
   state.stash.forEach((item, idx) => {
     lines.push(`${idx + 1}. 【${item.location || `第 ${idx + 1} 处`}】`);
@@ -2999,11 +3491,140 @@ docStage.addEventListener('click', (e) => {
   if (stashId) focusStashCard(stashId);
 });
 
+function hidePdfPopover() {
+  if (!pdfSelPopover) return;
+  pdfSelPopover.hidden = true;
+  state.pdfPendingSelection = null;
+}
+
+function showPdfSelectionPopover(cx, topY, bottomY, selectionInfo) {
+  if (!pdfSelPopover) return;
+  hidePopover();
+  state.pdfPendingSelection = selectionInfo;
+  pdfSelPopover.hidden = false;
+  const popW = pdfSelPopover.offsetWidth || 340;
+  const popH = pdfSelPopover.offsetHeight || 44;
+  const left = Math.max(10, Math.min(window.innerWidth - popW - 10, cx - popW / 2));
+  const top = (topY - popH - 10 >= 54)
+    ? Math.max(54, topY - popH - 10)
+    : Math.max(54, Math.min(window.innerHeight - popH - 10, bottomY + 10));
+  pdfSelPopover.style.left = `${left}px`;
+  pdfSelPopover.style.top = `${top}px`;
+}
+
+if (pdfSelCancel) {
+  pdfSelCancel.onclick = () => {
+    hidePdfPopover();
+    window.getSelection()?.removeAllRanges();
+  };
+}
+if (pdfSelCopy) {
+  pdfSelCopy.onclick = async () => {
+    const sel = state.pdfPendingSelection;
+    if (!sel?.text) return;
+    hidePdfPopover();
+    window.getSelection()?.removeAllRanges();
+    try {
+      await navigator.clipboard.writeText(sel.text);
+      toast('已复制 PDF 选中原文');
+    } catch {
+      toast('复制失败，请按 Cmd/Ctrl + C 手动复制');
+    }
+  };
+}
+if (pdfSelAsk) {
+  pdfSelAsk.onclick = async () => {
+    const sel = state.pdfPendingSelection;
+    if (!sel?.text) return;
+    hidePdfPopover();
+    window.getSelection()?.removeAllRanges();
+    const docPath = state.activeDoc?.path || state.activeDoc?.name || 'PDF 文档';
+    const quoted = sel.text.split('\n').map((l) => `> ${l}`).join('\n');
+    const draft = `请结合 \`${docPath}\`（${sel.location || 'PDF 摘录'}）的以下原文帮我解读或解答：\n${quoted}\n`;
+    await insertIntoDraft(draft);
+  };
+}
+if (pdfSelStash) {
+  pdfSelStash.onclick = () => {
+    const sel = state.pdfPendingSelection;
+    if (!sel?.text) return;
+    hidePdfPopover();
+    window.getSelection()?.removeAllRanges();
+    state.stash.push({
+      id: `stash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text: sel.text,
+      location: sel.location || 'PDF 摘录',
+      context: sel.text.slice(0, 400),
+      target: { kind: 'pdf-excerpt', pageNum: sel.pageNum || 1 },
+      note: '',
+      charOffset: -1,
+    });
+    renderStash();
+    schedulePersistSessionState(true);
+    toast(`已收进摘录清单 #${state.stash.length}（共 ${state.stash.length} 条）`);
+  };
+}
+
+if (txtStatsPill) {
+  txtStatsPill.onclick = () => cycleSpokenWpm();
+}
+if (btnCopySrtText) {
+  btnCopySrtText.onclick = async () => {
+    if (!state.activeDoc || state.activeDoc.kind !== 'srt') return;
+    const plain = extractSrtPlainText(state.mdDraft);
+    if (!plain) {
+      toast('当前字幕文件暂无可复制的台词正文');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(plain);
+      toast(`已复制全部纯台词（共 ${plain.split('\n').length} 条）`);
+    } catch {
+      toast('无法写入剪贴板，请切到「源码直编」手动复制');
+    }
+  };
+}
+if (btnPdfExtractMd) {
+  btnPdfExtractMd.onclick = async () => {
+    if (!state.activeDoc || state.activeDoc.kind !== 'pdf' || !activeViewerHandle?.extractFullMarkdown) return;
+    const gen = loadGeneration;
+    const targetDir = state.workingDir;
+    const srcPath = state.activeDoc.path;
+    btnPdfExtractMd.disabled = true;
+    toast('正在逐页提取 PDF 全文…', 10000);
+    try {
+      const mdContent = await activeViewerHandle.extractFullMarkdown();
+      if (gen !== loadGeneration || !isSameDir(state.workingDir, targetDir)) return;
+      const base = srcPath.replace(/\.pdf$/i, '');
+      const candidatePath = `${base}.md`;
+      const existsInList = state.docs.some((d) => d.path === candidatePath);
+      const mdPath = existsInList ? `${base}_提取草稿.md` : candidatePath;
+      await callStudio('studio_write', 'saveText', {
+        workingDir: targetDir,
+        path: mdPath,
+        content: mdContent,
+      });
+      if (gen !== loadGeneration || !isSameDir(state.workingDir, targetDir)) return;
+      state.sessionPaths.add(mdPath);
+      markManualEdited(mdPath);
+      toast(`已提取存为 Markdown 草稿并切入编辑：${mdPath.split('/').pop()}`);
+      await loadDocuments(mdPath);
+    } catch (err) {
+      if (gen === loadGeneration) {
+        toast(`提取 PDF 失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      }
+    } finally {
+      if (gen === loadGeneration) btnPdfExtractMd.disabled = false;
+    }
+  };
+}
+
 document.addEventListener('mouseup', (e) => {
-  if (selPopover.contains(e.target) || docPopover.contains(e.target)) return;
+  if (selPopover.contains(e.target) || docPopover.contains(e.target) || pdfSelPopover?.contains(e.target)) return;
   if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-  if (e.target.isContentEditable || e.target.closest?.('.word-block.editing, .md-editable-block.editing')) return;
-  if (e.detail >= 2 && e.target.closest?.('.word-block, .md-editable-block')) return;
+  if (e.target.isContentEditable || e.target.closest?.('.word-block.editing, .md-editable-block.editing, .txt-block.editing, .srt-cue.editing')) return;
+  if (e.target.closest?.('.pdf-viewer-root, .html-preview-shell')) return;
+  if (e.detail >= 2 && e.target.closest?.('.word-block, .md-editable-block, .txt-block, .srt-cue-text')) return;
   const sel = window.getSelection();
   const rawTxt = sel?.toString() || '';
   const txt = rawTxt.trim();
@@ -3024,8 +3645,13 @@ document.addEventListener('mouseup', (e) => {
 
   let target = { kind: 'md-read' };
   const pEl = el?.closest?.('[data-p-index]');
+  const srtCueEl = el?.closest?.('[data-srt-cue-index]');
   if (pEl && state.viewMode === 'word') {
     target = { kind: 'docx-p', pIndex: Number(pEl.dataset.pIndex) };
+  } else if (srtCueEl && state.activeDoc?.kind === 'srt' && state.mdSub !== 'source') {
+    target = { kind: 'srt-cue', cueIndex: Number(srtCueEl.dataset.srtCueIndex) };
+  } else if (state.activeDoc?.kind === 'text' && state.mdSub !== 'source') {
+    target = { kind: 'txt-read' };
   }
 
   const offsetContainer = (pEl && state.viewMode === 'word') ? pEl : locEl;
@@ -3043,6 +3669,7 @@ document.addEventListener('mouseup', (e) => {
 
 document.addEventListener('mousedown', (e) => {
   if (!selPopover.contains(e.target)) hidePopover();
+  if (pdfSelPopover && !pdfSelPopover.contains(e.target)) hidePdfPopover();
   if (!docPopover.hidden && !docPopover.contains(e.target) && !docPickerBtn.contains(e.target)) {
     closeDocPopover();
   }
@@ -3050,7 +3677,14 @@ document.addEventListener('mousedown', (e) => {
 
 // Mode & Engine switchers
 optWord.onclick = () => {
-  if (state.activeDoc?.kind !== 'docx') {
+  const kind = state.activeDoc?.kind;
+  if (kind === 'text' || kind === 'srt' || kind === 'html') {
+    state.mdSub = 'read';
+    renderActiveDocument();
+    schedulePersistSessionState(true);
+    return;
+  }
+  if (kind !== 'docx') {
     toast('当前是 Markdown 文档；切到 .docx 文件即可使用 Word 排版');
     return;
   }
@@ -3059,6 +3693,13 @@ optWord.onclick = () => {
   schedulePersistSessionState(true);
 };
 optMd.onclick = () => {
+  const kind = state.activeDoc?.kind;
+  if (kind === 'text' || kind === 'srt' || kind === 'html') {
+    state.mdSub = 'source';
+    renderActiveDocument();
+    schedulePersistSessionState(true);
+    return;
+  }
   state.viewMode = 'md';
   renderActiveDocument();
   schedulePersistSessionState(true);
@@ -3139,7 +3780,7 @@ function canAutoSaveActiveDoc() {
   if (state.activeDoc.kind === 'docx' && state.viewMode === 'word') {
     return state.docxParagraphEdits.size > 0 || state.docxTableEdits.size > 0;
   }
-  if (state.activeDoc.kind === 'markdown') {
+  if (EDITABLE_TEXT_KINDS.has(state.activeDoc.kind)) {
     return Boolean(state.mdDirty);
   }
   return false;
@@ -3293,7 +3934,7 @@ async function saveCurrent(opts = {}) {
       return true;
     }
 
-    if (state.activeDoc.kind === 'markdown') {
+    if (EDITABLE_TEXT_KINDS.has(state.activeDoc.kind)) {
       const contentToSave = state.mdDraft;
       const res = await callStudio('studio_write', 'saveText', {
         workingDir: targetDir,
@@ -3313,7 +3954,9 @@ async function saveCurrent(opts = {}) {
       updateTopActions();
       saveSessionViewCache();
       schedulePersistSessionState(true);
-      toast(auto ? '已自动同步到本地 MD' : 'Markdown 文档已保存', auto ? 1800 : 2600);
+      const kindNames = { markdown: 'MD', text: 'TXT', srt: 'SRT 字幕', html: 'HTML' };
+      const kn = kindNames[state.activeDoc.kind] || '文档';
+      toast(auto ? `已自动同步到本地 ${kn}` : `${kn}已保存`, auto ? 1800 : 2600);
       return true;
     }
     return false;
@@ -3442,14 +4085,18 @@ let loadGeneration = 0;
 function clearActiveDocumentState() {
   clearAutoSaveTimer();
   pendingAutoSaveOpts = null;
+  disposeActiveViewerHandle();
   hidePopover();
+  hidePdfPopover();
   closeDocPopover();
   window.getSelection()?.removeAllRanges();
   setAiBusy(false);
   btnSave.disabled = false;
   btnSaveMd.disabled = false;
+  if (btnPdfExtractMd) btnPdfExtractMd.disabled = false;
   btnOpenLocal.disabled = false;
   if (btnRevealLocal) btnRevealLocal.disabled = false;
+  docStage?.classList?.remove('wide-stage');
   state.activeDoc = null;
   state.viewMode = 'word';
   state.mdSub = 'read';
@@ -3540,6 +4187,16 @@ async function syncActiveDocIfChanged(opts = {}) {
       const reqDir = state.workingDir;
       const reqSession = state.sessionId;
       try {
+        const pollRes = await callStudio('studio_read', 'pollOpenFile', {
+          workingDir: reqDir,
+          ...(reqSession ? { sessionId: reqSession } : {}),
+        }).catch(() => null);
+        if (pollRes?.pendingOpenFile?.path && gen === loadGeneration) {
+          state.sessionPaths.add(pollRes.pendingOpenFile.path);
+          await refreshDocListOnly();
+          await openDocument(pollRes.pendingOpenFile.path, null, null, gen);
+          return;
+        }
         const [res, savedSnap] = await Promise.all([
           callStudio('studio_read', 'listDocs', {
             workingDir: reqDir,
@@ -3569,7 +4226,6 @@ async function syncActiveDocIfChanged(opts = {}) {
       }
       return;
     }
-    if (isDirty()) return;
     lastAutoSyncAt = now;
     const gen = loadGeneration;
     const activePath = state.activeDoc.path;
@@ -3579,6 +4235,15 @@ async function syncActiveDocIfChanged(opts = {}) {
         path: activePath,
       });
       if (gen !== loadGeneration || state.activeDoc?.path !== activePath) return;
+      if (st?.pendingOpenFile?.path) {
+        const nextOpenPath = st.pendingOpenFile.path;
+        state.sessionPaths.add(nextOpenPath);
+        await refreshDocListOnly();
+        if (nextOpenPath !== activePath) {
+          await openDocument(nextOpenPath);
+        }
+        return;
+      }
       if (isDirty() || state.isSaving || hasActiveInlineParagraphEditor()) return;
       const mtimeChanged = Boolean(
         st?.mtimeMs && state.activeDoc.mtimeMs && Math.abs(st.mtimeMs - state.activeDoc.mtimeMs) > 50
@@ -3741,6 +4406,12 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
     if (file.kind === 'docx') {
       state.mdDraft = file.doc?.markdown || '';
       state.viewMode = preserveMode || 'word';
+    } else if (file.kind === 'pdf') {
+      state.mdDraft = '';
+      state.viewMode = 'pdf';
+    } else if (file.kind === 'text' || file.kind === 'srt' || file.kind === 'html') {
+      state.mdDraft = file.content || '';
+      state.viewMode = file.kind === 'text' ? 'txt' : file.kind;
     } else {
       state.mdDraft = file.content || '';
       state.viewMode = 'md';
@@ -3984,10 +4655,10 @@ window.addEventListener('drop', async (e) => {
     }
   }
 
-  // 2. Sandbox iframe fallback: import dropped .docx / .md file bytes into active folder (or workspace)
-  const supported = droppedFiles.filter((f) => /\.(docx|md|markdown)$/i.test(f.name || ''));
+  // 2. Sandbox iframe fallback: import dropped document bytes into active folder (or workspace)
+  const supported = droppedFiles.filter((f) => /\.(docx|md|markdown|txt|srt|html|htm|pdf)$/i.test(f.name || ''));
   if (supported.length === 0) {
-    toast('请拖入 Word（.docx）或 Markdown（.md）文档');
+    toast('请拖入 Word、Markdown、TXT、SRT、HTML 或 PDF 文档');
     return;
   }
 
@@ -4437,6 +5108,7 @@ app.onteardown = async () => {
   clearInterval(liveSyncTimer);
   clearTimeout(sessionClearedTimer);
   clearAutoSaveTimer();
+  disposeActiveViewerHandle();
   saveSessionViewCache();
   flushPersistSessionState();
   lifetime.abort();

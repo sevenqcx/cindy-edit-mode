@@ -20,6 +20,23 @@ async function buildWorker() {
   });
 }
 
+async function buildPdfEngine() {
+  const outPath = path.join(pluginDir, 'ui/pdf-engine.mjs');
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  await esbuild.build({
+    entryPoints: [path.join(root, 'src/ui/pdfEngineEntry.js')],
+    outfile: outPath,
+    bundle: true,
+    platform: 'browser',
+    format: 'esm',
+    target: 'es2022',
+    minify: true,
+    logLevel: 'info',
+  });
+  const sizeKb = (fs.statSync(outPath).size / 1024).toFixed(1);
+  console.log(`Built ${path.relative(root, outPath)} (${sizeKb} KB, lazy-loaded only on PDF open)`);
+}
+
 async function buildUi() {
   const result = await esbuild.build({
     entryPoints: [path.join(root, 'src/ui/app.js')],
@@ -29,7 +46,7 @@ async function buildUi() {
     format: 'esm',
     target: 'es2022',
     minify: true,
-    external: ['@modelcontextprotocol/ext-apps', '@cindy/ext-apps'],
+    external: ['@modelcontextprotocol/ext-apps', '@cindy/ext-apps', './pdf-engine.mjs'],
     logLevel: 'info',
   });
 
@@ -72,4 +89,5 @@ function verifyManifestContract() {
 
 verifyManifestContract();
 await buildWorker();
+await buildPdfEngine();
 await buildUi();

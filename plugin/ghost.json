@@ -3,16 +3,19 @@
   "minCindyVersion": "0.1.157",
   "id": "sidecar-studio",
   "name": "Edit Mode",
-  "description": "Clean native right-sidebar document editor: preserve Word layout or convert to Markdown, highlight text for instant AI edits or stash multiple edits to send together.",
-  "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word or Markdown documents, select phrases for instant AI revision, or batch-stash edits for AI.",
-  "version": "2.7.16",
+  "description": "Clean native right-sidebar document editor for Word (.docx), Markdown (.md), TXT/SRT subtitles, HTML previews, and read-only PDF review with silent surgical AI edits and batch-stash revisions.",
+  "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word, Markdown, TXT, SRT subtitles, HTML pages, or review PDFs with text selection, apply silent surgical AI edits, or batch-stash revisions.",
+  "version": "2.8.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "升级全新东方云瓷黛青风格应用图标（384×384 高清无损优化，兼顾桌面端与手机端清晰辨识度）。",
+  "releaseNotes": "v2.8.0：新增 TXT/SRT 字幕剧本视图（锁定序号与时间码、超20字轻提示、一键复制纯台词与口播时长估算）、HTML 单页沙箱预览与安全文本节点划词改字、PDF 懒加载分片渲染与透明文字层划词审阅及提取存为 .md 草稿，以及 .docx/.md/.txt/.srt 的 Cindy fileOpener 接管。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
   "pick": true,
+  "fileOpener": {
+    "extensions": [".docx", ".md", ".txt", ".srt"]
+  },
   "readme": {
     "en": "README.md",
     "zh-CN": "README.zh-CN.md"
@@ -36,7 +39,7 @@
   "tools": [
     {
       "name": "open_studio",
-      "description": "Open Edit Mode for a Word (.docx) or Markdown (.md) document in the workspace.",
+      "description": "Open Edit Mode for a Word (.docx), Markdown (.md), TXT (.txt), SRT (.srt), HTML (.html/.htm), or PDF (.pdf) document in the workspace.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -51,13 +54,13 @@
     },
     {
       "name": "studio_read",
-      "description": "App-only read gateway for resolving workspace, listing documents, and opening files.",
+      "description": "App-only read gateway for resolving workspace, listing documents, reading chunks, and opening files.",
       "parameters": {
         "type": "object",
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat", "getSessionState", "docxMedia"]
+            "enum": ["resolveSession", "listDocs", "open", "openLocal", "stat", "getSessionState", "docxMedia", "readChunk", "chunk", "pollOpenFile"]
           },
           "payload": {
             "type": "object"
@@ -69,13 +72,13 @@
     },
     {
       "name": "studio_write",
-      "description": "App-only write gateway for saving Word (.docx) and Markdown (.md) documents.",
+      "description": "App-only write gateway for saving Word (.docx), Markdown (.md), TXT, SRT, and HTML documents.",
       "parameters": {
         "type": "object",
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "undoText", "saveSessionState", "pickFolder", "removeFolder", "registerExternal", "importFile"]
+            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "patchHtml", "patchSrt", "undoText", "saveSessionState", "pickFolder", "removeFolder", "registerExternal", "importFile"]
           },
           "payload": {
             "type": "object"
@@ -116,13 +119,13 @@
     },
     {
       "name": "patch_document",
-      "description": "Surgically replace specific text spans in a workspace Word (.docx) or Markdown (.md) document without rewriting the whole file. Preserves Word run/table formatting and records an Undo snapshot for Edit Mode.",
+      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT (.txt), SRT (.srt), or HTML (.html/.htm) document without rewriting the whole file. Preserves Word layout, SRT timeline locks, and HTML markup while recording an Undo snapshot.",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
-            "description": "Relative path of the .docx or .md document inside the workspace.",
+            "description": "Relative path of the .docx, .md, .txt, .srt, or .html document inside the workspace.",
             "maxLength": 1024
           },
           "patches": {
@@ -152,6 +155,7 @@
         {
           "uri": "ui://sidecar-studio/v1",
           "file": "ui/studio.html",
+          "assetRoot": "ui",
           "prefersBorder": false,
           "initialHeight": 640
         }

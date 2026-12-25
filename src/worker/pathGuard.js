@@ -46,8 +46,9 @@ const EXT_KIND = {
   '.jsx': 'code',
   '.json': 'code',
   '.jsonc': 'code',
-  '.html': 'code',
-  '.htm': 'code',
+  '.html': 'html',
+  '.htm': 'html',
+  '.srt': 'srt',
   '.css': 'code',
   '.scss': 'code',
   '.less': 'code',
@@ -94,6 +95,10 @@ const MIME_BY_EXT = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.srt': 'application/x-subrip; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -461,9 +466,20 @@ export function scanTree(workingDir, { maxDepth = 4, maxEntries = 600, showHidde
   };
 }
 
-const DOC_EXTS = new Set(['.docx', '.md', '.markdown']);
+const DOC_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.html', '.htm', '.pdf']);
 const REPO_DOC_NAME_RE =
-  /^(readme(\.[a-z-]+)?|agents|claude|soul|identity|user|memory|tools|heartbeat|boot|bootstrap|skill|changelog|license|third_party_notices|contributing|security|code_of_conduct|testing|glossary|locale_notes|mobile-parity-checklist)\.md$/i;
+  /^(?:(?:readme(?:\.[a-z-]+)?|agents|claude|soul|identity|user|memory|tools|heartbeat|boot|bootstrap|skill|changelog|license|third_party_notices|contributing|security|code_of_conduct|testing|glossary|locale_notes|mobile-parity-checklist)\.md|(?:license|notice|authors|contributors|requirements|constraints|cmakelists|robots)\.txt)$/i;
+
+export function classifyDocKind(ext = '') {
+  const lower = String(ext || '').toLowerCase();
+  if (lower === '.docx') return 'docx';
+  if (lower === '.md' || lower === '.markdown') return 'markdown';
+  if (lower === '.txt') return 'text';
+  if (lower === '.srt') return 'srt';
+  if (lower === '.html' || lower === '.htm') return 'html';
+  if (lower === '.pdf') return 'pdf';
+  return 'text';
+}
 
 export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
   const realRoot = resolveWorkspaceRoot(workingDir);
@@ -504,8 +520,10 @@ export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
         try {
           const st = fs.statSync(abs);
           const relPath = path.relative(realRoot, abs).replace(/\\/g, '/');
-          const kind = ext === '.docx' ? 'docx' : 'markdown';
-          const isRepoDoc = kind === 'markdown' && (nextInNestedRepo || REPO_DOC_NAME_RE.test(ent.name));
+          const kind = classifyDocKind(ext);
+          const isRepoDoc =
+            (kind === 'markdown' || kind === 'text' || kind === 'html') &&
+            (nextInNestedRepo || REPO_DOC_NAME_RE.test(ent.name));
           docs.push({
             name: ent.name,
             path: relPath,
@@ -683,8 +701,8 @@ export function listDocumentsMulti(
       if (!DOC_EXTS.has(ext)) continue;
       if (isCindyOrAgentInternalPath(realFile)) continue;
       const baseFileName = path.basename(realFile);
-      const kind = ext === '.docx' ? 'docx' : 'markdown';
-      const isRepoDoc = kind === 'markdown' && REPO_DOC_NAME_RE.test(baseFileName);
+      const kind = classifyDocKind(ext);
+      const isRepoDoc = (kind === 'markdown' || kind === 'text') && REPO_DOC_NAME_RE.test(baseFileName);
       if (isRepoDoc) continue;
       seenAbs.add(realFile);
       const dirAbs = path.dirname(realFile);

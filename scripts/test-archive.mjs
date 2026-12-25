@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import JSZip from 'jszip';
 import {
@@ -10,10 +13,18 @@ import {
   extractFolderSlot,
   normalizeDocStem,
   evaluateFingerprintPair,
+  enrichDocumentsWithFingerprints,
   isArchiveFolderPath,
 } from '../src/worker/docFingerprint.js';
 import { readDocx, readDocxMediaChunk } from '../src/worker/docxHandler.js';
-import { discoverExternalCandidates } from '../src/worker/pathGuard.js';
+import { extractHtmlVisibleText, patchHtmlVisibleText } from '../src/worker/htmlPatcher.js';
+import { discoverExternalCandidates, listDocumentsMulti } from '../src/worker/pathGuard.js';
+import {
+  extractSrtPlainText,
+  parseSrt,
+  patchSrtCues,
+  updateSrtCueText,
+} from '../src/worker/srtUtils.js';
 import { organizeDocuments } from '../src/ui/docArchive.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -215,8 +226,8 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
     {
       role: 'assistant',
       content: [
-        `- [报价单](</Users/demo/文件/20261207 中原银行MV项目单/20261208 询价回复（传习集2.8万）/2026-12-08-传习集-项目报价单（行庆宣传片-28000元）.docx>)`,
-        `- [普通括号](/Users/demo/文件/报价表(28000元).docx)`,
+        `- [报价单](</Users/demo/文件/20261207 示例项目单/20261208 询价回复（示例报价1万）/2026-12-08-示例-项目报价单（宣传片-10000元）.docx>)`,
+        `- [普通括号](/Users/demo/文件/报价表(10000元).docx)`,
         `- 反引号 \`/Users/demo/文件/20261207 项目/方案（终稿）.md\``,
       ].join('\n'),
     },
@@ -233,11 +244,11 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   const corpus = sandbox.extractMessageCorpusText(messages);
   const extracted = sandbox.extractCandidatePathsFromCorpus(corpus);
   assert.ok(
-    extracted.includes('/Users/demo/文件/20261207 中原银行MV项目单/20261208 询价回复（传习集2.8万）/2026-12-08-传习集-项目报价单（行庆宣传片-28000元）.docx'),
+    extracted.includes('/Users/demo/文件/20261207 示例项目单/20261208 询价回复（示例报价1万）/2026-12-08-示例-项目报价单（宣传片-10000元）.docx'),
     'Must extract angle-bracket Markdown path with spaces and CJK parens'
   );
   assert.ok(
-    extracted.includes('/Users/demo/文件/报价表(28000元).docx'),
+    extracted.includes('/Users/demo/文件/报价表(10000元).docx'),
     'Must extract Markdown link path with balanced ASCII parens'
   );
   assert.ok(
@@ -342,16 +353,16 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // never pollute autoRoots, and redundant byte-identical temp mirrors must be deduplicated from history.
 {
   const realDoc = makeDoc({
-    name: '中原过来人_脚本台词改词对照_v2_20261207.docx',
-    folder: '20261207 中原银行-MV 中原过来人/1.工程文件',
-    path: '/Volumes/数字主库/创作项目/20261207 中原银行-MV 中原过来人/1.工程文件/中原过来人_脚本台词改词对照_v2_20261207.docx',
+    name: '示例项目_脚本台词改词对照_v2_20261207.docx',
+    folder: '20261207 示例项目-MV/1.工程文件',
+    path: '/Volumes/DemoDisk/创作项目/20261207 示例项目-MV/1.工程文件/示例项目_脚本台词改词对照_v2_20261207.docx',
     mtimeMs: NOW - DAY,
   });
   const dragMirror = {
     ...makeDoc({
-      name: '中原过来人_脚本台词改词对照_v2_20261207.docx',
+      name: '示例项目_脚本台词改词对照_v2_20261207.docx',
       folder: 'temp/drag',
-      path: '/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/temp/drag/中原过来人_脚本台词改词对照_v2_20261207.docx',
+      path: '/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/u1/temp/drag/示例项目_脚本台词改词对照_v2_20261207.docx',
       mtimeMs: NOW - DAY + 5000, // Even 5s newer than the real file!
     }),
     isTempCopy: true,
@@ -424,4 +435,327 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   assert.equal(edgeV3Checklist, null, 'Unrelated checklist with same prefix but low body overlap must NOT link');
 }
 
-console.log('ALL ARCHIVE, DISCOVERY & MEDIA GUARD TESTS PASSED (9/9)');
+// 10. SRT subtitle parser/writer: strict timeline & index lock, >20 char alert, CRLF/LF + BOM preservation
+{
+  const rawCrlfBom =
+    '\uFEFF1\r\n00:00:01,000 --> 00:00:03,500\r\n大家好欢迎来到今天的栏目\r\n\r\n' +
+    '2\r\n00:00:03,800 --> 00:00:07,200\r\n这是一条明显超过二十个汉字长度的测试字幕用来验证超长提醒功能是否准确\r\n';
+  const parsed = parseSrt(rawCrlfBom);
+  assert.equal(parsed.hasBom, true);
+  assert.equal(parsed.eol, '\r\n');
+  assert.equal(parsed.cues.length, 2);
+  assert.equal(parsed.cues[0].isOverLimit, false);
+  assert.equal(parsed.cues[1].isOverLimit, true);
+  assert.equal(parsed.overLimitCount, 1);
+
+  // Update dialogue only -> BOM, CRLF, indices and timecodes stay byte-exact
+  const updated = updateSrtCueText(rawCrlfBom, 0, '各位观众大家好，欢迎收看');
+  assert.ok(updated.content.startsWith('\uFEFF1\r\n00:00:01,000 --> 00:00:03,500\r\n各位观众大家好，欢迎收看\r\n\r\n2\r\n00:00:03,800 --> 00:00:07,200\r\n'));
+
+  // Attempt to patch a timecode directly must be rejected by timeline lock
+  const blockedTc = patchSrtCues(rawCrlfBom, [
+    { oldText: '00:00:01,000 --> 00:00:03,500', newText: '00:00:09,000 --> 00:00:10,000' },
+  ]);
+  assert.equal(blockedTc.ok, false, 'Patch targeting SRT timecode must be blocked');
+
+  // Targeted cue dialogue patch succeeds and preserves LF on LF files
+  const rawLf = '1\n00:00:00,500 --> 00:00:02,000\n第一句原台词\n\n2\n00:00:02,200 --> 00:00:04,000\n第二句原台词\n';
+  const patched = patchSrtCues(rawLf, [{ cueIndex: 1, oldText: '原台词', newText: '新台词' }]);
+  assert.equal(patched.ok, true);
+  assert.ok(!patched.content.includes('\r\n'), 'LF file must keep LF line endings');
+  assert.ok(patched.content.includes('00:00:02,200 --> 00:00:04,000\n第二句新台词'));
+  assert.equal(extractSrtPlainText(patched.content), '第一句原台词\n第二句新台词');
+}
+
+// 11. HTML visible text node patcher: skips <style>/<script>/comments/attributes, disambiguates by context, rejects ambiguity
+{
+  const sampleHtml = `<!doctype html>
+<html>
+<head>
+  <title>核心提案</title>
+  <style>.hero::after { content: "核心提案"; color: #333; }</style>
+</head>
+<body>
+  <!-- 核心提案 注释不可改 -->
+  <section data-label="核心提案" title="核心提案">
+    <h1>第一章节：核心提案</h1>
+    <p>这是开篇导语中的核心提案，用于说明整体方向。</p>
+    <p>这是结尾总结中的核心提案，用于收束全文观点。</p>
+    <p>跨标签测试：<strong>关键</strong>指标提升</p>
+  </section>
+  <script>const label = "核心提案"; console.log(label);</script>
+</body>
+</html>`;
+
+  // Ambiguous match without context must fail safely without corrupting file
+  const ambig = patchHtmlVisibleText(sampleHtml, [{ oldText: '核心提案', newText: '升级方案' }]);
+  assert.equal(ambig.ok, false);
+  assert.equal(ambig.reason, 'ambiguous');
+  assert.equal(ambig.matchCount, 3, 'Must only count 3 visible body occurrences (excluding title/style/script/comment/attrs)');
+
+  // Context-disambiguated replacement updates ONLY the targeted visible text node
+  const disamb = patchHtmlVisibleText(sampleHtml, [
+    {
+      oldText: '核心提案',
+      newText: '升级方案 & 路线图',
+      contextBefore: '这是结尾总结中的',
+      contextAfter: '，用于收束全文观点',
+    },
+  ]);
+  assert.equal(disamb.ok, true);
+  assert.equal(disamb.appliedCount, 1);
+  assert.ok(disamb.content.includes('<style>.hero::after { content: "核心提案";'), 'Style content must remain untouched');
+  assert.ok(disamb.content.includes('const label = "核心提案";'), 'Script content must remain untouched');
+  assert.ok(disamb.content.includes('<!-- 核心提案 注释不可改 -->'), 'Comment must remain untouched');
+  assert.ok(disamb.content.includes('data-label="核心提案" title="核心提案"'), 'Tag attributes must remain untouched');
+  assert.ok(disamb.content.includes('这是开篇导语中的核心提案'), 'Non-targeted visible paragraph must remain untouched');
+  assert.ok(disamb.content.includes('这是结尾总结中的升级方案 &amp; 路线图，用于收束全文观点'), 'Target node must update with safe HTML escaping');
+
+  // Cross-tag selection must be rejected safely instead of breaking HTML tags
+  const crossTag = patchHtmlVisibleText(sampleHtml, [{ oldText: '关键指标提升', newText: '核心指标翻倍' }]);
+  assert.equal(crossTag.ok, false);
+  assert.equal(crossTag.reason, 'cross-tag');
+
+  // Visible text extraction excludes script/style noise
+  const vis = extractHtmlVisibleText(sampleHtml);
+  assert.ok(vis.includes('第一章节：核心提案'));
+  assert.ok(!vis.includes('console.log'));
+  assert.ok(!vis.includes('.hero::after'));
+}
+
+// 12. Real Worker RPC test: PDF chunked streaming (< 920 KB/frame) from external path + checkFileOpenerTarget
+{
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-v28-worker-'));
+  const wsDir = path.join(tmpRoot, 'ws');
+  const extDir = path.join(tmpRoot, 'external');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(extDir, { recursive: true });
+
+  const bigPdfPath = path.join(extDir, 'report_large.pdf');
+  const fakePdfBytes = Buffer.concat([Buffer.from('%PDF-1.7\n'), crypto.randomBytes(1_080_000)]);
+  const expectedPdfSha = crypto.createHash('sha256').update(fakePdfBytes).digest('hex');
+  fs.writeFileSync(bigPdfPath, fakePdfBytes);
+
+  const sampleSrtPath = path.join(extDir, 'ep01.srt');
+  fs.writeFileSync(sampleSrtPath, '1\n00:00:01,000 --> 00:00:03,000\n你好世界\n', 'utf8');
+  const sampleHtmlPath = path.join(extDir, 'deck.html');
+  fs.writeFileSync(sampleHtmlPath, '<!doctype html><body><p>提案正文</p></body>', 'utf8');
+
+  const workerPath = fileURLToPath(new URL('../plugin/node/worker.cjs', import.meta.url));
+  const child = spawn(process.execPath, [workerPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stderr.on('data', (d) => process.stderr.write(d));
+  const rl = readline.createInterface({ input: child.stdout });
+  const pending = new Map();
+  let rpcId = 0;
+
+  rl.on('line', (line) => {
+    const byteLen = Buffer.byteLength(line, 'utf8');
+    assert.ok(byteLen < 920_000, `Worker JSON-RPC frame exceeded 920 KB budget: ${byteLen}`);
+    const msg = JSON.parse(line);
+    const p = pending.get(msg.id);
+    if (p) {
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message));
+      else p.resolve(msg.result);
+    }
+  });
+
+  const rpc = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = ++rpcId;
+      pending.set(id, { resolve, reject });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  try {
+    const opened = await rpc('fs/open', {
+      workingDir: wsDir,
+      path: bigPdfPath,
+      extraFiles: [bigPdfPath],
+    });
+    assert.equal(opened.kind, 'pdf');
+    assert.equal(opened.size, fakePdfBytes.length);
+    assert.ok(opened.totalChunks >= 3);
+
+    const chunks = [Buffer.from(opened.firstChunkB64, 'base64')];
+    let offset = chunks[0].length;
+    while (offset < opened.size) {
+      const ch = await rpc('fs/readChunk', {
+        workingDir: wsDir,
+        path: bigPdfPath,
+        offset,
+        length: opened.chunkSize,
+        extraFiles: [bigPdfPath],
+      });
+      if (ch.base64) chunks.push(Buffer.from(ch.base64, 'base64'));
+      offset += ch.bytesRead;
+      if (ch.done) break;
+    }
+    const rebuilt = Buffer.concat(chunks);
+    assert.equal(rebuilt.length, fakePdfBytes.length);
+    assert.equal(crypto.createHash('sha256').update(rebuilt).digest('hex'), expectedPdfSha);
+
+    // fileOpener target check: allows .srt, rejects .html and .pdf
+    const chkSrt = await rpc('fs/checkFileOpenerTarget', { path: sampleSrtPath });
+    const chkHtml = await rpc('fs/checkFileOpenerTarget', { path: sampleHtmlPath });
+    const chkPdf = await rpc('fs/checkFileOpenerTarget', { path: bigPdfPath });
+    assert.equal(chkSrt.ok, true);
+    assert.equal(chkSrt.ext, '.srt');
+    assert.equal(chkHtml.ok, false, 'fileOpener must never hijack .html');
+    assert.equal(chkPdf.ok, false, 'fileOpener must never hijack .pdf');
+  } finally {
+    child.kill();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+// 13. Multi-format discovery, fingerprinting & dynamic archiving across DOCX/MD/TXT/SRT/HTML/PDF
+{
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-v28-multi-'));
+  const wsDir = path.join(tmpRoot, 'ws');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(path.join(wsDir, '口播脚本.txt'), '大家好，这是商丘融媒体专题片口播脚本正文内容，用于测试纯文本发现与指纹归档。\n\n第二段继续讲述项目亮点与执行计划。', 'utf8');
+  fs.writeFileSync(path.join(wsDir, '口播脚本.srt'), '1\n00:00:01,000 --> 00:00:04,000\n大家好，这是商丘融媒体专题片口播脚本正文内容\n\n2\n00:00:04,500 --> 00:00:08,000\n第二段继续讲述项目亮点与执行计划。\n', 'utf8');
+  fs.writeFileSync(path.join(wsDir, '汇报单页.html'), '<!doctype html><html><head><title>专题片视觉汇报</title></head><body><h1>专题片视觉汇报</h1><p>整体美术方向采用东方云瓷黛青风格。</p></body></html>', 'utf8');
+  fs.writeFileSync(path.join(wsDir, '申报附件.pdf'), '%PDF-1.4\n%stub\n', 'utf8');
+  fs.writeFileSync(path.join(wsDir, 'LICENSE.txt'), 'MIT License', 'utf8');
+
+  const listed = listDocumentsMulti(wsDir);
+  const byName = new Map(listed.docs.map((d) => [d.name, d]));
+  assert.equal(byName.get('口播脚本.txt')?.kind, 'text');
+  assert.equal(byName.get('口播脚本.srt')?.kind, 'srt');
+  assert.equal(byName.get('汇报单页.html')?.kind, 'html');
+  assert.equal(byName.get('申报附件.pdf')?.kind, 'pdf');
+  assert.equal(byName.get('LICENSE.txt')?.isRepoDoc, true, 'Repo LICENSE.txt must be classified as repo doc');
+
+  const enriched = await enrichDocumentsWithFingerprints(listed.workingDir, listed.docs);
+  const htmlDoc = enriched.docs.find((d) => d.name === '汇报单页.html');
+  assert.equal(htmlDoc?.docTitle, '专题片视觉汇报');
+  const org = organizeDocuments(enriched.docs.filter((d) => !d.isRepoDoc), enriched.simEdges, {});
+  assert.ok(org.current.length >= 3, 'Distinct formats should organize cleanly into active families');
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}
+
+// 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
+{
+  const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.version, '2.8.0');
+  assert.deepEqual(manifest.fileOpener?.extensions, ['.docx', '.md', '.txt', '.srt']);
+  assert.equal(manifest.mcpApps?.ui?.resources?.[0]?.assetRoot, 'ui');
+
+  const studioHtmlPath = new URL('../plugin/ui/studio.html', import.meta.url);
+  const pdfEnginePath = new URL('../plugin/ui/pdf-engine.mjs', import.meta.url);
+  const studioHtml = fs.readFileSync(studioHtmlPath, 'utf8');
+  const studioBytes = Buffer.byteLength(studioHtml, 'utf8');
+  const pdfEngineBytes = fs.statSync(pdfEnginePath).size;
+  assert.ok(studioBytes < 300 * 1024, `studio.html must remain lightweight (<300 KB), got ${(studioBytes / 1024).toFixed(1)} KB`);
+  assert.ok(!studioHtml.includes('pdfjsWorker'), 'studio.html must not inline pdf.worker; PDF engine must stay lazy-loaded');
+  assert.ok(pdfEngineBytes > 100 * 1024 && pdfEngineBytes < 4 * 1024 * 1024, 'pdf-engine.mjs must exist and stay under 4 MiB asset limit');
+
+  // Exercise main.js open-file routing inside an isolated VM sandbox
+  const mainSrc = fs.readFileSync(new URL('../plugin/main.js', import.meta.url), 'utf8');
+  const listeners = [];
+  const sent = [];
+  const logCalls = [];
+  const mockCindy = {
+    onHostMessage(fn) { listeners.push(fn); },
+    async send(payload) { sent.push(payload); return { ok: true }; },
+    node: {
+      async request({ method, params }) {
+        if (method === 'fs/checkFileOpenerTarget') {
+          const ext = path.extname(params.path || '').toLowerCase();
+          if (['.docx', '.md', '.txt', '.srt'].includes(ext)) {
+            return { ok: true, result: { ok: true, path: params.path, dir: path.dirname(params.path), ext } };
+          }
+          return { ok: true, result: { ok: false, reason: 'unsupported-ext' } };
+        }
+        return { ok: true, result: {} };
+      },
+    },
+    ui: { updateContribution: async () => ({ ok: true }) },
+    ping: async () => ({ ok: true, nativeUiConsumers: [] }),
+  };
+
+  vm.runInNewContext(mainSrc, {
+    cindy: mockCindy,
+    console: {
+      log: (...a) => logCalls.push(a),
+      warn: (...a) => logCalls.push(a),
+      error: (...a) => logCalls.push(a),
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+    TextEncoder,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Math,
+    Error,
+  });
+
+  const waitForSent = async (pred, timeoutMs = 1500) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const hit = sent.find(pred);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return undefined;
+  };
+
+  // Case A: no active Edit Mode UI open -> promptly replies ok:false for OS fallback
+  for (const fn of listeners) {
+    fn({
+      type: 'event',
+      name: 'open-file',
+      requestId: 'req-no-ui',
+      deadline: Date.now() + 14_000,
+      data: { path: '/Users/demo/secret_script.srt' },
+    });
+  }
+  const rNoUi = await waitForSent((m) => m.type === 'file-open-result' && m.requestId === 'req-no-ui');
+  assert.deepEqual(JSON.parse(JSON.stringify(rNoUi)), { type: 'file-open-result', requestId: 'req-no-ui', ok: false });
+
+  // Case B: active Edit Mode UI running -> registers file, UI polls/consumes, replies ok:true before deadline
+  for (const fn of listeners) {
+    await fn({
+      type: 'tool-call',
+      callId: 'call-hb',
+      tool: 'studio_read',
+      args: { op: 'pollOpenFile', payload: { sessionId: 'sess-1', workingDir: '/Users/demo/ws' } },
+    });
+  }
+  for (const fn of listeners) {
+    fn({
+      type: 'event',
+      name: 'open-file',
+      requestId: 'req-with-ui',
+      deadline: Date.now() + 14_000,
+      data: { path: '/Users/demo/live_script.srt' },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  for (const fn of listeners) {
+    await fn({
+      type: 'tool-call',
+      callId: 'call-consume',
+      tool: 'studio_read',
+      args: { op: 'pollOpenFile', payload: { sessionId: 'sess-1', workingDir: '/Users/demo/ws' } },
+    });
+  }
+  const rWithUi = await waitForSent((m) => m.type === 'file-open-result' && m.requestId === 'req-with-ui');
+  assert.deepEqual(JSON.parse(JSON.stringify(rWithUi)), { type: 'file-open-result', requestId: 'req-with-ui', ok: true });
+  const consumeReply = sent.find((m) => m.type === 'tool-result' && m.callId === 'call-consume');
+  assert.equal(consumeReply?.result?.structuredContent?.pendingOpenFile?.path, '/Users/demo/live_script.srt');
+  assert.equal(logCalls.length, 0, 'fileOpener handler must never log target file paths');
+}
+
+console.log('ALL ARCHIVE, MULTI-FORMAT, CHUNKED PDF & FILE-OPENER TESTS PASSED (14/14)');

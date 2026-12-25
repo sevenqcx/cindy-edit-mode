@@ -59,8 +59,50 @@ const pickedDirsByScope = new Map();    // scopeKey -> Set<absDir>
 const autoDirsByScope = new Map();      // scopeKey -> Set<absDir>
 const autoFilesByScope = new Map();     // scopeKey -> Set<absFile>
 const dismissedDirsByScope = new Map(); // scopeKey -> Set<absDir>
+const uiHeartbeatByScope = new Map();   // scopeKey -> timestamp ms
+const activeConsumerSessions = new Set(); // sessionId strings from ui-consumers
+let lastActiveUiScopeKey = '';
+let pendingOpenFileRequest = null; // { id, path, createdAt, resolve }
 let kvHydratePromise = null;
 let kvPersistTimer = null;
+
+const UI_HEARTBEAT_TTL_MS = 6500;
+
+function touchUiHeartbeat(scopeKey) {
+  if (!scopeKey) return;
+  const now = Date.now();
+  uiHeartbeatByScope.set(scopeKey, now);
+  lastActiveUiScopeKey = scopeKey;
+}
+
+function hasActiveUiClient() {
+  const now = Date.now();
+  for (const [k, ts] of uiHeartbeatByScope.entries()) {
+    if (now - ts <= UI_HEARTBEAT_TTL_MS) return true;
+    uiHeartbeatByScope.delete(k);
+  }
+  return false;
+}
+
+function consumePendingOpenFile(scopeKey, openedPath = null) {
+  const req = pendingOpenFileRequest;
+  if (!req) return null;
+  if (Date.now() - req.createdAt > 15_000) {
+    pendingOpenFileRequest = null;
+    try { req.resolve(false); } catch {}
+    return null;
+  }
+  if (openedPath && openedPath !== req.path) {
+    return null;
+  }
+  // Ensure the receiving scope is authorized to read this file immediately
+  if (scopeKey) {
+    getOrCreateSet(autoFilesByScope, scopeKey).add(req.path);
+  }
+  pendingOpenFileRequest = null;
+  try { req.resolve(true); } catch {}
+  return { id: req.id, path: req.path };
+}
 
 function normalizeSessionId(id) {
   if (typeof id !== 'string') return '';
@@ -178,7 +220,7 @@ function extractMessageCorpusText(messages) {
   return parts.join('\n');
 }
 
-const DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|pdf|xlsx|pptx|csv)$/i;
+const DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)$/i;
 
 function extractCandidatePathsFromCorpus(corpus) {
   if (!corpus || typeof corpus !== 'string') return [];
@@ -212,7 +254,7 @@ function extractCandidatePathsFromCorpus(corpus) {
     // 5. Bare file:// URLs
     /file:\/\/[^\s"'<>|`\r\n,;，；。！？]+/gi,
     // 6. Bare paths with spaces ending in a known document extension
-    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
+    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
     // 7. Generic bare path fallback (allows CJK parens inside folder/file names)
     /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()\[\]【】]{3,320}/g,
   ];
@@ -242,10 +284,13 @@ function utf8ByteLength(str) {
   }
 }
 
+const ALLOWED_VIEW_MODES = new Set(['word', 'md', 'txt', 'srt', 'html', 'pdf']);
+const ALLOWED_SUB_MODES = new Set(['read', 'source', 'preview']);
+
 function sanitizeDocState(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const viewMode = raw.viewMode === 'md' ? 'md' : 'word';
-  const mdSub = raw.mdSub === 'source' ? 'source' : 'read';
+  const viewMode = ALLOWED_VIEW_MODES.has(raw.viewMode) ? raw.viewMode : 'word';
+  const mdSub = ALLOWED_SUB_MODES.has(raw.mdSub) ? raw.mdSub : 'read';
   const scrollTop = Number.isFinite(Number(raw.scrollTop)) ? Math.max(0, Math.round(Number(raw.scrollTop))) : 0;
   const baseMtimeMs = Number.isFinite(Number(raw.baseMtimeMs)) ? Number(raw.baseMtimeMs) : null;
   const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
@@ -576,11 +621,19 @@ cindy.onHostMessage(async (msg) => {
         await replyErr(callId, '缺少文档路径或 patches 替换列表。');
         return;
       }
-      const isDocx = /\.docx$/i.test(relPath);
-      const data = await callWorker(isDocx ? 'fs/patchDocx' : 'fs/patchText', {
+      const lowerPath = relPath.toLowerCase();
+      const workerMethod = lowerPath.endsWith('.docx')
+        ? 'fs/patchDocx'
+        : (lowerPath.endsWith('.html') || lowerPath.endsWith('.htm'))
+          ? 'fs/patchHtml'
+          : lowerPath.endsWith('.srt')
+            ? 'fs/patchSrt'
+            : 'fs/patchText';
+      const data = await callWorker(workerMethod, {
         workingDir: ctx.workdir,
         path: relPath,
         patches,
+        ...getAuthPayload(ctx.session_id || '', ctx.workdir),
       });
       if (!data?.ok) {
         await replyErr(callId, data?.message || '未能在文档中匹配到需要替换的原文。');
@@ -635,6 +688,7 @@ cindy.onHostMessage(async (msg) => {
           (typeof args.session_context?.session_id === 'string' && args.session_context.session_id.trim()) ||
           '';
         const scopeKey = resolveScopeKey(sessionId, p.workingDir);
+        touchUiHeartbeat(scopeKey);
         const clientSessionPaths = new Set(
           Array.isArray(p.sessionPaths)
             ? p.sessionPaths.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim())
@@ -789,6 +843,11 @@ cindy.onHostMessage(async (msg) => {
       if (op === 'open') {
         await hydrateSessionStoreFromKv();
         const sid = p.sessionId || args.session_context?.session_id || '';
+        const scopeKey = resolveScopeKey(sid, p.workingDir);
+        touchUiHeartbeat(scopeKey);
+        if (pendingOpenFileRequest && p.path === pendingOpenFileRequest.path) {
+          consumePendingOpenFile(scopeKey, p.path);
+        }
         const data = await callWorker('fs/open', {
           workingDir: p.workingDir,
           path: p.path,
@@ -820,12 +879,29 @@ cindy.onHostMessage(async (msg) => {
       if (op === 'stat') {
         await hydrateSessionStoreFromKv();
         const sid = p.sessionId || args.session_context?.session_id || '';
+        const scopeKey = resolveScopeKey(sid, p.workingDir);
+        touchUiHeartbeat(scopeKey);
+        const pendingOpen = consumePendingOpenFile(scopeKey);
         const data = await callWorker('fs/stat', {
           workingDir: p.workingDir,
           path: p.path,
           ...getAuthPayload(sid, p.workingDir),
         }, 10000);
-        await replyOk(callId, data, `Stat ${data.path}`);
+        await replyOk(
+          callId,
+          pendingOpen ? { ...data, pendingOpenFile: pendingOpen } : data,
+          `Stat ${data.path}`
+        );
+        return;
+      }
+
+      if (op === 'pollOpenFile') {
+        await hydrateSessionStoreFromKv();
+        const sid = p.sessionId || args.session_context?.session_id || '';
+        const scopeKey = resolveScopeKey(sid, p.workingDir);
+        touchUiHeartbeat(scopeKey);
+        const pendingOpen = consumePendingOpenFile(scopeKey);
+        await replyOk(callId, { pendingOpenFile: pendingOpen }, pendingOpen ? 'File open request ready.' : 'Idle.');
         return;
       }
 
@@ -857,12 +933,15 @@ cindy.onHostMessage(async (msg) => {
         return;
       }
 
-      if (op === 'chunk') {
+      if (op === 'readChunk' || op === 'chunk') {
+        await hydrateSessionStoreFromKv();
+        const sid = p.sessionId || args.session_context?.session_id || '';
         const data = await callWorker('fs/readChunk', {
           workingDir: p.workingDir,
           path: p.path,
           offset: p.offset || 0,
           length: p.length || 360000,
+          ...getAuthPayload(sid, p.workingDir),
         }, 30000);
         await replyOk(callId, data, `Read chunk at offset ${data.offset}`);
         return;
@@ -957,6 +1036,30 @@ cindy.onHostMessage(async (msg) => {
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+        return;
+      }
+
+      if (op === 'patchHtml') {
+        await hydrateSessionStoreFromKv();
+        const data = await callWorker('fs/patchHtml', {
+          workingDir: p.workingDir,
+          path: p.path,
+          patches: p.patches || [],
+          ...getAuthPayload(sid, p.workingDir),
+        });
+        await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : (data.message || 'HTML patch skipped.'));
+        return;
+      }
+
+      if (op === 'patchSrt') {
+        await hydrateSessionStoreFromKv();
+        const data = await callWorker('fs/patchSrt', {
+          workingDir: p.workingDir,
+          path: p.path,
+          patches: p.patches || [],
+          ...getAuthPayload(sid, p.workingDir),
+        });
+        await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : (data.message || 'SRT patch skipped.'));
         return;
       }
 
@@ -1284,13 +1387,16 @@ cindy.onHostMessage(async (msg) => {
 let titlebarConsumerRevision = 0;
 
 function syncTitlebarVisibility(consumers) {
-  if (!Array.isArray(consumers) || !cindy.ui || typeof cindy.ui.updateContribution !== 'function') return;
+  if (!Array.isArray(consumers)) return;
+  activeConsumerSessions.clear();
   for (const c of consumers) {
     if (c?.id !== 'titlebar-editor') continue;
     const rawSid = typeof c.sessionId === 'string'
       ? c.sessionId
       : (typeof c.session_id === 'string' ? c.session_id : null);
     const hasSession = Boolean(rawSid && rawSid.trim().length > 0);
+    if (hasSession) activeConsumerSessions.add(rawSid.trim());
+    if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') continue;
     const target = {
       sessionId: hasSession ? rawSid : null,
       ...(c.clientId ? { clientId: String(c.clientId) } : {}),
@@ -1303,10 +1409,92 @@ function syncTitlebarVisibility(consumers) {
   }
 }
 
+async function handleFileOpenerEvent(msg) {
+  const requestId = typeof msg?.requestId === 'string' ? msg.requestId : '';
+  const targetPath = typeof msg?.data?.path === 'string' ? msg.data.path.trim() : '';
+  const deadline = Number.isFinite(Number(msg?.deadline)) ? Number(msg.deadline) : (Date.now() + 14_000);
+  const sendResult = async (ok) => {
+    if (!requestId) return;
+    try {
+      await cindy.send({ type: 'file-open-result', requestId, ok: Boolean(ok) });
+    } catch {}
+  };
+
+  if (!requestId || !targetPath) {
+    await sendResult(false);
+    return;
+  }
+
+  // Never log or send targetPath over network; validate locally and hand off to Edit Mode only.
+  try {
+    await hydrateSessionStoreFromKv();
+    const checkTimeout = Math.max(1500, Math.min(4000, deadline - Date.now() - 1200));
+    if (checkTimeout <= 400) {
+      await sendResult(false);
+      return;
+    }
+    const checked = await callWorker('fs/checkFileOpenerTarget', { path: targetPath }, checkTimeout);
+    if (!checked?.ok || !checked.path) {
+      await sendResult(false);
+      return;
+    }
+
+    // Authorize target file for active sessions so Edit Mode can open it immediately.
+    const scopes = new Set();
+    if (lastActiveUiScopeKey) scopes.add(lastActiveUiScopeKey);
+    for (const sid of activeConsumerSessions) {
+      const sk = resolveScopeKey(sid, '');
+      if (sk) scopes.add(sk);
+    }
+    if (scopes.size === 0) scopes.add('__global__');
+    for (const sk of scopes) {
+      getOrCreateSet(autoFilesByScope, sk).add(checked.path);
+    }
+
+    // Only claim ok:true when an active Edit Mode sidebar view actually accepts and opens the file
+    // before the deadline; otherwise reply ok:false promptly so Cindy falls back to the OS default app.
+    if (!hasActiveUiClient()) {
+      await sendResult(false);
+      return;
+    }
+
+    const waitMs = Math.max(400, Math.min(3500, deadline - Date.now() - 800));
+    const opened = await new Promise((resolve) => {
+      if (pendingOpenFileRequest) {
+        try { pendingOpenFileRequest.resolve(false); } catch {}
+      }
+      const reqId = `open-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const timer = setTimeout(() => {
+        if (pendingOpenFileRequest && pendingOpenFileRequest.id === reqId) {
+          pendingOpenFileRequest = null;
+        }
+        resolve(false);
+      }, waitMs);
+      pendingOpenFileRequest = {
+        id: reqId,
+        path: checked.path,
+        createdAt: Date.now(),
+        resolve: (accepted) => {
+          clearTimeout(timer);
+          resolve(Boolean(accepted));
+        },
+      };
+    });
+
+    await sendResult(opened);
+  } catch {
+    await sendResult(false);
+  }
+}
+
 cindy.onHostMessage((msg) => {
   if (msg?.type === 'ui-consumers' && Array.isArray(msg.consumers)) {
     titlebarConsumerRevision++;
     syncTitlebarVisibility(msg.consumers);
+    return;
+  }
+  if (msg?.type === 'event' && msg?.name === 'open-file') {
+    void handleFileOpenerEvent(msg);
   }
 });
 

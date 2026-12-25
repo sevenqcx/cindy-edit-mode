@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
+import { extractHtmlVisibleText } from './htmlPatcher.js';
+import { extractSrtPlainText } from './srtUtils.js';
 
 const MAX_DOCX_BYTES = 15 * 1024 * 1024;
 const MAX_MD_READ_BYTES = 24 * 1024;
@@ -269,8 +271,12 @@ async function getDocFingerprint(absPath, doc) {
   try {
     if (doc.kind === 'docx') {
       raw = await readDocxSnippet(absPath, doc.size || 0);
-    } else if (doc.kind === 'markdown') {
+    } else if (doc.kind === 'markdown' || doc.kind === 'text') {
       raw = readMarkdownSnippet(absPath);
+    } else if (doc.kind === 'srt') {
+      raw = extractSrtPlainText(readMarkdownSnippet(absPath));
+    } else if (doc.kind === 'html') {
+      raw = extractHtmlVisibleText(readMarkdownSnippet(absPath));
     }
   } catch {
     raw = '';

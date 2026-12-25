@@ -15,14 +15,18 @@ import {
   scanTree,
 } from './pathGuard.js';
 import { enrichDocumentsWithFingerprints } from './docFingerprint.js';
-import { canUndoDocx, patchDocxSubstrings, readDocx, readDocxMediaChunk, saveDocx, undoDocx } from './docxHandler.js';
+import { readDocx, readDocxMediaChunk, saveDocx, undoDocx, canUndoDocx, patchDocxSubstrings } from './docxHandler.js';
+import { patchHtmlVisibleText } from './htmlPatcher.js';
+import { patchSrtCues } from './srtUtils.js';
 import { readSpreadsheet, saveSpreadsheet } from './xlsxHandler.js';
 import { readPptx, savePptx } from './pptxHandler.js';
 
 const MAX_STDOUT_BYTES = 920_000; // Strictly under Cindy's 1MB JSON-RPC stdout line limit
 const DEFAULT_CHUNK_BYTES = 360_000; // ~480KB base64, safely under 920KB JSON envelope
 const MAX_INLINE_TEXT_BYTES = 520_000;
-const SAFE_LOCAL_OPEN_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.pdf', '.xlsx', '.pptx', '.csv']);
+const SAFE_LOCAL_OPEN_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.html', '.htm', '.pdf', '.xlsx', '.pptx', '.csv']);
+const FILE_OPENER_EXTS = new Set(['.docx', '.md', '.txt', '.srt']);
+const IMPORTABLE_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.html', '.htm', '.pdf']);
 
 function escapeMdfindValue(str) {
   return String(str).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\*/g, '\\*');
@@ -383,7 +387,7 @@ async function handleMethod(method, params = {}) {
         isExternal: Boolean(isExternal),
       };
 
-      if (kind === 'markdown' || kind === 'code' || kind === 'text') {
+      if (kind === 'markdown' || kind === 'code' || kind === 'text' || kind === 'srt' || kind === 'html') {
         const truncated = st.size > MAX_INLINE_TEXT_BYTES;
         const fd = fs.openSync(absPath, 'r');
         try {
@@ -450,7 +454,7 @@ async function handleMethod(method, params = {}) {
     }
 
     case 'fs/readChunk': {
-      const { absPath } = resolveSafePath(workingDir, params.path);
+      const { absPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const st = fs.statSync(absPath);
       const offset = Math.max(0, Number(params.offset) || 0);
       const length = Math.min(DEFAULT_CHUNK_BYTES, Math.max(1, Number(params.length) || DEFAULT_CHUNK_BYTES));
@@ -471,6 +475,31 @@ async function handleMethod(method, params = {}) {
         };
       } finally {
         fs.closeSync(fd);
+      }
+    }
+
+    case 'fs/checkFileOpenerTarget': {
+      const rawPath = typeof params.path === 'string' ? params.path.trim() : '';
+      if (!rawPath || !path.isAbsolute(rawPath)) {
+        return { ok: false, reason: 'invalid-path' };
+      }
+      try {
+        const realPath = fs.realpathSync(rawPath);
+        const st = fs.statSync(realPath);
+        if (!st.isFile()) return { ok: false, reason: 'not-file' };
+        const ext = path.extname(realPath).toLowerCase();
+        if (!FILE_OPENER_EXTS.has(ext)) return { ok: false, reason: 'unsupported-ext' };
+        return {
+          ok: true,
+          path: realPath,
+          dir: path.dirname(realPath),
+          ext,
+          kind: classifyFile(realPath),
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+        };
+      } catch {
+        return { ok: false, reason: 'not-found' };
       }
     }
 
@@ -502,6 +531,48 @@ async function handleMethod(method, params = {}) {
       const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
       const res = patchTextSubstrings(absPath, params.patches || []);
       return { ...res, path: relPath };
+    }
+
+    case 'fs/patchHtml': {
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
+      const orig = fs.readFileSync(absPath, 'utf8');
+      const res = patchHtmlVisibleText(orig, params.patches || []);
+      if (!res.ok) {
+        return { ...res, path: relPath };
+      }
+      pushTextSnapshot(absPath, orig);
+      atomicWriteFile(absPath, res.content);
+      const st = fs.statSync(absPath);
+      return {
+        ok: true,
+        path: relPath,
+        appliedCount: res.appliedCount,
+        content: res.content,
+        bytes: st.size,
+        mtimeMs: st.mtimeMs,
+        canUndo: canUndoText(absPath),
+      };
+    }
+
+    case 'fs/patchSrt': {
+      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
+      const orig = fs.readFileSync(absPath, 'utf8');
+      const res = patchSrtCues(orig, params.patches || []);
+      if (!res.ok) {
+        return { ...res, path: relPath };
+      }
+      pushTextSnapshot(absPath, orig);
+      atomicWriteFile(absPath, res.content);
+      const st = fs.statSync(absPath);
+      return {
+        ok: true,
+        path: relPath,
+        appliedCount: res.appliedCount,
+        content: res.content,
+        bytes: st.size,
+        mtimeMs: st.mtimeMs,
+        canUndo: canUndoText(absPath),
+      };
     }
 
     case 'fs/undoText': {
@@ -604,8 +675,8 @@ async function handleMethod(method, params = {}) {
     case 'fs/importFile': {
       const cleanName = path.basename(String(params.fileName || '')).trim();
       const ext = path.extname(cleanName).toLowerCase();
-      if (!cleanName || !['.docx', '.md', '.markdown'].includes(ext)) {
-        throw new Error('目前支持拉入 Word（.docx）或 Markdown（.md）文档');
+      if (!cleanName || !IMPORTABLE_EXTS.has(ext)) {
+        throw new Error('目前支持拉入 Word（.docx）、Markdown（.md）、TXT、SRT、HTML 与 PDF 文档');
       }
       const buf = Buffer.from(String(params.base64 || ''), 'base64');
       if (buf.length > 30 * 1024 * 1024) {
@@ -650,7 +721,7 @@ async function handleMethod(method, params = {}) {
         ...authOpts,
         allowMissing: true,
       });
-      if (fs.existsSync(absPath) && (ext === '.md' || ext === '.markdown')) {
+      if (fs.existsSync(absPath) && ['.md', '.markdown', '.txt', '.srt', '.html', '.htm'].includes(ext)) {
         try { pushTextSnapshot(absPath, fs.readFileSync(absPath, 'utf8')); } catch {}
       }
       atomicWriteFile(absPath, buf);

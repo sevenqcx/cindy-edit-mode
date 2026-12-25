@@ -24,6 +24,9 @@
         <span id="ai-busy-pill" class="status-pill ai" hidden>🤖 智能修改中…</span>
       </div>
       <div class="topbar-right">
+        <span id="txt-stats-pill" class="status-pill stats-pill" hidden title="点击切换口播参考语速（220 / 240 / 280 字/分）"></span>
+        <button id="btn-copy-srt-text" class="btn subtle small" type="button" hidden title="一键复制全部纯台词（不含序号与时间码）">复制纯台词</button>
+        <button id="btn-pdf-extract-md" class="btn primary small" type="button" hidden title="提取 PDF 全文存为 .md 草稿并切入编辑">提取存为 .md</button>
         <button id="btn-undo" class="btn subtle small" type="button" hidden title="撤销上一次修改">↩&#xFE0E; 撤销</button>
         <button id="btn-save" class="btn primary small" type="button" hidden>保存</button>
         <button id="btn-save-md" class="btn subtle small" type="button" hidden>保存为 .md</button>
@@ -60,7 +63,7 @@
       <div class="drop-overlay-card">
         <div class="drop-overlay-icon">📄</div>
         <div class="drop-overlay-title">松开即可拉入最新文档</div>
-        <div class="drop-overlay-desc">支持拖入 Word（.docx）与 Markdown（.md），自动绑定原文件路径并实时双向同步</div>
+        <div class="drop-overlay-desc">支持拖入 Word（.docx）、Markdown（.md）、TXT、SRT 字幕、HTML 与 PDF，自动绑定原文件路径并实时同步</div>
       </div>
     </div>
 
@@ -72,8 +75,8 @@
 
       <!-- Clean Hairline-Separated Right Rail -->
       <aside id="right-rail" class="right-rail" hidden>
-        <div class="rail-section">
-          <div class="rail-label">排版模式</div>
+        <div id="rail-mode-section" class="rail-section">
+          <div id="rail-mode-label" class="rail-label">排版模式</div>
           <div class="seg-control">
             <button id="opt-word" class="seg-btn active" type="button">Word 排版</button>
             <button id="opt-md" class="seg-btn" type="button">MD 文档</button>
@@ -85,9 +88,9 @@
           </div>
         </div>
 
-        <div class="rail-divider"></div>
+        <div id="rail-engine-divider" class="rail-divider"></div>
 
-        <div class="rail-section">
+        <div id="rail-engine-section" class="rail-section">
           <div class="rail-label">智能修改</div>
           <div class="seg-control">
             <button id="eng-session" class="seg-btn active" type="button">💬 对话上下文</button>
@@ -101,8 +104,8 @@
         <section class="rail-stash" aria-label="待改清单">
           <div class="stash-head">
             <div class="stash-title">
-              <span>📬</span>
-              <span>待改清单</span>
+              <span id="rail-stash-icon">📬</span>
+              <span id="rail-stash-title-text">待改清单</span>
               <span id="rail-stash-count" class="count-badge">0</span>
             </div>
             <button id="btn-stash-clear" class="link-btn" type="button" hidden>清空</button>
@@ -145,6 +148,14 @@
           </div>
         </form>
       </div>
+    </div>
+
+    <!-- PDF Read-Only Review Selection Floating Bar -->
+    <div id="pdf-sel-popover" class="pdf-sel-popover" hidden>
+      <button type="button" id="pdf-sel-ask" class="btn primary small">💬 送进对话追问</button>
+      <button type="button" id="pdf-sel-stash" class="btn subtle small">📌 收进摘录清单</button>
+      <button type="button" id="pdf-sel-copy" class="btn subtle small">📋 复制原文</button>
+      <button type="button" id="pdf-sel-cancel" class="btn ghost small">取消</button>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

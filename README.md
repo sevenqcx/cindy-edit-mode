@@ -8,7 +8,7 @@
 
 [![release](https://img.shields.io/github/v/release/sevenqcx/cindy-edit-mode?color=2563eb&label=Release)](https://github.com/sevenqcx/cindy-edit-mode/releases)
 [![Cindy](https://img.shields.io/badge/Cindy-%3E%3D%200.1.157-10b981)](https://github.com/makecindy/cindy)
-[![Formats](https://img.shields.io/badge/Formats-DOCX%20%C2%B7%20Markdown-64748b)](#核心特性)
+[![Formats](https://img.shields.io/badge/Formats-DOCX%20%C2%B7%20MD%20%C2%B7%20TXT%20%C2%B7%20SRT%20%C2%B7%20HTML%20%C2%B7%20PDF-64748b)](#核心特性)
 
 [English](README.en.md) · [下载安装包](https://github.com/sevenqcx/cindy-edit-mode/releases) · [反馈问题](https://github.com/sevenqcx/cindy-edit-mode/issues)
 
@@ -67,11 +67,14 @@
 
 | 能力模块 | 说明 |
 | :--- | :--- |
-| **唤起与窗口形态** | 点击 Cindy 右上角标题栏图标，或按快捷键 `Cmd/Ctrl + Alt + Shift + E` 展开；原生支持独立浮窗与全屏。 |
+| **唤起与窗口形态** | 点击 Cindy 右上角标题栏图标，或按快捷键 `Cmd/Ctrl + Alt + Shift + E` 展开；原生支持独立浮窗与全屏；支持通过 `fileOpener` 接管 `.docx` / `.md` / `.txt` / `.srt` 打开动作（不抢占 `.html` 与 `.pdf` 系统默认打开）。 |
 | **Word（`.docx`）精修** | 无框双击原地落光标改写、纯文本洗格式粘贴、可编辑表格单元格、保留原 XML 样式与结构自动保存。 |
 | **Markdown（`.md`）编辑** | 一键从 Word 切换至 Markdown 阅读/润色视图，支持源码直编与「保存为 .md」。 |
+| **TXT / SRT 字幕剧本** | TXT 保持纯文本段落空行并显示字数与口播参考时长；SRT 专享视图默认锁定序号与时间码、超 20 字轻提示、一键复制纯台词、原位写回严守原换行（CRLF/LF），并可切源码应急改时间码。 |
+| **HTML 单页预览改字** | 隔离沙箱所见即所得预览 + 一键切源码直编；预览态划词改字仅精准替换可见文本节点，严格保护 `<style>`、`<script>` 与标签属性。 |
+| **PDF 只读划词审阅** | 懒加载 PDF 引擎（不拖慢 Word/MD 首屏）、安全分片传输、高清 Canvas + 透明文字层真实划词（追问/摘录/复制）及一键提取存为 `.md` 草稿。 |
 | **静默局部 AI 改写** | 5 个快捷指令胶囊 + 自适应多行指令输入框，基于 `patch_document` 与独立快速通道原地局部替换，不重写全文。 |
-| **文档组织与外部同步** | 会话隔离、视图归档、外部目录关联、拖拽绑定原文件、2 秒外部保存感知与逐字节撤销快照。 |
+| **文档组织与外部同步** | 会话隔离、视图归档、按需动态文件类型胶囊、外部目录关联、拖拽绑定原文件、2 秒外部保存感知与逐字节撤销快照。 |
 
 ---
 
