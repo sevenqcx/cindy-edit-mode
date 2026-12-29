@@ -639,7 +639,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.9.2');
+  assert.equal(manifest.version, '3.9.3');
   assert.deepEqual(manifest.fileOpener?.extensions, ['.docx', '.md', '.txt', '.srt']);
   assert.equal(manifest.mcpApps?.ui?.resources?.[0]?.assetRoot, 'ui');
 
@@ -651,6 +651,11 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   assert.ok(studioBytes < 300 * 1024, `studio.html must remain lightweight (<300 KB), got ${(studioBytes / 1024).toFixed(1)} KB`);
   assert.ok(!studioHtml.includes('pdfjsWorker'), 'studio.html must not inline pdf.worker; PDF engine must stay lazy-loaded');
   assert.ok(pdfEngineBytes > 100 * 1024 && pdfEngineBytes < 4 * 1024 * 1024, 'pdf-engine.mjs must exist and stay under 4 MiB asset limit');
+  // v3.9.3 AI rewrite disclosure & default-off includeSessionContext opt-in checks
+  assert.ok(studioHtml.includes('id="sel-ctx-checkbox" type="checkbox">'), 'Inline AI popover must default includeSessionContext checkbox to unchecked');
+  assert.ok(studioHtml.includes('id="stash-ctx-checkbox" type="checkbox">'), 'Batch stash footer must default includeSessionContext checkbox to unchecked');
+  assert.ok(studioHtml.includes('id="sel-send-notice"') && studioHtml.includes('id="stash-send-notice"'), 'Both AI submit areas must include pre-send disclosure notices');
+  assert.ok(studioHtml.includes('Cindy 模型通道') && studioHtml.includes('远程模型'), 'Pre-send disclosure must name Cindy model channel and remote model possibility');
 
   // Exercise main.js open-file routing inside an isolated VM sandbox
   const mainSrc = fs.readFileSync(new URL('../plugin/main.js', import.meta.url), 'utf8');

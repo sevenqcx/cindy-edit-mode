@@ -1715,6 +1715,39 @@ textarea.sel-note-textarea {
 .sel-btn-row { display: flex; align-items: center; gap: 6px; }
 .sel-cancel { margin-left: auto; }
 
+.ai-consent-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+}
+.ai-ctx-optin {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-0);
+  cursor: pointer;
+  user-select: none;
+}
+.ai-ctx-optin input[type="checkbox"] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.ai-send-notice {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
 /* Empty State */
 .empty-card {
   text-align: center;

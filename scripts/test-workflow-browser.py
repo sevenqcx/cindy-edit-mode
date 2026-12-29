@@ -197,6 +197,14 @@ with sync_playwright() as pw:
     assert a.evaluate("""[...document.querySelectorAll('.wf-card .wf-meta-pill')].every(p=>p.getBoundingClientRect().right<=p.parentElement.getBoundingClientRect().right+1)""")
     a.evaluate("""__SIDECAR_STUDIO_TEST__.injectDemoDoc('校对','**核对完成**')""")
     a.wait_for_selector('.md-article strong')
+    # v3.9.3 AI rewrite pre-send disclosure & default-off includeSessionContext opt-in runtime checks
+    assert a.evaluate("""!document.querySelector('#sel-ctx-checkbox').checked && !document.querySelector('#stash-ctx-checkbox').checked""")
+    assert a.evaluate("""document.querySelector('#eng-fast').classList.contains('active') && !document.querySelector('#eng-session').classList.contains('active')""")
+    assert a.evaluate("""document.querySelector('#sel-send-notice').textContent.includes('Cindy') && document.querySelector('#stash-send-notice').textContent.includes('Cindy')""")
+    a.evaluate("""const cb = document.querySelector('#sel-ctx-checkbox'); cb.checked = true; cb.dispatchEvent(new Event('change'));""")
+    assert a.evaluate("""document.querySelector('#stash-ctx-checkbox').checked && document.querySelector('#eng-session').classList.contains('active')""")
+    a.evaluate("""const cb = document.querySelector('#stash-ctx-checkbox'); cb.checked = false; cb.dispatchEvent(new Event('change'));""")
+    assert a.evaluate("""!document.querySelector('#sel-ctx-checkbox').checked && document.querySelector('#eng-fast').classList.contains('active')""")
     # Use the actual built main.js and sidebar together. Only the external Cindy host is stubbed.
     c.evaluate("""() => {
       window.listeners=[];window.replies=new Map();window.rpc=[];window.counter=0;

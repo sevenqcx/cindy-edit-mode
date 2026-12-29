@@ -18,9 +18,9 @@
 
 <br>
 
-| 🌊 Live Workflow Canvas | 💬 In-Panel Progress Modal | 📝 Frameless In-Place Edit | 🤖 Silent Surgical AI | 🔄 Live Two-Way Sync |
+| 🌊 Live Workflow Canvas | 💬 In-Panel Progress Modal | 📝 Frameless In-Place Edit | 🤖 Controlled AI Rewrite | 🔄 Live Two-Way Sync |
 | :---: | :---: | :---: | :---: | :---: |
-| Flowing pipes, always-on rounds & auto-follow | Inspect live & earlier logs without leaving chat | Double-click directly in paragraph | Zero main-chat clutter & batch stash | Auto-save & 2s external refresh |
+| Flowing pipes, always-on rounds & auto-follow | Inspect live & earlier logs without leaving chat | Double-click directly in paragraph | Pre-send notice & opt-in chat context | Auto-save & 2s external refresh |
 
 </div>
 
@@ -30,14 +30,14 @@
 
 Working on complex projects and long drafts with multiple agents usually hits two friction points: jumping between windows to check who is running or blocked breaks focus, and regenerating a whole Word file just to refine two sentences ruins your layout and tables.
 
-**Cindy Edit Mode v3.9.2** upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
+**Cindy Edit Mode v3.9.3** upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
 - Stay in one panel as you switch tasks or companion chats—the sidebar stays open and follows automatically;
 - Monitor teams, independent tickets, subtasks, and cross-session handoffs on a vertical pipeline canvas, double-click any node for live progress right in place, or launch members directly from the canvas;
-- Switch to the **Document** tab anytime for frameless Word/Markdown/TXT/SRT/HTML/PDF editing, silent inline AI rewrites, and 2-second bidirectional local sync.
+- Switch to the **Document** tab anytime for frameless Word/Markdown/TXT/SRT/HTML/PDF editing, controlled inline AI rewrites with clear pre-send disclosure, and 2-second bidirectional local sync.
 
 ---
 
-## New in v3.9.2: Vertical Live Multi-Agent Workflow Canvas
+## New in v3.9.3: Vertical Live Multi-Agent Workflow Canvas
 
 - **Global Persistent Sidebar**: Single titlebar entry combining **Workflow** and **Document**, following foreground task and companion switches without closing.
 - **Pipeline Visualization & Always-On Rounds**: Renders flowing pipes, rework loops, status groups, minimalist model badges, and always-visible round badges (`Round N`) across all states.
@@ -50,13 +50,13 @@ Working on complex projects and long drafts with multiple agents usually hits tw
 
 ## Document Editor Walkthrough
 
-### 1. Silent Surgical In-Place AI Editing & Batch Queue
+### 1. Controlled Inline AI Editing & Batch Queue
 
-<img src="assets/screenshots/02-inline-ai-and-queue.png" width="100%" alt="Silent Surgical AI Editing and Revision Queue">
+<img src="assets/screenshots/02-inline-ai-and-queue.png" width="100%" alt="Controlled Inline AI Editing and Revision Queue">
 
-- **Auto-Growing Popover That Never Covers Your Selection**: Highlight any phrase to keep a persistent yellow mark while the instruction box grows upwards smoothly. Press **`Enter`** to apply in place, **`Shift + Enter`** for a newline, or **`Cmd/Ctrl + Enter`** to stash for later (with IME composition protection).
-- **Numbered Anchors & Batch Revision**: Stashed snippets show `#1`, `#2` blue anchors directly in the document; clicking any queue card jumps smoothly back to the passage. Add a global tone instruction and apply all revisions together in one silent pass.
-- **Dual Rewrite Modes**: Toggle anytime between **Conversation Context** (reads current chat context silently) and **Fast Local**.
+- **Auto-Growing Popover with Pre-Send Notice**: Highlight any phrase to keep a persistent yellow mark while the instruction box grows upwards smoothly. A clear notice above the submit button explains what will be sent. Press **`Enter`** to apply in place, **`Shift + Enter`** for a newline, or **`Cmd/Ctrl + Enter`** to stash for later (with IME composition protection).
+- **Numbered Anchors & Batch Revision**: Stashed snippets show `#1`, `#2` blue anchors directly in the document; clicking any queue card jumps smoothly back to the passage. Add a global tone instruction and apply all revisions together in one pass.
+- **Opt-In Recent Chat Context (Default OFF)**: By default, only the selected text and nearby context are sent via Cindy's fast text channel; recent conversation messages are included only if you explicitly check **"Include recent chat context"**.
 
 ### 2. Frameless Word Editing × Markdown Mode (Light & Dark Adaptive)
 
@@ -87,14 +87,20 @@ Working on complex projects and long drafts with multiple agents usually hits tw
 | **TXT & SRT Subtitles** | Pure-text editing with word count & spoken duration estimate; dedicated SRT cue view with locked indices/timecodes, >20-char gentle alerts, one-click plain dialogue copy, and CRLF/LF preservation. |
 | **HTML Preview & Patch** | Isolated sandboxed preview + raw source toggle; highlight visible copy to safely patch only visible HTML text nodes while protecting `<style>`, `<script>`, and attributes. |
 | **Read-Only PDF Review** | Lazy-loaded PDF viewer, safe chunked streaming, Canvas + selectable transparent TextLayer, quick Ask/Excerpt/Copy actions, and one-click extract to `.md`. |
-| **Silent AI Edits & Sync** | Quick rewrite chips + auto-growing popover for surgical in-place edits, batch revision queue, original-path drag binding, 2s bidirectional sync, and byte-level undo snapshots. |
+| **Controlled AI Edits & Sync** | Quick rewrite chips + auto-growing popover with pre-send disclosure and opt-in chat context toggle (default OFF), batch revision queue, original-path drag binding, 2s bidirectional sync, and byte-level undo snapshots. |
 
 ---
 
-## Permissions
+## Permissions & Data Handling
 
-- Edit Mode runs locally and never sends your files or conversations to third-party servers.
-- Upgrading from v2.8.0 to v3.9.2 prompts a one-time permission confirmation in Cindy for workflow event observation, task collaboration, and viewing/opening related tasks. File access remains scoped to the active workspace and paths you explicitly authorize.
+- **Local Operation & No Plugin Backend**: Routine document viewing, manual editing, local sync, and workflow canvas rendering run locally. Edit Mode runs no developer-hosted or independent third-party servers and never silently uploads files in the background.
+- **What `studio_ai_edit` (in `main.js`) Sends & Who Receives It**:
+  - Only when you explicitly trigger an inline AI rewrite or batch-stash AI rewrite does `studio_ai_edit` send your **selected text, nearby context, and revision instruction** to **Cindy's built-in fast text channel (`cindy.text.oneshot`)**.
+  - **Recipient & Remote Models**: Requests go to the **Cindy host and the text model service configured on your Cindy account**, which may use a remote cloud model provider.
+  - **Optional Recent Chat Context (Default OFF)**: Recent conversation messages are included **only** when you explicitly check **"Include recent chat context"** (`includeSessionContext`). When unchecked (the default), chat history is not sent.
+- **User Consent & Controls**:
+  - Both the inline selection popover and the batch stash footer display a clear pre-send scope notice and an independent opt-in checkbox right above the submit button; nothing is sent until you explicitly submit.
+  - Installing or upgrading from v2.8.0 to v3.9.3 prompts explicit Cindy host permission confirmation for workflow observation, task collaboration, viewing/opening related tasks, and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
 
 ---
 

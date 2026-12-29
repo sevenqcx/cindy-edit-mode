@@ -23,7 +23,7 @@ import {
   renderTxtReadView,
 } from './richFormatViews.js';
 
-const app = new App({ name: '编辑模式', version: '3.9.2' }, {}, { autoResize: false });
+const app = new App({ name: '编辑模式', version: '3.9.3' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -91,6 +91,7 @@ const subMdSource = document.querySelector('#sub-md-source');
 const engSession = document.querySelector('#eng-session');
 const engFast = document.querySelector('#eng-fast');
 const engineDesc = document.querySelector('#engine-desc');
+const railEngineLabel = document.querySelector('#rail-engine-label');
 
 // Right-rail stash DOM
 const railStashCount = document.querySelector('#rail-stash-count');
@@ -99,6 +100,10 @@ const stashEmpty = document.querySelector('#stash-empty');
 const stashBody = document.querySelector('#stash-body');
 const stashList = document.querySelector('#stash-list');
 const stashGlobalNote = document.querySelector('#stash-global-note');
+const stashConsentBox = document.querySelector('#stash-consent-box');
+const stashCtxCheckbox = document.querySelector('#stash-ctx-checkbox');
+const stashCtxLabel = document.querySelector('#stash-ctx-label');
+const stashSendNotice = document.querySelector('#stash-send-notice');
 const btnStashDraft = document.querySelector('#btn-stash-draft');
 const btnStashSendAll = document.querySelector('#btn-stash-send-all');
 
@@ -107,6 +112,9 @@ const selPopover = document.querySelector('#sel-popover');
 const selChips = document.querySelector('#sel-chips');
 const selForm = document.querySelector('#sel-form');
 const selNoteInput = document.querySelector('#sel-note-input');
+const selCtxCheckbox = document.querySelector('#sel-ctx-checkbox');
+const selCtxLabel = document.querySelector('#sel-ctx-label');
+const selSendNotice = document.querySelector('#sel-send-notice');
 const selBtnAi = document.querySelector('#sel-btn-ai');
 const selBtnStash = document.querySelector('#sel-btn-stash');
 const selCancelBtn = document.querySelector('#sel-cancel-btn');
@@ -145,14 +153,14 @@ function getKindMeta(kind) {
 
 function loadSavedEngine() {
   try {
-    const v = localStorage.getItem('editMode.aiEngine');
+    const v = localStorage.getItem('editMode.aiEngine.v2');
     if (v === 'fast' || v === 'session') return v;
   } catch {}
-  return 'session';
+  return 'fast';
 }
 
 function saveEngine(val) {
-  try { localStorage.setItem('editMode.aiEngine', val); } catch {}
+  try { localStorage.setItem('editMode.aiEngine.v2', val); } catch {}
 }
 
 function loadSavedSmartArchive() {
@@ -847,6 +855,7 @@ function applyStudioTabLocale() {
   const isEn = String(state.locale || '').toLowerCase().startsWith('en');
   if (studioTabFlowLabel) studioTabFlowLabel.textContent = isEn ? 'Flow' : '工作流';
   if (studioTabDocLabel) studioTabDocLabel.textContent = isEn ? 'Docs' : '文档';
+  syncEngineRail();
 }
 
 function setStudioTab(nextTab, opts = {}) {
@@ -914,7 +923,7 @@ async function openFlowRelatedDocument(rawDocPath) {
   }
 }
 
-async function callAiEdit(items, globalInstruction = '', includeSessionContext = true) {
+async function callAiEdit(items, globalInstruction = '', includeSessionContext = false) {
   const reqSessionId = state.sessionId;
   let res;
   try {
@@ -1133,11 +1142,41 @@ function syncTriggerHeader() {
 }
 
 function syncEngineRail() {
-  engSession.classList.toggle('active', state.aiEngine === 'session');
-  engFast.classList.toggle('active', state.aiEngine === 'fast');
-  engineDesc.textContent = state.aiEngine === 'session'
-    ? '静默参考当前对话语境，不发主对话'
-    : '仅看选中词句极速原地改，不发主对话';
+  const isEn = String(state.locale || '').toLowerCase().startsWith('en');
+  const includeCtx = state.aiEngine === 'session';
+  if (railEngineLabel) railEngineLabel.textContent = isEn ? 'AI Rewrite' : '智能修改';
+  if (engFast) {
+    engFast.textContent = isEn ? '⚡ Local Snippet' : '⚡ 仅局部片段';
+    engFast.classList.toggle('active', !includeCtx);
+  }
+  if (engSession) {
+    engSession.textContent = isEn ? '💬 + Recent Chat' : '💬 附带近期对话';
+    engSession.classList.toggle('active', includeCtx);
+  }
+  if (engineDesc) {
+    engineDesc.textContent = includeCtx
+      ? (isEn
+        ? 'Sends selected text, nearby context, and recent chat to Cindy’s model channel (may use remote models).'
+        : '将选中文本、上下文与近期对话发往 Cindy 模型通道（可能使用远程模型）')
+      : (isEn
+        ? 'Sends only selected text & nearby context to Cindy’s model channel (may use remote models); excludes chat.'
+        : '仅发送选中文本与邻近上下文至 Cindy 模型通道（可能使用远程模型），不含近期对话');
+  }
+  if (selCtxCheckbox) selCtxCheckbox.checked = includeCtx;
+  if (stashCtxCheckbox) stashCtxCheckbox.checked = includeCtx;
+  const optLabel = isEn ? 'Include recent chat context' : '附带近期对话上下文';
+  if (selCtxLabel) selCtxLabel.textContent = optLabel;
+  if (stashCtxLabel) stashCtxLabel.textContent = optLabel;
+  if (selSendNotice) {
+    selSendNotice.textContent = isEn
+      ? 'Sending submits selected text and nearby context to Cindy’s model channel (may use remote models); recent chat is included only when checked above.'
+      : '发送后将把选中文本与上下文交由 Cindy 模型通道处理（可能使用远程模型）；勾选上方开关才会附带近期对话。';
+  }
+  if (stashSendNotice) {
+    stashSendNotice.textContent = isEn
+      ? 'Applying sends stashed snippets and nearby context to Cindy’s model channel (may use remote models); recent chat is included only when checked above.'
+      : '发送后将把暂存片段与上下文交由 Cindy 模型通道处理（可能使用远程模型）；勾选上方开关才会附带近期对话。';
+  }
 }
 
 function syncModeRail() {
@@ -1163,6 +1202,7 @@ function syncModeRail() {
   if (stashGlobalNote) {
     stashGlobalNote.placeholder = isPdf ? '整体追问或汇总要求（可选）…' : '整体补充要求（可选）…';
   }
+  if (stashConsentBox) stashConsentBox.hidden = isPdf;
   if (btnStashSendAll) btnStashSendAll.hidden = isPdf;
   if (btnStashDraft) btnStashDraft.textContent = isPdf ? '💬 填入主对话追问' : '填入主对话';
 
@@ -3875,18 +3915,26 @@ subMdSource.onclick = () => {
   renderActiveDocument();
   schedulePersistSessionState(true);
 };
-engSession.onclick = () => {
-  state.aiEngine = 'session';
-  saveEngine('session');
+function setIncludeSessionContext(enabled, silent = false) {
+  const next = enabled ? 'session' : 'fast';
+  state.aiEngine = next;
+  saveEngine(next);
   syncEngineRail();
-  toast('已切换：静默带对话上下文修改');
-};
-engFast.onclick = () => {
-  state.aiEngine = 'fast';
-  saveEngine('fast');
-  syncEngineRail();
-  toast('已切换：纯局部极速修改');
-};
+  if (!silent) {
+    const isEn = String(state.locale || '').toLowerCase().startsWith('en');
+    toast(enabled
+      ? (isEn ? 'Recent chat context enabled for AI rewrite' : '已开启：AI 修改时附带近期对话上下文')
+      : (isEn ? 'Local snippet only (chat history excluded)' : '已切换：仅发送选中片段与上下文（不含近期对话）'));
+  }
+}
+engSession.onclick = () => setIncludeSessionContext(true);
+engFast.onclick = () => setIncludeSessionContext(false);
+if (selCtxCheckbox) {
+  selCtxCheckbox.onchange = () => setIncludeSessionContext(Boolean(selCtxCheckbox.checked), true);
+}
+if (stashCtxCheckbox) {
+  stashCtxCheckbox.onchange = () => setIncludeSessionContext(Boolean(stashCtxCheckbox.checked), true);
+}
 
 // Stash interactions
 stashGlobalNote.addEventListener('input', () => {

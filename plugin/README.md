@@ -22,16 +22,22 @@ A persistent global right-sidebar studio for Cindy combining a **live multi-agen
 - **SRT Subtitles**: Dedicated cue cards with **locked indices and timecodes**, inline dialogue editing, gentle >20-char alerts, one-click plain dialogue copy, CRLF/LF preservation, and source-mode editing when needed.
 - **HTML Reports**: Isolated sandboxed preview + raw source toggle; highlighting visible copy surgically patches only visible HTML text nodes (skipping `<style>`, `<script>`, and attributes).
 - **Read-Only PDF Review**: Lazy-loaded PDF viewer with chunked large-file streaming, selectable text layer (Ask in Chat / Collect Excerpt / Copy), and one-click extract-to-`.md`.
-- **Silent Inline AI Edits & Two-Way Sync**: Highlight text to revise in place (`Enter`) or batch-stash (`Cmd/Ctrl + Enter`) without cluttering chat; open or reveal locally, auto-sync external saves within 2 seconds, and revert with one-click undo.
+- **Controlled Inline AI Edits & Two-Way Sync**: Highlight text to submit an in-place rewrite (`Enter`) or batch-stash (`Cmd/Ctrl + Enter`) with clear pre-send scope disclosure and an opt-in "Include recent chat context" checkbox (OFF by default); open or reveal locally, auto-sync external saves within 2 seconds, and revert with one-click undo.
 
 ## How to Use
 
 1. Click the Edit Mode icon in Cindy's top-right titlebar or press `Cmd/Ctrl + Alt + Shift + E` (Edit Mode also registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.html` or `.pdf`).
 2. Toggle between **Workflow** and **Document** at the top:
    - In **Workflow**, **click** a node for its summary and linked doc, **double-click** for the live progress modal and earlier history, or toggle the lock button next to Refresh to reorder cards.
-   - In **Document**, double-click any paragraph to edit in place or highlight text for silent AI rewrites.
+   - In **Document**, double-click any paragraph for local manual editing, or highlight text to review the pre-send notice, optionally check "Include recent chat context", and trigger an AI rewrite.
 
-## Permissions
+## Permissions & Data Handling
 
-- Edit Mode runs locally and never uploads your documents or chats to external services.
-- Upgrading from v2.8.0 to v3.9.2 prompts a one-time permission confirmation in Cindy to enable workflow event observation, task collaboration, and viewing/opening related tasks. Document access remains strictly scoped to the active workspace and folders or files you explicitly link.
+- **Local Operation & No Plugin Backend**: Routine document viewing, manual editing, local disk sync, and workflow canvas rendering run locally. Edit Mode operates no developer-hosted or independent third-party servers and never silently uploads files in the background.
+- **What `studio_ai_edit` (in `main.js`) Sends & Who Receives It**:
+  - Only when you explicitly trigger an inline AI rewrite or batch-stash AI rewrite does `studio_ai_edit` send your **selected text, nearby surrounding context, and revision instruction** to **Cindy's built-in fast text channel (`cindy.text.oneshot`)**.
+  - **Recipient & Remote Models**: Requests are received by the **Cindy host and routed to the text model service configured on your Cindy account**, which may use a remote cloud model provider.
+  - **Optional Recent Chat Context (Default OFF)**: Recent messages from the active conversation are included **only** when you explicitly check/enable **"Include recent chat context"** (`includeSessionContext`). When unchecked (the default), chat history is not sent.
+- **User Consent & Controls**:
+  - Both the inline selection popover and the batch stash footer display a clear pre-send notice and an independent opt-in checkbox for recent chat context directly above the submit button; nothing is sent until you explicitly submit.
+  - Installing or upgrading from v2.8.0 to v3.9.3 prompts explicit Cindy host permission confirmation for workflow observation, task collaboration, viewing/opening related tasks, and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.

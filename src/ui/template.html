@@ -141,12 +141,12 @@
         <div id="rail-engine-divider" class="rail-divider"></div>
 
         <div id="rail-engine-section" class="rail-section">
-          <div class="rail-label">智能修改</div>
+          <div id="rail-engine-label" class="rail-label">智能修改</div>
           <div class="seg-control">
-            <button id="eng-session" class="seg-btn active" type="button">💬 对话上下文</button>
-            <button id="eng-fast" class="seg-btn" type="button">⚡ 纯局部</button>
+            <button id="eng-fast" class="seg-btn active" type="button">⚡ 仅局部片段</button>
+            <button id="eng-session" class="seg-btn" type="button">💬 附带近期对话</button>
           </div>
-          <div id="engine-desc" class="rail-hint">静默参考当前对话语境，不发主对话</div>
+          <div id="engine-desc" class="rail-hint">仅发送选中文本与邻近上下文至 Cindy 模型通道（可能使用远程模型），不含近期对话</div>
         </div>
 
         <div class="rail-divider"></div>
@@ -169,6 +169,13 @@
             <div id="stash-list" class="stash-list"></div>
             <div class="stash-footer">
               <textarea id="stash-global-note" class="text-input auto-grow-input" rows="1" placeholder="整体补充要求（可选）…"></textarea>
+              <div id="stash-consent-box" class="ai-consent-box">
+                <label class="ai-ctx-optin" for="stash-ctx-checkbox">
+                  <input id="stash-ctx-checkbox" type="checkbox">
+                  <span id="stash-ctx-label">附带近期对话上下文</span>
+                </label>
+                <div id="stash-send-notice" class="ai-send-notice">发送后将把暂存片段与上下文交由 Cindy 模型通道处理（可能使用远程模型）；勾选上方开关才会附带近期对话。</div>
+              </div>
               <div class="stash-footer-btns">
                 <button id="btn-stash-draft" class="btn subtle small" type="button" title="填入主对话输入框">填入主对话</button>
                 <button id="btn-stash-send-all" class="btn primary small" type="button">🤖 智能修改 (0)</button>
@@ -185,6 +192,13 @@
         <div class="sel-chips" id="sel-chips"></div>
         <form id="sel-form" class="sel-form">
           <textarea id="sel-note-input" class="text-input auto-grow-input sel-note-textarea" rows="1" autocomplete="off" placeholder="输入修改要求（可选）：Enter 修改 · Shift+↵ 换行 · ⌘↵ 暂存"></textarea>
+          <div id="sel-consent-box" class="ai-consent-box">
+            <label class="ai-ctx-optin" for="sel-ctx-checkbox">
+              <input id="sel-ctx-checkbox" type="checkbox">
+              <span id="sel-ctx-label">附带近期对话上下文</span>
+            </label>
+            <div id="sel-send-notice" class="ai-send-notice">发送后将把选中文本与上下文交由 Cindy 模型通道处理（可能使用远程模型）；勾选上方开关才会附带近期对话。</div>
+          </div>
           <div class="sel-btn-row">
             <button type="submit" id="sel-btn-ai" class="btn primary small" title="快捷键：Enter">
               <span>🤖 智能修改</span>
