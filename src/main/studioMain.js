@@ -1430,6 +1430,8 @@ cindy.onHostMessage(async (msg) => {
       || tool === 'flow_worker_detail'
       || tool === 'flow_open_session'
       || tool === 'flow_node_feed'
+      || tool === 'flow_interaction_detail'
+      || tool === 'flow_interaction_answer'
       || tool === 'flow_sessions'
       || tool === 'flow_team_options'
       || tool === 'flow_save_presets'
@@ -1441,6 +1443,8 @@ cindy.onHostMessage(async (msg) => {
       else if (tool === 'flow_worker_detail') res = await flowEngine.handleFlowWorkerDetail(args);
       else if (tool === 'flow_open_session') res = await flowEngine.handleFlowOpenSession(args);
       else if (tool === 'flow_node_feed') res = await flowEngine.handleFlowNodeFeed(args);
+      else if (tool === 'flow_interaction_detail') res = await flowEngine.handleFlowInteractionDetail(args);
+      else if (tool === 'flow_interaction_answer') res = await flowEngine.handleFlowInteractionAnswer(args);
       else if (tool === 'flow_sessions') res = await flowEngine.handleFlowSessions(args);
       else if (tool === 'flow_team_options') res = await flowEngine.handleFlowTeamOptions(args);
       else if (tool === 'flow_save_presets') res = await flowEngine.handleFlowSavePresets(args);
@@ -1567,6 +1571,10 @@ cindy.onHostMessage((msg) => {
   if (msg?.type === 'ui-consumers' && Array.isArray(msg.consumers)) {
     titlebarConsumerRevision++;
     syncTitlebarVisibility(msg.consumers);
+    return;
+  }
+  if (msg?.type === 'companions-changed') {
+    flowEngine.handleCompanionsChanged(msg);
     return;
   }
   if (msg?.type === 'event' && msg?.name === 'open-file') {

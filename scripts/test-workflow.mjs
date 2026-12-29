@@ -1275,7 +1275,7 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
 // 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.9.4');
+  assert.equal(manifest.version, '3.10.0');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.mcpApps.host.views[0].title, '协同编辑台');
   assert.equal(manifest.mcpApps.host.contributions[0].title, '协同编辑台');
@@ -1300,7 +1300,7 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
 
   // Verify v3.9.0 UI wiring exists in built bundle
   const builtHtml = fs.readFileSync(new URL('../plugin/ui/studio.html', import.meta.url), 'utf8');
-  assert.ok(Buffer.byteLength(builtHtml) < 300000);
+  assert.ok(Buffer.byteLength(builtHtml) < 340 * 1024);
   assert.ok(builtHtml.includes('id="doc-tab-count-badge"'), 'Built UI must include workspace doc count badge');
   assert.ok(builtHtml.includes('id="flow-lock-btn"'), 'Built UI must include topbar order lock button');
   assert.ok(builtHtml.includes('wf-feed-modal'), 'Built UI must include in-panel live progress modal');
@@ -1455,9 +1455,10 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
   assert.equal(writes,2);
   assert.equal(kv.existing,1);
 }
-console.log('ALL V3.9.4 WORKFLOW TESTS PASSED (19/19)');
+console.log('ALL V3.10.0 WORKFLOW TESTS PASSED (19/19)');
 
 await import('../tests/companion-follow.mjs');
 
 await import('../tests/flow-open-session.mjs');
 await import('../tests/flow-parent-direction.mjs');
+await import('../tests/companion-approval.mjs');

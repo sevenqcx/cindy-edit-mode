@@ -5,10 +5,10 @@
   "name": "协同编辑台",
   "description": "全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
   "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
-  "version": "3.9.4",
+  "version": "3.10.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "正式更名为「协同编辑台」，同步更新市场展示名称、右侧栏标题、说明文档与界面提示文案；原有插件配置、数据与快捷入口无缝延续。",
+  "releaseNotes": "正式更名为「协同编辑台」并升级至 v3.10.0：\n1. 统一市场展示名称、右侧栏标题、说明文档与界面提示为「协同编辑台」，原有插件配置、数据与快捷入口无缝延续。\n2. 新增待确认节点右上角圆形「批」字挂角贴片，状态一眼可见；并清理摘要中的内部队列编号残留，保持简洁易读。\n3. 支持伙伴及其委派任务的待审批、计划审阅与提问请求在底部详情抽屉和双击实时弹窗内原位查看并提交选择（敏感操作允许仍唤起 Cindy 原生确认框，插件不留存或外传回答内容）。\n升级提示：从 v3.9.3 升级至本版本时，Cindy 会请求一次「查看伙伴与待处理请求」权限确认。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -34,6 +34,7 @@
     "observe": true,
     "tasks": true,
     "targets": true,
+    "companions": true,
     "hostTools": ["history"]
   },
   "node": {
@@ -284,6 +285,36 @@
         },
         "additionalProperties": false
       }
+    },
+    {
+      "name": "flow_interaction_detail",
+      "description": "App-only load sanitized companion pending interaction details (question, permission, plan, or other) for in-panel review.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "companionId": { "type": "string", "maxLength": 128 },
+          "interactionRef": { "type": "string", "maxLength": 256 },
+          "locale": { "type": "string", "maxLength": 24 }
+        },
+        "required": ["companionId", "interactionRef"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_interaction_answer",
+      "description": "App-only submit the owner's explicit answer or decision for a companion pending interaction, or open it in Cindy.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "companionId": { "type": "string", "maxLength": 128 },
+          "interactionRef": { "type": "string", "maxLength": 256 },
+          "answer": { "type": "object" },
+          "openInCindy": { "type": "boolean" },
+          "locale": { "type": "string", "maxLength": 24 }
+        },
+        "required": ["companionId", "interactionRef"],
+        "additionalProperties": false
+      }
     }
   ],
   "mcpApps": {
@@ -311,7 +342,9 @@
         "flow_team_options": { "visibility": ["app"] },
         "flow_save_presets": { "visibility": ["app"] },
         "flow_launch_team": { "visibility": ["app"] },
-        "flow_pick_model": { "visibility": ["app"] }
+        "flow_pick_model": { "visibility": ["app"] },
+        "flow_interaction_detail": { "visibility": ["app"] },
+        "flow_interaction_answer": { "visibility": ["app"] }
       }
     },
     "host": {

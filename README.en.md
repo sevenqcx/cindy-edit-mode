@@ -30,18 +30,18 @@
 
 Working on complex projects and long drafts with multiple agents usually hits two friction points: jumping between windows to check who is running or blocked breaks focus, and regenerating a whole Word file just to refine two sentences ruins your layout and tables.
 
-**协同编辑台 v3.9.4** (formerly 「编辑模式」) upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
+**协同编辑台 v3.10.0** (formerly 「编辑模式」) upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
 - Stay in one panel as you switch tasks or companion chats—the sidebar stays open and follows automatically;
-- Monitor teams, independent tickets, subtasks, and cross-session handoffs on a vertical pipeline canvas, double-click any node for live progress right in place, or launch members directly from the canvas;
+- Monitor teams, independent tickets, subtasks, and cross-session handoffs on a vertical pipeline canvas with circular corner approval seals, review and answer companion approvals/questions right inside the drawer or live progress modal, or launch members directly from the canvas;
 - Switch to the **Document** tab anytime for frameless Word/Markdown/TXT/SRT/HTML/PDF editing, controlled inline AI rewrites with clear pre-send disclosure, and 2-second bidirectional local sync.
 
 ---
 
-## Highlights in v3.9.4: Vertical Live Multi-Agent Workflow Canvas
+## Highlights in v3.10.0: Vertical Live Workflow Canvas & In-Place Approval
 
 - **Global Persistent Sidebar**: Single titlebar entry combining **Workflow** and **Document**, following foreground task and companion switches without closing.
-- **Pipeline Visualization & Always-On Rounds**: Renders flowing pipes, rework loops, status groups, minimalist model badges, and always-visible round badges (`Round N`) across all states.
-- **Double-Click Live Progress Modal**: Double-click any node card to view live updates and load older messages without leaving your main conversation; single-click opens the compact detail drawer with document links and session navigation.
+- **Pipeline Visualization & Corner Approval Seals**: Renders flowing pipes, rework loops, status groups, minimalist model badges, always-visible round badges (`Round N`), and a circular top-right corner seal on cards awaiting approval or answers.
+- **In-Place Approval & Q&A in Drawer & Live Modal**: Double-click any node card for live progress and earlier history, or click a card / corner seal for the bottom detail drawer—companion tool permissions, plan reviews, and questions can be answered directly in place (allowing sensitive actions still invokes Cindy's native confirmation dialog).
 - **Native Desktop Jump with Safe Fallback**: Uses Cindy's native navigation to jump straight into active sessions, while archived tickets and resident team members safely open in the in-panel conversation modal.
 - **Accurate Parent-Child Direction**: Opening the studio from a leaf ticket automatically anchors to its parent session with the current ticket highlighted; nested tickets with their own children keep their tier view with an upstream parent shortcut at the top.
 - **In-Panel Team Launch, Drag Reorder & Wrapped-Up Drawer**: Add members or apply saved team templates right on the canvas; toggle the lock icon next to Refresh to drag-reorder cards while keeping the clean grid layout; completed history tucks neatly into the wrapped-up drawer.
@@ -98,9 +98,12 @@ Working on complex projects and long drafts with multiple agents usually hits tw
   - Only when you explicitly trigger an inline AI rewrite or batch-stash AI rewrite does `studio_ai_edit` send your **selected text, nearby context, and revision instruction** to **Cindy's built-in fast text channel (`cindy.text.oneshot`)**.
   - **Recipient & Remote Models**: Requests go to the **Cindy host and the text model service configured on your Cindy account**, which may use a remote cloud model provider.
   - **Optional Recent Chat Context (Default OFF)**: Recent conversation messages are included **only** when you explicitly check **"Include recent chat context"** (`includeSessionContext`). When unchecked (the default), chat history is not sent.
+- **Companion Status & Pending Requests (`agent.companions`)**:
+  - Used strictly to read pending approvals, plan reviews, and questions for companions and their delegated tasks, and to submit your explicit decision right inside 协同编辑台.
+  - Allowing sensitive tool or plan execution always opens Cindy's own native confirmation dialog; sanitized previews are kept only in memory while open and are never persisted or transmitted externally.
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send scope notice and an independent opt-in checkbox right above the submit button; nothing is sent until you explicitly submit.
-  - Installing or upgrading from v2.8.0 to v3.9.4 prompts explicit Cindy host permission confirmation for workflow observation, task collaboration, viewing/opening related tasks, and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
+  - Installing or upgrading to v3.10.0 prompts explicit Cindy host permission confirmation for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
 
 ---
 

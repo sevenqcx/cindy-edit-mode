@@ -2,7 +2,8 @@
   // src/flow/humanizer.js
   var DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
   var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-  var SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey)\s*[:=]\s*[^\s,;)\]]+/gi;
+  var SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey|queue_id|queued_message_id|workflow_id|task_id)\s*[:：=]?\s*[a-zA-Z0-9_-]{4,}/gi;
+  var QUEUE_ID_ZH_RE = /(?:[，,、；;：:\s]*)(?:队列|消息|任务|工单|会话|成员|批处理)\s*ID\s*[:：=]?\s*[a-zA-Z0-9_-]{6,}/gi;
   var MODEL_CODE_RE = /\b(?:claude-[a-z0-9._-]+|gpt-[a-z0-9._-]+|gemini-[a-z0-9._-]+|o[134]-[a-z0-9._-]+|deepseek-[a-z0-9._-]+|qwen[0-9a-z._-]+|glm-[a-z0-9._-]+)\b/gi;
   var RAW_TOOL_TOKEN_RE = /\b(?:read_file|write_file|edit_file|run_command|exec_command|grep_search|find_by_name|list_dir|view_file|apply_patch|replace_file_content|multi_replace_file_content|search_web|send_to_lead|send_to_worker|send_to_session|create_worker|create_workers|list_workers|start_team|invoke_subagent|spawn_agent|run_workflow|get_chat_history|get_task_digest|mcp_[a-z0-9_]+|cindy_[a-z0-9_]+)\b/gi;
   var BRACKET_TAG_RE = /\[(?:From Orca Worker[^\]]*|From Subagent[^\]]*|Subagent[^\]]*|Auto-bridged[^\]]*|flow [^\]]*|af-launch [^\]]*)\]|〔来自伙伴「[^」]+」〕/gi;
@@ -14,10 +15,10 @@
   }
   function sanitizeHumanText(raw, maxLen = 110) {
     if (typeof raw !== "string") return "";
-    let s = raw.replace(/```[\s\S]*?```/g, " ").replace(BRACKET_TAG_RE, " ").replace(/\breceipt_status\s*[:=]\s*["']?[a-z_]+["']?/gi, " ").replace(/\[([^\]]{1,60})\]\((?:file:\/\/|https?:\/\/|\/)[^)]+\)/g, "$1").replace(SHORT_ID_RE, " ").replace(UUID_RE, " ").replace(MODEL_CODE_RE, " ").replace(RAW_TOOL_TOKEN_RE, " ").replace(/\{[\s\S]{0,600}?"[a-zA-Z0-9_]+"[\s\S]{0,600}?\}/g, " ").replace(/`([^`]{1,80})`/g, "$1").replace(/(?:\/Users\/|\/Volumes\/|\/home\/|\/var\/)[^\s"'<>|`\r\n,;，；。！？]+/g, (p) => {
+    let s = raw.replace(/```[\s\S]*?```/g, " ").replace(BRACKET_TAG_RE, " ").replace(/\breceipt_status\s*[:=]\s*["']?[a-z_]+["']?/gi, " ").replace(/\[([^\]]{1,60})\]\((?:file:\/\/|https?:\/\/|\/)[^)]+\)/g, "$1").replace(QUEUE_ID_ZH_RE, "").replace(SHORT_ID_RE, "").replace(UUID_RE, " ").replace(MODEL_CODE_RE, " ").replace(RAW_TOOL_TOKEN_RE, " ").replace(/\{[\s\S]{0,600}?"[a-zA-Z0-9_]+"[\s\S]{0,600}?\}/g, " ").replace(/`([^`]{1,80})`/g, "$1").replace(/(?:\/Users\/|\/Volumes\/|\/home\/|\/var\/)[^\s"'<>|`\r\n,;，；。！？]+/g, (p) => {
       const base = p.split("/").filter(Boolean).pop() || "";
       return DOC_EXT_RE.test(base) ? `\u300A${base.replace(DOC_EXT_RE, "")}\u300B` : "";
-    }).replace(/[#*_>]+/g, " ").replace(/\s+/g, " ").replace(/^[\s:：,，;；\-—·•]+/, "").trim();
+    }).replace(/[#*_>]+/g, " ").replace(/[（(]\s*[，,、；;：:\s]*[）)]/g, "").replace(/([（(])\s*[，,、；;：:\s]+/g, "$1").replace(/[，,、；;：:\s]+([）)])/g, "$1").replace(/[，,]\s*[，,]+/g, "\uFF0C").replace(/[，,;；、]+\s*([。！？.!?])/g, "$1").replace(/\s+/g, " ").replace(/^[\s:：,，;；\-—·•]+/, "").replace(/[\s,，;；：:]+$/, "").trim();
     if (!s) return "";
     if (/^(?:npm|node|python3?|git|bash|zsh|sh|cd|ls|cat|curl|rg|grep|find|mkdir|rm|cp|mv)\s+/i.test(s)) {
       return "";
@@ -803,6 +804,7 @@
       return false;
     }
     if (node.phase === "running" || Number(node.queuedCount || 0) > 0) return false;
+    if (Array.isArray(node.pendingInteractions) && node.pendingInteractions.length > 0) return false;
     if (node.phase === "waiting" || node.phase === "error" || node.lastReportStatus === "blocked" || node.lastReportStatus === "needs_fix") {
       return false;
     }
@@ -1094,6 +1096,234 @@
         c.revision = ++serial;
         if (markDirty && leadId === rawSessionId) c.dirty = true;
       }
+    }
+    const COMPANION_LIST_COOLDOWN_MS = 1500;
+    const COMPANION_HEARTBEAT_DELAY_MS = 3e4;
+    const companionsState = {
+      map: /* @__PURE__ */ new Map(),
+      // companionId -> { id, name, description, status, activity, interactions, lastReplyAt, home }
+      subscriptionId: null,
+      watching: false,
+      denied: false,
+      lastListAt: 0,
+      lastSignature: "",
+      heartbeatTimer: null,
+      listInFlight: null
+    };
+    function hasCompanionsApi() {
+      const c = getCindy();
+      return Boolean(c?.companions && typeof c.companions.list === "function");
+    }
+    function extractCompanionIdsFromMeta(...metas) {
+      const ids = [];
+      for (const m of metas) {
+        if (!m || typeof m !== "object") continue;
+        for (const cand of [
+          m.companion?.id,
+          m.companionId,
+          m.botId,
+          m.creatorBotId,
+          m.creator_bot_id,
+          typeof m.companion === "string" ? m.companion : ""
+        ]) {
+          if (typeof cand === "string" && cand.trim() && !ids.includes(cand.trim())) {
+            ids.push(cand.trim());
+          }
+        }
+      }
+      return ids;
+    }
+    function extractPendingQuestion(...sources) {
+      for (const src of sources) {
+        if (!src || typeof src !== "object") continue;
+        const cand = src.pendingQuestion || src.pending_question || src.state?.pendingQuestion || src.state?.question || src.waitingReason || src.waiting_reason || src.promptTitle || "";
+        if (typeof cand === "string" && cand.trim()) {
+          return sanitizeHumanText(cand.trim(), 140);
+        }
+      }
+      return "";
+    }
+    function buildCompanionsSignature(list) {
+      return list.map((item) => {
+        const ints = Array.isArray(item.interactions) ? item.interactions.map((x) => `${x.ref}:${x.kind}:${x.title || ""}`).join(",") : "";
+        return `${item.id}|${item.status || ""}|${item.activity?.phase || ""}|${ints}`;
+      }).sort().join("||");
+    }
+    function markAllCachesForCompanionsChange() {
+      serial += 1;
+      for (const c of sessionCaches.values()) {
+        c.revision = ++serial;
+      }
+      for (const sidKey of feedCacheBySession.keys()) {
+        bumpFeedRevision(parseScopedSessionId(sidKey).rawSessionId);
+      }
+    }
+    function pruneCompanionInteraction(companionId, interactionRef) {
+      if (!companionId || !interactionRef) return false;
+      const comp = companionsState.map.get(companionId);
+      if (!comp || !Array.isArray(comp.interactions)) return false;
+      const before = comp.interactions.length;
+      comp.interactions = comp.interactions.filter((it) => it && it.ref !== interactionRef);
+      if (comp.interactions.length !== before) {
+        companionsState.lastSignature = buildCompanionsSignature([...companionsState.map.values()]);
+        markAllCachesForCompanionsChange();
+        return true;
+      }
+      return false;
+    }
+    function findCompanionMatch(ids = [], names = []) {
+      if (companionsState.map.size === 0) return null;
+      for (const id of ids) {
+        if (id && companionsState.map.has(id)) return companionsState.map.get(id);
+      }
+      const nameKeys = names.map((n) => companionKey(n)).filter(Boolean);
+      if (nameKeys.length > 0) {
+        for (const comp of companionsState.map.values()) {
+          const ck = companionKey(comp.name);
+          if (ck && nameKeys.includes(ck)) return comp;
+        }
+      }
+      return null;
+    }
+    function formatPendingInteractionsForCompanion(comp) {
+      if (!comp || !Array.isArray(comp.interactions) || comp.interactions.length === 0) return [];
+      return comp.interactions.filter((it) => it && typeof it.ref === "string" && it.ref.trim()).map((it) => ({
+        companionId: comp.id,
+        companionName: comp.name || "",
+        ref: it.ref.trim(),
+        kind: ["question", "permission", "plan", "other"].includes(it.kind) ? it.kind : "other",
+        title: typeof it.title === "string" && it.title.trim() ? sanitizeHumanText(it.title.trim(), 90) : null
+      }));
+    }
+    function parseCompanionErrorCode(err) {
+      const raw = String(err?.code || err?.errorCode || err?.message || err || "");
+      for (const code of ["ALLOW_IN_CINDY", "TASK_BUSY", "TARGET_UNAVAILABLE", "PERMISSION_DENIED", "INVALID_PARAMS", "HOST_NOT_READY"]) {
+        if (new RegExp(`\\b${code}\\b`).test(raw)) return code;
+      }
+      return "";
+    }
+    async function refreshCompanions(force = false) {
+      if (!hasCompanionsApi() || companionsState.denied) return false;
+      const now = getNow();
+      if (!force && companionsState.lastListAt > 0 && now - companionsState.lastListAt < COMPANION_LIST_COOLDOWN_MS) {
+        return false;
+      }
+      if (companionsState.listInFlight) return companionsState.listInFlight;
+      const c = getCindy();
+      companionsState.listInFlight = (async () => {
+        try {
+          const res = await c.companions.list();
+          const rawList = Array.isArray(res?.companions) ? res.companions : [];
+          const nextMap = /* @__PURE__ */ new Map();
+          const normalized = [];
+          for (const item of rawList) {
+            if (!item || typeof item.id !== "string" || !item.id.trim()) continue;
+            const entry = {
+              id: item.id.trim(),
+              name: typeof item.name === "string" ? item.name.trim() : "",
+              description: typeof item.description === "string" ? item.description.trim() : "",
+              status: typeof item.status === "string" ? item.status : "",
+              activity: item.activity && typeof item.activity === "object" ? { ...item.activity } : null,
+              interactions: Array.isArray(item.interactions) ? item.interactions.filter((x) => x && typeof x.ref === "string" && x.ref.trim()).map((x) => ({
+                ref: x.ref.trim(),
+                kind: typeof x.kind === "string" ? x.kind : "other",
+                title: typeof x.title === "string" ? x.title : null
+              })) : [],
+              lastReplyAt: item.lastReplyAt || null,
+              home: item.home && typeof item.home === "object" ? { ...item.home } : null
+            };
+            nextMap.set(entry.id, entry);
+            normalized.push(entry);
+          }
+          companionsState.map = nextMap;
+          companionsState.lastListAt = getNow();
+          const nextSig = buildCompanionsSignature(normalized);
+          if (nextSig !== companionsState.lastSignature) {
+            const hadBefore = Boolean(companionsState.lastSignature);
+            companionsState.lastSignature = nextSig;
+            if (hadBefore) markAllCachesForCompanionsChange();
+            return true;
+          }
+          return false;
+        } catch (err) {
+          const code = parseCompanionErrorCode(err);
+          if (code === "PERMISSION_DENIED") {
+            companionsState.denied = true;
+            companionsState.map.clear();
+            companionsState.lastSignature = "";
+          }
+          return false;
+        } finally {
+          companionsState.listInFlight = null;
+        }
+      })();
+      return companionsState.listInFlight;
+    }
+    async function ensureCompanionsWatch() {
+      if (!hasCompanionsApi() || companionsState.denied) return;
+      const c = getCindy();
+      if (!companionsState.watching && typeof c.companions.watch === "function") {
+        companionsState.watching = true;
+        try {
+          const res = await c.companions.watch();
+          if (res && typeof res.subscriptionId === "string" && res.subscriptionId.trim()) {
+            companionsState.subscriptionId = res.subscriptionId.trim();
+          }
+        } catch (err) {
+          companionsState.watching = false;
+          if (parseCompanionErrorCode(err) === "PERMISSION_DENIED") {
+            companionsState.denied = true;
+            return;
+          }
+        }
+      }
+      if (companionsState.lastListAt === 0) {
+        await refreshCompanions(true);
+      }
+    }
+    function handleCompanionsChanged(msg) {
+      if (!msg || msg.type !== "companions-changed" || !hasCompanionsApi() || companionsState.denied) return;
+      if (companionsState.subscriptionId && msg.subscriptionId && msg.subscriptionId !== companionsState.subscriptionId) {
+        return;
+      }
+      if (msg.reason === "heartbeat") {
+        if (companionsState.heartbeatTimer === null) {
+          companionsState.heartbeatTimer = setTimeout(() => {
+            companionsState.heartbeatTimer = null;
+            void refreshCompanions(true);
+          }, COMPANION_HEARTBEAT_DELAY_MS);
+        }
+        return;
+      }
+      if (companionsState.heartbeatTimer !== null) {
+        clearTimeout(companionsState.heartbeatTimer);
+        companionsState.heartbeatTimer = null;
+      }
+      void refreshCompanions(true);
+    }
+    function resolvePendingInteractionsForSession(scopedId, metaHints = {}) {
+      if (companionsState.map.size === 0) return [];
+      const idxMeta = sessionIndexCache.map.get(scopedId) || null;
+      const dg = digestCache.get(scopedId)?.data || null;
+      const directIds = extractCompanionIdsFromMeta(metaHints, idxMeta, dg);
+      const directNames = [metaHints.role, metaHints.title, idxMeta?.companionName, idxMeta?.title, dg?.title].filter(Boolean);
+      const directComp = findCompanionMatch(directIds, directNames);
+      if (directComp && directComp.interactions.length > 0) {
+        return formatPendingInteractionsForCompanion(directComp);
+      }
+      const parentId = idxMeta?.parentSessionId || dg?.leadSessionId || childToParentMap.get(scopedId) || metaHints.leadSessionId || "";
+      if (parentId) {
+        const pIdx = sessionIndexCache.map.get(parentId) || null;
+        const pDg = digestCache.get(parentId)?.data || null;
+        const pComp = findCompanionMatch(
+          extractCompanionIdsFromMeta(pIdx, pDg),
+          [pIdx?.companionName, pIdx?.title, pDg?.title].filter(Boolean)
+        );
+        if (pComp && pComp.interactions.length > 0) {
+          return formatPendingInteractionsForCompanion(pComp);
+        }
+      }
+      return [];
     }
     async function hostCall(server, toolName, args) {
       const c = getCindy();
@@ -2051,6 +2281,24 @@ ${String(tasks[i] || "")}`.trim() : brief;
           node.rawLogs = [...node.rawLogs, ...recentTrail].slice(-8);
         }
         node.relatedDocPath = node.docPaths[0] || null;
+        node.pendingQuestion = extractPendingQuestion(dg, liveSt);
+        const nodeCompIds = extractCompanionIdsFromMeta(idxMeta, dg);
+        const nodeCompNames = [idxMeta?.companionName, idxMeta?.title, dg?.title, node.role, node.title].filter(Boolean);
+        const directComp = node.isCanonicalCompanion || nodeCompIds.length > 0 ? findCompanionMatch(nodeCompIds, nodeCompNames) : null;
+        const leadComp = findCompanionMatch(
+          extractCompanionIdsFromMeta(leadIndex, leadDigest),
+          [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
+        );
+        let nodePendingInteractions = [];
+        if (directComp && directComp.interactions.length > 0) {
+          nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
+        } else if (leadComp && leadComp.interactions.length > 0 && node.phase === "waiting") {
+          nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
+        }
+        node.pendingInteractions = nodePendingInteractions;
+        if (nodePendingInteractions.length > 0 && node.phase !== "error") {
+          node.phase = "waiting";
+        }
         node.shortStatus = buildNodeShortStatus(node, locale);
         node.cardSummary = buildNodeCardSummary(node, locale);
         node.humanSummary = buildNodeHumanSummary(node, locale);
@@ -2105,6 +2353,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           cardSummary: node.cardSummary,
           humanSummary: node.humanSummary,
           reworkSummary: node.reworkSummary,
+          pendingQuestion: node.pendingQuestion || "",
+          pendingInteractions: nodePendingInteractions,
           relatedDocPath: node.relatedDocPath,
           docPaths: node.docPaths.slice(0, 4),
           sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
@@ -2114,6 +2364,16 @@ ${String(tasks[i] || "")}`.trim() : brief;
         });
       }
       wrappedWorkers.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+      const leadCompObj = findCompanionMatch(
+        extractCompanionIdsFromMeta(leadIndex, leadDigest),
+        [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
+      );
+      const workerClaimedRefs = new Set(workers.flatMap((w) => (w.pendingInteractions || []).map((x) => x.ref)));
+      const leadPendingInteractions = leadCompObj ? formatPendingInteractionsForCompanion(leadCompObj).filter((x) => !workerClaimedRefs.has(x.ref) || leadNode.phase === "waiting") : [];
+      const leadPendingQuestion = extractPendingQuestion(leadDigest, leadLive);
+      if (leadPendingInteractions.length > 0 && leadNode.phase !== "error") {
+        leadNode.phase = "waiting";
+      }
       const runningWorkers = workers.filter((w) => w.phase === "running").length;
       const waitingWorkers = workers.filter((w) => w.phase === "waiting").length;
       const needsWrapCount = workers.filter((w) => w.needsWrapUp).length;
@@ -2142,6 +2402,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           shortStatus: leadNode.shortStatus,
           cardSummary: leadNode.cardSummary,
           humanSummary: leadNode.humanSummary,
+          pendingQuestion: leadPendingQuestion,
+          pendingInteractions: leadPendingInteractions,
           sessionUrl: leadNode.sessionUrl,
           workerCount: workers.length,
           activeWorkerCount: activeWorkers,
@@ -2361,7 +2623,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const indexAtStart = indexGeneration;
       const [, sessionIndexMap] = await Promise.all([
         shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
-        fetchSessionIndexMap(forceRefresh)
+        fetchSessionIndexMap(forceRefresh),
+        ensureCompanionsWatch().catch(() => {
+        })
       ]);
       if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
       if (!shouldSyncHist && needsLivePoll) {
@@ -2575,14 +2839,21 @@ ${String(tasks[i] || "")}`.trim() : brief;
         latestOutputRaw: act?.latestAssistant || "",
         errorText: act?.latestError || (typeof digest?.error === "string" ? digest.error : "")
       };
+      const pendingQuestion = extractPendingQuestion(digest, liveSt);
+      const pendingInteractions = resolvePendingInteractionsForSession(scope.scopedId, {
+        role: digest?.title || "",
+        title: digest?.title || ""
+      });
       return {
         ok: true,
         payload: {
           sessionId: scope.scopedId,
-          phase,
+          phase: pendingInteractions.length > 0 && phase !== "error" ? "waiting" : phase,
           modelDisplay: formatModelDisplay(digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || ""),
           shortStatus: buildNodeShortStatus(pseudoNode, locale),
           humanSummary: buildNodeHumanSummary(pseudoNode, locale),
+          pendingQuestion,
+          pendingInteractions,
           relatedDocPath: act?.docPaths?.[0] || null,
           docPaths: act?.docPaths || [],
           rawLogs: act?.rawLogs || [],
@@ -2836,16 +3107,21 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const liveAction = phase === "running" ? liveTool?.inFlight ? liveTool.human.detail : isEn ? "Generating response\u2026" : "\u6B63\u5728\u751F\u6210\u56DE\u590D\u2026" : "";
       let contentStamp = 0;
       for (const ch of JSON.stringify(items)) contentStamp = contentStamp * 31 + ch.charCodeAt(0) | 0;
+      const pendingQuestion = extractPendingQuestion(digest, liveSt);
+      const pendingInteractions = resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
+      const effectivePhase = pendingInteractions.length > 0 && phase !== "error" ? "waiting" : phase;
       const feedSignature = [
         role,
         modelDisplay?.name,
         userRoundCount,
         sessionUrl,
-        phase,
+        effectivePhase,
         liveAction,
         items.length,
         contentStamp,
-        docPaths.join("|")
+        docPaths.join("|"),
+        pendingInteractions.map((x) => `${x.companionId}:${x.ref}`).join(","),
+        pendingQuestion
       ].join("::");
       const payload = {
         changed: true,
@@ -2856,7 +3132,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         title: rawTitle || role,
         role,
         kind: digest || idxMeta ? kind : "",
-        phase: liveSt || liveTool?.inFlight || digest || idxMeta ? phase : "",
+        phase: liveSt || liveTool?.inFlight || digest || idxMeta || pendingInteractions.length > 0 ? effectivePhase : "",
         roundCount: Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount),
         modelDisplay,
         startedAt,
@@ -2864,6 +3140,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         sessionUrl,
         docPaths,
         items,
+        pendingQuestion,
+        pendingInteractions,
         feedSignature,
         updatedAt: now
       };
@@ -3218,8 +3496,339 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
       };
     }
+    async function handleFlowInteractionDetail(args = {}) {
+      const isEn = String(args.locale || "").toLowerCase().startsWith("en");
+      const companionId = typeof args.companionId === "string" ? args.companionId.trim() : "";
+      const interactionRef = typeof args.interactionRef === "string" ? args.interactionRef.trim() : "";
+      if (!companionId || !interactionRef) {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "INVALID_PARAMS",
+            message: isEn ? "Missing interaction identifier." : "\u7F3A\u5C11\u5F85\u5904\u7406\u8BF7\u6C42\u6807\u8BC6\u3002"
+          }
+        };
+      }
+      const c = getCindy();
+      if (!c?.companions || typeof c.companions.interaction !== "function") {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "UNSUPPORTED_CAPABILITY",
+            message: isEn ? "This Cindy version does not support in-panel companion approvals yet." : "\u5F53\u524D Cindy \u7248\u672C\u6682\u4E0D\u652F\u6301\u5728\u4FA7\u680F\u8BFB\u53D6\u4F19\u4F34\u8BF7\u6C42\u8BE6\u60C5\u3002"
+          }
+        };
+      }
+      if (companionsState.denied) {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "PERMISSION_DENIED",
+            message: isEn ? "Companion permission was denied. Enable it in plugin details." : "\u672A\u6388\u4E88\u4F19\u4F34\u67E5\u770B\u6743\u9650\uFF0C\u53EF\u5728\u63D2\u4EF6\u8BE6\u60C5\u9875\u91CD\u65B0\u786E\u8BA4\u6388\u6743\u3002"
+          }
+        };
+      }
+      try {
+        const res = await c.companions.interaction({ companionId, interactionRef });
+        const raw = res?.interaction || null;
+        if (!raw || typeof raw !== "object") {
+          pruneCompanionInteraction(companionId, interactionRef);
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "TARGET_UNAVAILABLE",
+              cleared: true,
+              message: isEn ? "This request is no longer waiting." : "\u8BE5\u8BF7\u6C42\u5DF2\u88AB\u5904\u7406\u6216\u4E0D\u518D\u7B49\u5F85\u3002"
+            }
+          };
+        }
+        const kind = ["question", "permission", "plan", "other"].includes(raw.kind) ? raw.kind : "other";
+        const sanitized = {
+          companionId,
+          interactionRef,
+          kind,
+          title: typeof raw.title === "string" ? raw.title : null
+        };
+        if (kind === "question") {
+          sanitized.questions = Array.isArray(raw.questions) ? raw.questions.map((q) => ({
+            question: typeof q?.question === "string" ? q.question : "",
+            header: typeof q?.header === "string" ? q.header : "",
+            multiSelect: Boolean(q?.multiSelect),
+            options: Array.isArray(q?.options) ? q.options.filter((o) => o && typeof o.label === "string" && o.label.trim()).map((o) => ({
+              label: o.label,
+              description: typeof o.description === "string" ? o.description : ""
+            })) : []
+          })) : [];
+        } else if (kind === "permission") {
+          sanitized.action = typeof raw.action === "string" ? raw.action : "tool";
+          sanitized.tool = typeof raw.tool === "string" ? raw.tool : "";
+          sanitized.subject = typeof raw.subject === "string" ? raw.subject : "";
+          sanitized.preview = typeof raw.preview === "string" ? raw.preview.slice(0, 4e3) : "";
+          sanitized.allowHere = raw.allowHere === true;
+        } else if (kind === "plan") {
+          sanitized.plan = typeof raw.plan === "string" ? raw.plan.slice(0, 2e4) : "";
+          sanitized.truncated = Boolean(raw.truncated);
+          sanitized.allowHere = raw.allowHere === true;
+        }
+        return { ok: true, payload: { ok: true, interaction: sanitized } };
+      } catch (err) {
+        const code = parseCompanionErrorCode(err);
+        if (code === "PERMISSION_DENIED") {
+          companionsState.denied = true;
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "PERMISSION_DENIED",
+              message: isEn ? "Companion permission was denied. Enable it in plugin details." : "\u672A\u6388\u4E88\u4F19\u4F34\u67E5\u770B\u6743\u9650\uFF0C\u53EF\u5728\u63D2\u4EF6\u8BE6\u60C5\u9875\u91CD\u65B0\u786E\u8BA4\u6388\u6743\u3002"
+            }
+          };
+        }
+        if (code === "TARGET_UNAVAILABLE") {
+          pruneCompanionInteraction(companionId, interactionRef);
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "TARGET_UNAVAILABLE",
+              cleared: true,
+              message: isEn ? "This request was already handled or is no longer waiting." : "\u8BE5\u8BF7\u6C42\u5DF2\u88AB\u5904\u7406\u6216\u4E0D\u518D\u7B49\u5F85\u3002"
+            }
+          };
+        }
+        if (code === "HOST_NOT_READY") {
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "HOST_NOT_READY",
+              message: isEn ? "Cindy is still starting up. Please try again shortly." : "Cindy \u670D\u52A1\u6682\u672A\u5C31\u7EEA\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
+            }
+          };
+        }
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: code || "INVALID_PARAMS",
+            message: isEn ? "Unable to load request details." : "\u6682\u65F6\u672A\u80FD\u8BFB\u53D6\u8BE5\u5F85\u5904\u7406\u8BF7\u6C42\u7684\u8BE6\u60C5\u3002"
+          }
+        };
+      }
+    }
+    async function handleFlowInteractionAnswer(args = {}) {
+      const isEn = String(args.locale || "").toLowerCase().startsWith("en");
+      const companionId = typeof args.companionId === "string" ? args.companionId.trim() : "";
+      const interactionRef = typeof args.interactionRef === "string" ? args.interactionRef.trim() : "";
+      const openInCindy = Boolean(args.openInCindy);
+      const answer = args.answer && typeof args.answer === "object" ? args.answer : null;
+      if (!companionId || !interactionRef) {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "INVALID_PARAMS",
+            message: isEn ? "Missing interaction identifier." : "\u7F3A\u5C11\u5F85\u5904\u7406\u8BF7\u6C42\u6807\u8BC6\u3002"
+          }
+        };
+      }
+      const c = getCindy();
+      if (!c?.companions) {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "UNSUPPORTED_CAPABILITY",
+            message: isEn ? "This Cindy version does not support companion approvals." : "\u5F53\u524D Cindy \u7248\u672C\u6682\u4E0D\u652F\u6301\u4F19\u4F34\u539F\u4F4D\u5BA1\u6279\u3002"
+          }
+        };
+      }
+      if (companionsState.denied) {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "PERMISSION_DENIED",
+            message: isEn ? "Companion permission was denied. Enable it in plugin details." : "\u672A\u6388\u4E88\u4F19\u4F34\u67E5\u770B\u6216\u4F5C\u7B54\u6743\u9650\uFF0C\u53EF\u5728\u63D2\u4EF6\u8BE6\u60C5\u9875\u91CD\u65B0\u6388\u6743\u3002"
+          }
+        };
+      }
+      if (openInCindy || answer?.kind === "other") {
+        if (typeof c.companions.open !== "function") {
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "UNSUPPORTED_CAPABILITY",
+              message: isEn ? "Unable to open companion task in Cindy." : "\u5F53\u524D\u7248\u672C\u65E0\u6CD5\u76F4\u63A5\u62C9\u8D77\u4F19\u4F34\u4EFB\u52A1\u7A97\u53E3\u3002"
+            }
+          };
+        }
+        try {
+          const openRes = await c.companions.open({ companionId, interactionRef });
+          return {
+            ok: true,
+            payload: {
+              ok: true,
+              opened: openRes?.opened !== false,
+              method: "companions.open",
+              message: isEn ? "Opened in Cindy." : "\u5DF2\u5728 Cindy \u4E3B\u7A97\u53E3\u6253\u5F00\u8BE5\u8BF7\u6C42\u3002"
+            }
+          };
+        } catch (err) {
+          const code = parseCompanionErrorCode(err);
+          if (code === "PERMISSION_DENIED") companionsState.denied = true;
+          if (code === "TARGET_UNAVAILABLE") pruneCompanionInteraction(companionId, interactionRef);
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: code || "TARGET_UNAVAILABLE",
+              cleared: code === "TARGET_UNAVAILABLE",
+              message: code === "TARGET_UNAVAILABLE" ? isEn ? "This request was already handled." : "\u8BE5\u8BF7\u6C42\u5DF2\u88AB\u5904\u7406\u6216\u4E0D\u518D\u7B49\u5F85\u3002" : isEn ? "Unable to open in Cindy right now." : "\u6682\u65F6\u65E0\u6CD5\u5728\u4E3B\u7A97\u53E3\u6253\u5F00\u8BE5\u8BF7\u6C42\u3002"
+            }
+          };
+        }
+      }
+      if (typeof c.companions.answer !== "function") {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "UNSUPPORTED_CAPABILITY",
+            message: isEn ? "In-panel answers are not supported on this Cindy version." : "\u5F53\u524D Cindy \u7248\u672C\u6682\u4E0D\u652F\u6301\u5728\u4FA7\u680F\u63D0\u4EA4\u56DE\u7B54\u3002"
+          }
+        };
+      }
+      let cleanAnswer = null;
+      if (answer?.kind === "question" && Array.isArray(answer.answers) && answer.answers.length > 0) {
+        const normalizedAnswers = answer.answers.map((item) => {
+          const choices = Array.isArray(item?.choices) ? item.choices.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : [];
+          const text = typeof item?.text === "string" ? item.text.trim() : "";
+          return text ? { choices, text } : { choices };
+        });
+        if (normalizedAnswers.some((a) => a.choices.length === 0 && !a.text)) {
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "INVALID_PARAMS",
+              message: isEn ? "Please answer every question before submitting." : "\u8BF7\u5148\u5B8C\u6210\u6BCF\u4E00\u9053\u9898\u7684\u9009\u62E9\u6216\u586B\u5199\u518D\u63D0\u4EA4\u3002"
+            }
+          };
+        }
+        cleanAnswer = { kind: "question", answers: normalizedAnswers };
+      } else if (answer?.kind === "permission" && (answer.decision === "allow" || answer.decision === "deny")) {
+        cleanAnswer = { kind: "permission", decision: answer.decision };
+      } else if (answer?.kind === "plan" && (answer.decision === "allow" || answer.decision === "deny")) {
+        const fb = typeof answer.feedback === "string" ? answer.feedback.trim() : "";
+        cleanAnswer = answer.decision === "deny" && fb ? { kind: "plan", decision: "deny", feedback: fb } : { kind: "plan", decision: answer.decision };
+      } else {
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: "INVALID_PARAMS",
+            message: isEn ? "Invalid answer payload." : "\u63D0\u4EA4\u7684\u5BA1\u6279\u6216\u56DE\u7B54\u53C2\u6570\u65E0\u6548\u3002"
+          }
+        };
+      }
+      try {
+        const res = await c.companions.answer({ companionId, interactionRef, answer: cleanAnswer });
+        if (res?.answered === true) {
+          pruneCompanionInteraction(companionId, interactionRef);
+          void refreshCompanions(true);
+          return {
+            ok: true,
+            payload: {
+              ok: true,
+              answered: true,
+              message: isEn ? "Submitted." : cleanAnswer.decision === "deny" ? "\u5DF2\u62D2\u7EDD\u5E76\u540C\u6B65\u7ED9\u4F19\u4F34" : "\u5DF2\u63D0\u4EA4\u5904\u7406\u7ED3\u679C"
+            }
+          };
+        }
+        return {
+          ok: true,
+          payload: {
+            ok: true,
+            answered: false,
+            cancelled: true,
+            message: isEn ? "Cancelled." : "\u5DF2\u53D6\u6D88\u786E\u8BA4"
+          }
+        };
+      } catch (err) {
+        const code = parseCompanionErrorCode(err);
+        if (code === "ALLOW_IN_CINDY") {
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "ALLOW_IN_CINDY",
+              allowInCindy: true,
+              message: isEn ? "This request must be allowed in Cindy." : "\u8BE5\u8BF7\u6C42\u5185\u5BB9\u8F83\u957F\u6216\u6D89\u53CA\u5199\u6587\u4EF6\uFF0C\u8BF7\u6539\u7528\u300C\u53BB Cindy \u91CC\u5141\u8BB8\u300D\u3002"
+            }
+          };
+        }
+        if (code === "TASK_BUSY") {
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "TASK_BUSY",
+              message: isEn ? "Another confirmation dialog is open. Finish it first." : "\u5F53\u524D\u5DF2\u6709\u53E6\u4E00\u6761\u786E\u8BA4\u6846\u6B63\u5728\u7B49\u5F85\u5904\u7406\uFF0C\u8BF7\u5148\u5B8C\u6210\u540E\u518D\u8BD5\u3002"
+            }
+          };
+        }
+        if (code === "TARGET_UNAVAILABLE") {
+          pruneCompanionInteraction(companionId, interactionRef);
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "TARGET_UNAVAILABLE",
+              cleared: true,
+              message: isEn ? "This request was already handled or is no longer waiting." : "\u8BE5\u8BF7\u6C42\u5DF2\u88AB\u5904\u7406\u6216\u4E0D\u518D\u7B49\u5F85\u3002"
+            }
+          };
+        }
+        if (code === "PERMISSION_DENIED") {
+          companionsState.denied = true;
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "PERMISSION_DENIED",
+              message: isEn ? "Companion permission was denied. Re-enable it in plugin details." : "\u672A\u83B7\u5F97\u4F19\u4F34\u67E5\u770B\u6216\u4F5C\u7B54\u6743\u9650\uFF0C\u53EF\u5728\u63D2\u4EF6\u8BE6\u60C5\u9875\u91CD\u65B0\u6388\u6743\u3002"
+            }
+          };
+        }
+        if (code === "HOST_NOT_READY") {
+          return {
+            ok: true,
+            payload: {
+              ok: false,
+              errorCode: "HOST_NOT_READY",
+              message: isEn ? "Cindy host is not ready yet. Please try again shortly." : "Cindy \u670D\u52A1\u6682\u672A\u5C31\u7EEA\uFF0C\u8BF7\u7A0D\u540E\u518D\u8BD5\u3002"
+            }
+          };
+        }
+        return {
+          ok: true,
+          payload: {
+            ok: false,
+            errorCode: code || "INVALID_PARAMS",
+            message: isEn ? "Submission failed. Please check your answer and retry." : "\u63D0\u4EA4\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u5185\u5BB9\u540E\u91CD\u8BD5\u3002"
+          }
+        };
+      }
+    }
     return {
       handleHostEvent,
+      handleCompanionsChanged,
       patchKv,
       updateForegroundSession,
       getForegroundSession,
@@ -3227,6 +3836,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
       handleFlowWorkerDetail,
       handleFlowNodeFeed,
       handleFlowOpenSession,
+      handleFlowInteractionDetail,
+      handleFlowInteractionAnswer,
       handleFlowSessions,
       handleFlowTeamOptions,
       handleFlowSavePresets,
@@ -4492,12 +5103,14 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         );
         return;
       }
-      if (tool === "flow_snapshot" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
+      if (tool === "flow_snapshot" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
         let res;
         if (tool === "flow_snapshot") res = await flowEngine.handleFlowSnapshot(args);
         else if (tool === "flow_worker_detail") res = await flowEngine.handleFlowWorkerDetail(args);
         else if (tool === "flow_open_session") res = await flowEngine.handleFlowOpenSession(args);
         else if (tool === "flow_node_feed") res = await flowEngine.handleFlowNodeFeed(args);
+        else if (tool === "flow_interaction_detail") res = await flowEngine.handleFlowInteractionDetail(args);
+        else if (tool === "flow_interaction_answer") res = await flowEngine.handleFlowInteractionAnswer(args);
         else if (tool === "flow_sessions") res = await flowEngine.handleFlowSessions(args);
         else if (tool === "flow_team_options") res = await flowEngine.handleFlowTeamOptions(args);
         else if (tool === "flow_save_presets") res = await flowEngine.handleFlowSavePresets(args);
@@ -4611,6 +5224,10 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
     if (msg?.type === "ui-consumers" && Array.isArray(msg.consumers)) {
       titlebarConsumerRevision++;
       syncTitlebarVisibility(msg.consumers);
+      return;
+    }
+    if (msg?.type === "companions-changed") {
+      flowEngine.handleCompanionsChanged(msg);
       return;
     }
     if (msg?.type === "event" && msg?.name === "open-file") {

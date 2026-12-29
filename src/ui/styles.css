@@ -2246,6 +2246,7 @@ textarea.sel-note-textarea {
   flex-direction: column;
   align-items: center;
   gap: 36px;
+  overflow: visible;
 }
 
 .wf-card-row {
@@ -2253,10 +2254,11 @@ textarea.sel-note-textarea {
   display: flex;
   justify-content: center;
   align-items: stretch;
-  gap: 12px;
+  gap: 14px;
+  overflow: visible;
 }
 .flow-canvas-shell.is-wide .wf-card-row {
-  gap: 14px;
+  gap: 16px;
 }
 
 /* Precision Port Dots */
@@ -2290,6 +2292,7 @@ textarea.sel-note-textarea {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  overflow: visible;
   transition: border-color 0.14s, box-shadow 0.14s;
 }
 .wf-lead-card:hover {
@@ -2363,6 +2366,7 @@ textarea.sel-note-textarea {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  overflow: visible;
   transition: border-color 0.14s, box-shadow 0.14s, transform 0.14s;
 }
 .flow-canvas-shell.is-narrow .wf-card {
@@ -2396,8 +2400,308 @@ textarea.sel-note-textarea {
   pointer-events: none;
 }
 .wf-card.state-waiting {
-  border-color: rgba(217, 119, 6, 0.34);
+  border-color: rgba(217, 119, 6, 0.42);
   box-shadow: inset 0 2px 0 var(--flow-warn-stroke), var(--wf-card-shadow);
+}
+.wf-card.has-approval-seal .wf-card-head,
+.wf-lead-card.has-approval-seal .wf-lead-top {
+  padding-right: 16px;
+}
+
+/* Circular Embossed Corner Seal for Pending Approval / Waiting Nodes */
+@keyframes wfSealBreathe {
+  0%, 100% {
+    box-shadow: 0 3px 10px rgba(234, 88, 12, 0.34), 0 0 0 0 rgba(245, 158, 11, 0.32);
+  }
+  50% {
+    box-shadow: 0 4px 13px rgba(234, 88, 12, 0.42), 0 0 0 4px rgba(245, 158, 11, 0.08);
+  }
+}
+.wf-approve-seal {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  z-index: 9;
+  width: 27px;
+  height: 27px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid var(--paper-bg);
+  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+  color: #ffffff;
+  font: 700 12px/1 var(--font-sans);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(234, 88, 12, 0.34);
+  animation: wfSealBreathe 2.6s ease-in-out infinite;
+  transition: transform 0.14s ease, filter 0.14s ease;
+}
+.wf-approve-seal:hover {
+  transform: scale(1.09);
+  filter: brightness(1.06);
+}
+.wf-approve-seal:active {
+  transform: scale(0.96);
+}
+.wf-approve-seal-label {
+  display: block;
+  line-height: 1;
+  transform: translateY(-0.5px);
+  text-shadow: 0 1px 1px rgba(124, 45, 18, 0.28);
+}
+
+/* In-Place Approval & Q&A Card (Drawer & Live Modal) */
+.wf-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.09) 0%, rgba(245, 158, 11, 0.03) 100%);
+}
+.wf-approval-card.is-in-modal {
+  margin: 0 12px 8px;
+  max-height: 44%;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.wf-approval-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.wf-approval-badge {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+  color: #ffffff;
+  font: 700 11px/1 var(--font-sans);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.wf-approval-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-0);
+}
+.wf-approval-kind-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([style*="color-scheme: light"]) .wf-approval-kind-chip { color: #fbbf24; }
+}
+:root[style*="color-scheme: dark"] .wf-approval-kind-chip { color: #fbbf24; }
+.wf-approval-pager {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 4px;
+}
+.wf-approval-page-btn {
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: var(--paper-bg);
+  color: var(--text-1);
+  font: 600 10.5px/1 var(--font-sans);
+  cursor: pointer;
+}
+.wf-approval-page-btn.active {
+  background: #ea580c;
+  border-color: #ea580c;
+  color: #ffffff;
+}
+.wf-approval-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wf-approval-action-chip {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--paper-bg);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+.wf-approval-subject {
+  font-size: 11.5px;
+  color: var(--text-1);
+  word-break: break-word;
+}
+.wf-approval-preview {
+  margin: 0;
+  padding: 8px 9px;
+  max-height: 120px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--paper-bg);
+  color: var(--text-0);
+  font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.wf-approval-plan-box {
+  padding: 8px 10px;
+  max-height: 140px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--paper-bg);
+  color: var(--text-0);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.wf-approval-plan-box p { margin: 0 0 5px; }
+.wf-approval-plan-box p:last-child { margin-bottom: 0; }
+.wf-approval-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-1);
+}
+.wf-approval-hint {
+  font-size: 11px;
+  color: var(--text-2);
+}
+.wf-approval-loading {
+  font-size: 12px;
+  color: var(--text-2);
+  padding: 4px 0;
+}
+.wf-approval-error,
+.wf-approval-inline-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #be123c;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([style*="color-scheme: light"]) .wf-approval-error,
+  :root:not([style*="color-scheme: light"]) .wf-approval-inline-err { color: #fda4af; }
+}
+:root[style*="color-scheme: dark"] .wf-approval-error,
+:root[style*="color-scheme: dark"] .wf-approval-inline-err { color: #fda4af; }
+.wf-approval-mini-btn {
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--paper-bg);
+  color: var(--text-0);
+  font: 600 11px/1.2 var(--font-sans);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.wf-approval-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wf-approval-q-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wf-approval-q-header {
+  font-size: 11px;
+  font-weight: 700;
+  color: #b45309;
+  letter-spacing: 0.01em;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([style*="color-scheme: light"]) .wf-approval-q-header { color: #fbbf24; }
+}
+:root[style*="color-scheme: dark"] .wf-approval-q-header { color: #fbbf24; }
+.wf-approval-q-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text-0);
+}
+.wf-approval-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wf-approval-opt {
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--paper-bg);
+  color: var(--text-0);
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  transition: border-color 0.12s, background 0.12s;
+}
+.wf-approval-opt:hover:not(:disabled) {
+  border-color: rgba(234, 88, 12, 0.55);
+}
+.wf-approval-opt.is-picked {
+  border-color: #ea580c;
+  background: rgba(245, 158, 11, 0.12);
+}
+.wf-approval-opt-mark {
+  color: #ea580c;
+  font-size: 12px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+.wf-approval-opt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.wf-approval-opt-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-0);
+}
+.wf-approval-opt-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-2);
+}
+.wf-approval-input {
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--paper-bg);
+  color: var(--text-0);
+  font: 12px/1.4 var(--font-sans);
+  outline: none;
+}
+.wf-approval-input:focus {
+  border-color: #ea580c;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.18);
+}
+.wf-approval-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
 }
 .wf-card.state-error {
   border-color: rgba(225, 29, 72, 0.30);

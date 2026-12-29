@@ -140,7 +140,7 @@ function verifyManifestContract() {
     }
   }
   const uiTools = manifest?.mcpApps?.ui?.tools || {};
-  for (const toolName of ['flow_snapshot', 'flow_worker_detail', 'flow_node_feed', 'flow_sessions', 'flow_team_options', 'flow_save_presets', 'flow_launch_team', 'flow_pick_model']) {
+  for (const toolName of ['flow_snapshot', 'flow_worker_detail', 'flow_open_session', 'flow_node_feed', 'flow_sessions', 'flow_team_options', 'flow_save_presets', 'flow_launch_team', 'flow_pick_model', 'flow_interaction_detail', 'flow_interaction_answer']) {
     const vis = uiTools[toolName]?.visibility;
     if (!Array.isArray(vis) || vis.length !== 1 || vis[0] !== 'app') {
       throw new Error(`[manifest guard] Workflow tool "${toolName}" must be app-only (visibility: ["app"]).`);

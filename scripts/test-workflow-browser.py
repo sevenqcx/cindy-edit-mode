@@ -20,6 +20,15 @@ export class App {
     calls.push(name);
     if(window.bridge && (name.startsWith('flow_') || a.payload?.foregroundOnly)) return bridge(name,a);
     if(name==='flow_open_session')return window.nav(a);
+    if(name==='flow_interaction_detail'){
+      if(a.interactionRef==='ref-q1') return {structuredContent:{ok:true,interaction:{companionId:a.companionId,interactionRef:a.interactionRef,kind:'question',questions:[{header:'开场版本',question:'两版片头已备好，选定哪一版？',multiSelect:false,options:[{label:'方案A · 慢摇开场',description:'铺垫情绪，节奏沉稳'},{label:'方案B · 悬念切入',description:'前 3 秒抓人'}]}]}}};
+      if(a.interactionRef==='ref-perm1') return {structuredContent:{ok:true,interaction:{companionId:a.companionId,interactionRef:a.interactionRef,kind:'permission',action:'command',tool:'run_command',subject:'渲染终版样片',preview:'ffmpeg -i cut.mp4 -c:v libx265 out.mp4',allowHere:true}}};
+      return {structuredContent:{ok:false,errorCode:'TARGET_UNAVAILABLE',cleared:true}};
+    }
+    if(name==='flow_interaction_answer'){
+      window.answeredList=(window.answeredList||[]).concat([a]);
+      return {structuredContent:{ok:true,answered:true,message:'已提交处理结果'}};
+    }
     if(name==='flow_node_feed'){
       if(a.cursor) return {structuredContent:{sessionId:a.sessionId,items:[{id:'old-page',kind:'assistant',text:'前一轮核对记录'}]}};
 
@@ -41,7 +50,7 @@ demo = """
   const make=(id,role,phase,n,cardSummary)=>({id,role,sessionId:id,sessionUrl:'cindy://session/'+id,kind:'worker',stage:1,
      roundCount:n,phase,cardSummary,relatedDocPath:'分镜核对.md',startedAt:Date.now()-127000,lastActivityAt:Date.now()-25000});
   const workers=[make('a','分镜核对','running',3,'逐场核对镜号与旁白，整理第三场的修订记录。'),
-    make('b','画面审阅','waiting',2,'两版片头已备好，等你选定开场。'),
+    {...make('b','画面审阅','waiting',2,'两版片头已备好，等你选定开场。'),pendingInteractions:[{companionId:'comp-1',ref:'ref-q1',kind:'question',title:'选定片头版本'}]},
     {...make('c','资料整理','done',1,'采访记录已按场次整理，等候归档。'),kind:'ticket',needsWrapUp:true},
     make('d','字幕校对','done',3,'已核对人名、地名和字幕时间。'),
     make('e','声音整理','error',2,'缺少一段现场录音，需补充原文件。'),
@@ -82,6 +91,21 @@ with sync_playwright() as pw:
         f.evaluate(demo)
         assert f.locator('.wf-card .wf-meta-pill').all_inner_texts()==['第 3 轮','第 2 轮','第 1 轮']*2
         assert f.locator('.wf-card .wf-doc-link-btn').count()==0
+        assert f.locator('[data-node-id="b"] .wf-approve-seal').count()==1
+        assert f.locator('[data-node-id="b"] .wf-card-head .wf-state-pill').count()==0
+    # Verify circular corner seal click opens drawer with in-place Q&A approval card & submits cleanly
+    b.locator('[data-node-id="b"] .wf-approve-seal').click()
+    b.wait_for_selector('.flow-drawer .wf-approval-card .wf-approval-opt')
+    b.locator('.flow-drawer .wf-approval-opt').first.click()
+    b.locator('.flow-drawer [data-flow-action="interaction-submit-question"]').click()
+    b.wait_for_function("window.answeredList && window.answeredList.length === 1")
+    assert b.locator('[data-node-id="b"] .wf-approve-seal').count()==0
+    b.locator('.flow-drawer [data-flow-action="close-drawer"]').click()
+    # Verify double-click live modal also renders in-place approval card for waiting companion node
+    c.locator('[data-node-id="b"]').dblclick()
+    c.wait_for_selector('.wf-feed-modal .wf-approval-card.is-in-modal .wf-approval-opt')
+    c.locator('[data-flow-action="close-feed"]').click()
+    b.evaluate(demo)
     # Route navigation through the built main.js. Stub only its public Cindy host.
     for f in (a,b):
         f.evaluate("""() => {

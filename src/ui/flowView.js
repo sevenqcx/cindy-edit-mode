@@ -74,6 +74,38 @@ const FLOW_TEXT = {
     older: '查看更早的对话',
     linkSent: '已请求打开会话，若未切换，可在此查看对话记录。',
     jumpFailed: '未能打开该会话，请在主会话的协同页查看。',
+    approveSealText: '批',
+    approveSealTip: '待你拍板，点击原地审批或回答',
+    approvalHeading: '等你拍板',
+    approvalLoading: '正在读取待确认详情…',
+    approvalRetry: '重试读取',
+    approvalAllowBtn: '允许',
+    approvalDenyBtn: '拒绝',
+    approvalAllowInCindyBtn: '去 Cindy 里允许',
+    approvalPlanApproveBtn: '批准计划',
+    approvalPlanDenyBtn: '提意见拒绝',
+    approvalPlanInCindyBtn: '去 Cindy 里批准',
+    approvalPlanFeedbackPh: '填写修改意见（拒绝时附带，可选）…',
+    approvalPlanTruncated: '计划较长已节选展示，如需全文可前往 Cindy 查看。',
+    approvalSubmitAnswerBtn: '提交回答',
+    approvalQuestionCustomPh: '自定义补充回答（可选）…',
+    approvalQuestionNeedAll: '请先为每一道题选择选项或填写回答',
+    approvalOpenCindyBtn: '去 Cindy 处理',
+    approvalOtherFallback: '该操作需要在 Cindy 主窗口确认处理',
+    approvalWaitingMainTitle: '等待你在主窗口拍板',
+    approvalWaitingMainBtn: '去主窗口审批',
+    approvalKindPermission: '工具确认',
+    approvalKindPlan: '计划审阅',
+    approvalKindQuestion: '待回答',
+    approvalKindOther: '主窗口确认',
+    approvalActionLabels: {
+      command: '执行命令',
+      'file-read': '读取文件',
+      'file-write': '修改文件',
+      browser: '浏览器操作',
+      plugin: '插件工具',
+      tool: '工具调用',
+    },
     btnOpenDoc: '看文档',
     btnAddMember: '+ 添加成员',
     rawLogsOpen: '收起底层日志 ▾',
@@ -171,6 +203,38 @@ const FLOW_TEXT = {
     older: 'Show earlier messages',
     linkSent: 'Requested navigation. If the chat does not open, read its history here.',
     jumpFailed: 'Could not open this chat. Check the team in the main conversation.',
+    approveSealText: '!',
+    approveSealTip: 'Action needed — click to review or answer here',
+    approvalHeading: 'Action Needed',
+    approvalLoading: 'Loading request details…',
+    approvalRetry: 'Retry',
+    approvalAllowBtn: 'Allow',
+    approvalDenyBtn: 'Deny',
+    approvalAllowInCindyBtn: 'Allow in Cindy',
+    approvalPlanApproveBtn: 'Approve Plan',
+    approvalPlanDenyBtn: 'Request Changes',
+    approvalPlanInCindyBtn: 'Approve in Cindy',
+    approvalPlanFeedbackPh: 'Optional feedback when declining…',
+    approvalPlanTruncated: 'Plan preview truncated. Open in Cindy for the full text.',
+    approvalSubmitAnswerBtn: 'Submit Answer',
+    approvalQuestionCustomPh: 'Optional custom reply…',
+    approvalQuestionNeedAll: 'Please answer every question before submitting.',
+    approvalOpenCindyBtn: 'Handle in Cindy',
+    approvalOtherFallback: 'This confirmation must be handled in Cindy.',
+    approvalWaitingMainTitle: 'Waiting for your decision in main chat',
+    approvalWaitingMainBtn: 'Review in Main Chat',
+    approvalKindPermission: 'Tool Approval',
+    approvalKindPlan: 'Plan Review',
+    approvalKindQuestion: 'Question',
+    approvalKindOther: 'Host Confirm',
+    approvalActionLabels: {
+      command: 'Run Command',
+      'file-read': 'Read File',
+      'file-write': 'Write File',
+      browser: 'Browser Action',
+      plugin: 'Plugin Tool',
+      tool: 'Tool Call',
+    },
     btnOpenDoc: 'Open Doc',
     btnAddMember: '+ Add Member',
     rawLogsOpen: 'Hide raw logs ▾',
@@ -512,6 +576,9 @@ export function createFlowViewController({
     feedFirstScrollPending: false,
     pendingRefresh: false,
     pendingForce: false,
+    interactionDetails: new Map(), // `${companionId}:${ref}` -> { loading, detail, error, errorCode }
+    interactionDrafts: new Map(),  // `${companionId}:${ref}` -> { choicesByQ, textByQ, planFeedback, submitting, allowInCindy, inlineError }
+    interactionActiveIdx: new Map(), // nodeIdOrSessionId -> number
   };
   let snapshotReqGen = 0;
   let feedGeneration = 0;
@@ -659,12 +726,317 @@ export function createFlowViewController({
     return txt.statusIdle;
   }
 
+  function interactionKey(companionId, ref) {
+    return `${companionId || ''}::${ref || ''}`;
+  }
+
+  function getInteractionDraft(key) {
+    let draft = state.interactionDrafts.get(key);
+    if (!draft) {
+      draft = {
+        choicesByQ: new Map(),
+        textByQ: new Map(),
+        planFeedback: '',
+        submitting: false,
+        allowInCindy: false,
+        inlineError: '',
+      };
+      state.interactionDrafts.set(key, draft);
+    }
+    return draft;
+  }
+
+  function getPendingInteractionsFor(node, extraSource = null) {
+    const fromExtra = Array.isArray(extraSource?.pendingInteractions) ? extraSource.pendingInteractions : [];
+    const fromNode = Array.isArray(node?.pendingInteractions) ? node.pendingInteractions : [];
+    const merged = fromExtra.length > 0 ? fromExtra : fromNode;
+    return merged.filter((it) => it && it.companionId && it.ref);
+  }
+
+  function removeInteractionLocally(companionId, interactionRef) {
+    const key = interactionKey(companionId, interactionRef);
+    state.interactionDetails.delete(key);
+    state.interactionDrafts.delete(key);
+    const pruneArr = (arr) => (Array.isArray(arr) ? arr.filter((x) => !(x.companionId === companionId && x.ref === interactionRef)) : arr);
+    if (state.snapshot) {
+      if (state.snapshot.lead) {
+        const nextLeadInts = pruneArr(state.snapshot.lead.pendingInteractions);
+        state.snapshot.lead = { ...state.snapshot.lead, pendingInteractions: nextLeadInts };
+      }
+      if (Array.isArray(state.snapshot.workers)) {
+        state.snapshot.workers = state.snapshot.workers.map((w) => {
+          const nextInts = pruneArr(w.pendingInteractions);
+          if (Array.isArray(w.pendingInteractions) && nextInts.length !== w.pendingInteractions.length) {
+            return {
+              ...w,
+              pendingInteractions: nextInts,
+              phase: nextInts.length === 0 && w.phase === 'waiting' ? 'running' : w.phase,
+            };
+          }
+          return w;
+        });
+      }
+    }
+    if (state.selectedDetail && Array.isArray(state.selectedDetail.pendingInteractions)) {
+      state.selectedDetail = {
+        ...state.selectedDetail,
+        pendingInteractions: pruneArr(state.selectedDetail.pendingInteractions),
+      };
+    }
+    if (state.feedData && Array.isArray(state.feedData.pendingInteractions)) {
+      const nextFeedInts = pruneArr(state.feedData.pendingInteractions);
+      state.feedData = {
+        ...state.feedData,
+        pendingInteractions: nextFeedInts,
+        phase: nextFeedInts.length === 0 && state.feedData.phase === 'waiting' ? 'running' : state.feedData.phase,
+      };
+    }
+  }
+
+  async function loadInteractionDetail(item, force = false) {
+    const companionId = item?.companionId || '';
+    const ref = item?.ref || item?.interactionRef || '';
+    if (!companionId || !ref) return;
+    const key = interactionKey(companionId, ref);
+    const existing = state.interactionDetails.get(key);
+    if (!force && existing && (existing.loading || existing.detail || existing.errorCode === 'PERMISSION_DENIED')) {
+      return;
+    }
+    if (item.kind === 'other' && !force) {
+      state.interactionDetails.set(key, {
+        loading: false,
+        detail: { companionId, interactionRef: ref, kind: 'other', title: item.title || null },
+        error: '',
+        errorCode: '',
+      });
+      render();
+      return;
+    }
+    state.interactionDetails.set(key, { loading: true, detail: existing?.detail || null, error: '', errorCode: '' });
+    render();
+    try {
+      const res = await callTool('flow_interaction_detail', {
+        companionId,
+        interactionRef: ref,
+        locale: typeof getLocale === 'function' ? getLocale() : 'zh-CN',
+      });
+      if (res?.ok && res.interaction) {
+        state.interactionDetails.set(key, { loading: false, detail: res.interaction, error: '', errorCode: '' });
+      } else if (res?.errorCode === 'TARGET_UNAVAILABLE' || res?.cleared) {
+        removeInteractionLocally(companionId, ref);
+        onToast(res.message || tr().approvalOtherFallback);
+        void refreshSnapshot(true);
+      } else {
+        state.interactionDetails.set(key, {
+          loading: false,
+          detail: null,
+          error: res?.message || tr().approvalOtherFallback,
+          errorCode: res?.errorCode || 'ERROR',
+        });
+      }
+    } catch (err) {
+      state.interactionDetails.set(key, {
+        loading: false,
+        detail: null,
+        error: err instanceof Error ? err.message : tr().approvalOtherFallback,
+        errorCode: 'ERROR',
+      });
+    }
+    render();
+  }
+
+  function ensureNodeInteractionsLoaded(node, extraSource = null) {
+    const items = getPendingInteractionsFor(node, extraSource);
+    if (items.length === 0) return;
+    const ownerKey = node?.id || node?.sessionId || extraSource?.sessionId || 'active';
+    const rawIdx = Number(state.interactionActiveIdx.get(ownerKey) || 0);
+    const idx = Math.min(Math.max(0, rawIdx), items.length - 1);
+    void loadInteractionDetail(items[idx], false);
+  }
+
+  function renderApprovalBlock(node, { inModal = false, extraSource = null, sessionUrl = '' } = {}) {
+    const txt = tr();
+    const items = getPendingInteractionsFor(node, extraSource);
+    const vState = node ? getCalmVisualState(node) : 'idle';
+    const isWaiting = vState === 'waiting' || extraSource?.phase === 'waiting';
+
+    if (items.length === 0) {
+      if (!isWaiting) return '';
+      const qText = extraSource?.pendingQuestion || node?.pendingQuestion || node?.cardSummary || node?.humanSummary || '';
+      const targetUrl = sessionUrl || node?.sessionUrl || '';
+      return `
+        <div class="wf-approval-card is-waiting-fallback ${inModal ? 'is-in-modal' : ''}" data-flow-stop="1">
+          <div class="wf-approval-head">
+            <span class="wf-approval-badge">${esc(txt.approveSealText)}</span>
+            <span class="wf-approval-title">${esc(txt.approvalWaitingMainTitle)}</span>
+          </div>
+          ${qText ? `<div class="wf-approval-desc">${esc(qText)}</div>` : ''}
+          ${targetUrl && !workerHere(node) ? `
+            <div class="wf-approval-actions">
+              <button type="button" class="flow-act-btn primary warn-act" ${jumpAttrs(node, targetUrl)}>
+                <span>${esc(txt.approvalWaitingMainBtn)}</span>
+                ${uiIcon('arrow', 12)}
+              </button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    const ownerKey = node?.id || node?.sessionId || extraSource?.sessionId || 'active';
+    const rawIdx = Number(state.interactionActiveIdx.get(ownerKey) || 0);
+    const activeIdx = Math.min(Math.max(0, rawIdx), items.length - 1);
+    const activeItem = items[activeIdx];
+    const key = interactionKey(activeItem.companionId, activeItem.ref);
+    const entry = state.interactionDetails.get(key) || { loading: true, detail: null, error: '', errorCode: '' };
+    const draft = getInteractionDraft(key);
+    const detail = entry.detail;
+    const kind = detail?.kind || activeItem.kind || 'other';
+    const kindTag = kind === 'permission'
+      ? txt.approvalKindPermission
+      : (kind === 'plan' ? txt.approvalKindPlan : (kind === 'question' ? txt.approvalKindQuestion : txt.approvalKindOther));
+
+    let bodyHtml = '';
+    if (entry.loading && !detail) {
+      bodyHtml = `<div class="wf-approval-loading">${esc(txt.approvalLoading)}</div>`;
+    } else if (entry.error && !detail) {
+      bodyHtml = `
+        <div class="wf-approval-error">
+          <span>${esc(entry.error)}</span>
+          ${entry.errorCode !== 'PERMISSION_DENIED' ? `
+            <button type="button" class="wf-approval-mini-btn" data-flow-action="interaction-retry" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}">${esc(txt.approvalRetry)}</button>
+          ` : ''}
+        </div>
+      `;
+    } else if (kind === 'permission') {
+      const actionLabel = txt.approvalActionLabels?.[detail?.action] || txt.approvalActionLabels?.tool || '工具调用';
+      const allowHere = detail?.allowHere === true && !draft.allowInCindy;
+      const metaLine = [detail?.tool, detail?.subject].filter(Boolean).join(' · ');
+      bodyHtml = `
+        <div class="wf-approval-meta-row">
+          <span class="wf-approval-action-chip">${esc(actionLabel)}</span>
+          ${metaLine ? `<span class="wf-approval-subject">${esc(metaLine)}</span>` : ''}
+        </div>
+        ${detail?.preview ? `<pre class="wf-approval-preview">${esc(detail.preview)}</pre>` : ''}
+        ${draft.inlineError ? `<div class="wf-approval-inline-err">${esc(draft.inlineError)}</div>` : ''}
+        <div class="wf-approval-actions">
+          ${allowHere ? `
+            <button type="button" class="flow-act-btn primary warn-act" data-flow-action="interaction-allow" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" data-interaction-kind="permission" ${draft.submitting ? 'disabled' : ''}>
+              <span>${esc(draft.submitting ? txt.submitting : txt.approvalAllowBtn)}</span>
+            </button>
+          ` : `
+            <button type="button" class="flow-act-btn primary warn-act" data-flow-action="interaction-open-cindy" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" ${draft.submitting ? 'disabled' : ''}>
+              <span>${esc(txt.approvalAllowInCindyBtn)}</span>
+              ${uiIcon('arrow', 12)}
+            </button>
+          `}
+          <button type="button" class="flow-act-btn" data-flow-action="interaction-deny" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" data-interaction-kind="permission" ${draft.submitting ? 'disabled' : ''}>
+            <span>${esc(txt.approvalDenyBtn)}</span>
+          </button>
+        </div>
+      `;
+    } else if (kind === 'plan') {
+      const allowHere = detail?.allowHere === true && !draft.allowInCindy;
+      bodyHtml = `
+        ${detail?.plan ? `<div class="wf-approval-plan-box">${renderLightMarkdown(detail.plan)}</div>` : ''}
+        ${detail?.truncated ? `<div class="wf-approval-hint">${esc(txt.approvalPlanTruncated)}</div>` : ''}
+        <input type="text" class="wf-approval-input" data-flow-field="plan-feedback" data-interaction-key="${esc(key)}" value="${esc(draft.planFeedback || '')}" placeholder="${esc(txt.approvalPlanFeedbackPh)}" ${draft.submitting ? 'disabled' : ''}>
+        ${draft.inlineError ? `<div class="wf-approval-inline-err">${esc(draft.inlineError)}</div>` : ''}
+        <div class="wf-approval-actions">
+          ${allowHere ? `
+            <button type="button" class="flow-act-btn primary warn-act" data-flow-action="interaction-allow" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" data-interaction-kind="plan" ${draft.submitting ? 'disabled' : ''}>
+              <span>${esc(draft.submitting ? txt.submitting : txt.approvalPlanApproveBtn)}</span>
+            </button>
+          ` : `
+            <button type="button" class="flow-act-btn primary warn-act" data-flow-action="interaction-open-cindy" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" ${draft.submitting ? 'disabled' : ''}>
+              <span>${esc(txt.approvalPlanInCindyBtn)}</span>
+              ${uiIcon('arrow', 12)}
+            </button>
+          `}
+          <button type="button" class="flow-act-btn" data-flow-action="interaction-deny" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" data-interaction-kind="plan" ${draft.submitting ? 'disabled' : ''}>
+            <span>${esc(txt.approvalPlanDenyBtn)}</span>
+          </button>
+        </div>
+      `;
+    } else if (kind === 'question') {
+      const qs = Array.isArray(detail?.questions) ? detail.questions : [];
+      bodyHtml = `
+        <div class="wf-approval-questions">
+          ${qs.map((q, qIdx) => {
+            const picked = draft.choicesByQ.get(qIdx) || new Set();
+            const customVal = draft.textByQ.get(qIdx) || '';
+            return `
+              <div class="wf-approval-q-block">
+                ${q.header ? `<div class="wf-approval-q-header">${esc(q.header)}</div>` : ''}
+                <div class="wf-approval-q-text">${esc(q.question || activeItem.title || '')}</div>
+                ${Array.isArray(q.options) && q.options.length > 0 ? `
+                  <div class="wf-approval-options">
+                    ${q.options.map((opt) => {
+                      const isSel = picked.has(opt.label);
+                      return `
+                        <button type="button" class="wf-approval-opt ${isSel ? 'is-picked' : ''}" data-flow-action="interaction-toggle-opt" data-interaction-key="${esc(key)}" data-q-idx="${qIdx}" data-multi="${q.multiSelect ? '1' : '0'}" data-opt-label="${esc(opt.label)}" ${draft.submitting ? 'disabled' : ''}>
+                          <span class="wf-approval-opt-mark" aria-hidden="true">${q.multiSelect ? (isSel ? '☑' : '☐') : (isSel ? '●' : '○')}</span>
+                          <span class="wf-approval-opt-body">
+                            <span class="wf-approval-opt-label">${esc(opt.label)}</span>
+                            ${opt.description ? `<span class="wf-approval-opt-desc">${esc(opt.description)}</span>` : ''}
+                          </span>
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+                <input type="text" class="wf-approval-input" data-flow-field="question-text" data-interaction-key="${esc(key)}" data-q-idx="${qIdx}" value="${esc(customVal)}" placeholder="${esc(txt.approvalQuestionCustomPh)}" ${draft.submitting ? 'disabled' : ''}>
+              </div>
+            `;
+          }).join('')}
+        </div>
+        ${draft.inlineError ? `<div class="wf-approval-inline-err">${esc(draft.inlineError)}</div>` : ''}
+        <div class="wf-approval-actions">
+          <button type="button" class="flow-act-btn primary warn-act" data-flow-action="interaction-submit-question" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" ${draft.submitting ? 'disabled' : ''}>
+            <span>${esc(draft.submitting ? txt.submitting : txt.approvalSubmitAnswerBtn)}</span>
+          </button>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="wf-approval-desc">${esc(detail?.title || activeItem.title || txt.approvalOtherFallback)}</div>
+        <div class="wf-approval-actions">
+          <button type="button" class="flow-act-btn primary warn-act" data-flow-action="interaction-open-cindy" data-companion-id="${esc(activeItem.companionId)}" data-interaction-ref="${esc(activeItem.ref)}" ${draft.submitting ? 'disabled' : ''}>
+            <span>${esc(txt.approvalOpenCindyBtn)}</span>
+            ${uiIcon('arrow', 12)}
+          </button>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="wf-approval-card ${inModal ? 'is-in-modal' : ''}" data-flow-stop="1" data-interaction-kind="${esc(kind)}">
+        <div class="wf-approval-head">
+          <span class="wf-approval-badge">${esc(txt.approveSealText)}</span>
+          <span class="wf-approval-title">${esc(txt.approvalHeading)}</span>
+          <span class="wf-approval-kind-chip">${esc(kindTag)}</span>
+          ${items.length > 1 ? `
+            <div class="wf-approval-pager">
+              ${items.map((_, i) => `
+                <button type="button" class="wf-approval-page-btn ${i === activeIdx ? 'active' : ''}" data-flow-action="interaction-switch" data-owner-key="${esc(ownerKey)}" data-idx="${i}" data-companion-id="${esc(items[i].companionId)}" data-interaction-ref="${esc(items[i].ref)}">${i + 1}</button>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
   function renderMemberCard(node, hasBottomPort, isNarrow) {
     const txt = tr();
     const vState = getCalmVisualState(node);
+    const pendingList = Array.isArray(node.pendingInteractions) ? node.pendingInteractions : [];
+    const hasApproval = vState === 'waiting' || pendingList.length > 0;
+    const visualState = hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
     const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
-    const isRunning = vState === 'running';
+    const isRunning = visualState === 'running';
     const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
@@ -672,22 +1044,30 @@ export function createFlowViewController({
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
     const unlocked = !state.orderLocked;
+    const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
 
     return `
-      <article class="wf-card state-${vState} ${selected ? 'is-selected' : ''} ${node.isCurrentSession ? 'is-current' : ''} ${unlocked ? 'is-reorderable' : ''}" data-flow-card="1" data-flow-action="select-node" data-node-id="${esc(node.id)}" ${unlocked ? 'draggable="true"' : ''} ${sId ? `data-feed-session="${esc(sId)}"` : ''} ${sUrl ? `data-session-url="${esc(sUrl)}"` : ''} ${!unlocked && (sId || sUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
+      <article class="wf-card state-${visualState} ${hasApproval ? 'has-approval-seal' : ''} ${selected ? 'is-selected' : ''} ${node.isCurrentSession ? 'is-current' : ''} ${unlocked ? 'is-reorderable' : ''}" data-flow-card="1" data-flow-action="select-node" data-node-id="${esc(node.id)}" ${unlocked ? 'draggable="true"' : ''} ${sId ? `data-feed-session="${esc(sId)}"` : ''} ${sUrl ? `data-session-url="${esc(sUrl)}"` : ''} ${!unlocked && (sId || sUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
+        ${hasApproval ? `
+          <button type="button" class="wf-approve-seal" data-flow-action="open-approval" data-approval-node-id="${esc(node.id)}" title="${esc(txt.approveSealTip)}" aria-label="${esc(txt.approveSealTip)}">
+            <span class="wf-approve-seal-label">${esc(sealText)}</span>
+          </button>
+        ` : ''}
         ${isRunning ? '<span class="wf-running-bar" aria-hidden="true"></span>' : ''}
-        <span class="wf-port wf-port-top state-${vState}" aria-hidden="true"></span>
-        ${hasBottomPort ? `<span class="wf-port wf-port-bottom state-${vState}" aria-hidden="true"></span>` : ''}
+        <span class="wf-port wf-port-top state-${visualState}" aria-hidden="true"></span>
+        ${hasBottomPort ? `<span class="wf-port wf-port-bottom state-${visualState}" aria-hidden="true"></span>` : ''}
         <div class="wf-card-head">
           <div class="wf-card-identity">
             ${unlocked ? `<span class="wf-drag-grip" aria-hidden="true">${uiIcon('grip', 12)}</span>` : ''}
-            <span class="wf-role-icon state-${vState}">${uiIcon(roleIconName(node), 13)}</span>
+            <span class="wf-role-icon state-${visualState}">${uiIcon(roleIconName(node), 13)}</span>
             <h4 class="wf-role-name">${esc(node.role)}</h4>
           </div>
-          <span class="wf-state-pill state-${vState} ${node.needsWrapUp ? 'is-wrapup' : ''}">
-            ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
-            ${esc(statusBadgeLabel(vState, node))}
-          </span>
+          ${hasApproval ? '' : `
+            <span class="wf-state-pill state-${visualState} ${node.needsWrapUp ? 'is-wrapup' : ''}">
+              ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
+              ${esc(statusBadgeLabel(visualState, node))}
+            </span>
+          `}
         </div>
         <div class="wf-card-tags">
           <span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindTag)}</span>
@@ -717,7 +1097,9 @@ export function createFlowViewController({
     const waiting = workers.filter((w) => w.phase === 'waiting').length;
     const wrapUp = workers.filter((w) => w.needsWrapUp).length;
     const done = workers.filter((w) => !w.needsWrapUp && (w.phase === 'done' || (w.phase === 'idle' && Number(w.reportCount || 0) > 0))).length;
-    const leadVisual = running > 0 ? 'running' : (waiting > 0 ? 'waiting' : 'done');
+    const leadPending = Array.isArray(lead.pendingInteractions) ? lead.pendingInteractions : [];
+    const leadHasApproval = leadPending.length > 0 || lead.phase === 'waiting';
+    const leadVisual = leadHasApproval ? 'waiting' : (running > 0 ? 'running' : (waiting > 0 ? 'waiting' : 'done'));
     const selected = state.selectedNodeId === lead.id;
 
     const isEn = String(typeof getLocale === 'function' ? getLocale() : 'zh-CN').toLowerCase().startsWith('en');
@@ -732,8 +1114,14 @@ export function createFlowViewController({
 
     const leadUrl = lead.sessionUrl || '';
     const leadSid = lead.sessionId || '';
+    const leadSealText = leadPending.length > 1 ? String(leadPending.length) : txt.approveSealText;
     return `
-      <article class="wf-lead-card state-${leadVisual} ${selected ? 'is-selected' : ''}" data-flow-action="select-node" data-node-id="${esc(lead.id)}" ${leadSid ? `data-feed-session="${esc(leadSid)}"` : ''} ${leadUrl ? `data-session-url="${esc(leadUrl)}"` : ''} ${state.orderLocked && (leadSid || leadUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
+      <article class="wf-lead-card state-${leadVisual} ${leadHasApproval ? 'has-approval-seal' : ''} ${selected ? 'is-selected' : ''}" data-flow-action="select-node" data-node-id="${esc(lead.id)}" ${leadSid ? `data-feed-session="${esc(leadSid)}"` : ''} ${leadUrl ? `data-session-url="${esc(leadUrl)}"` : ''} ${state.orderLocked && (leadSid || leadUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
+        ${leadHasApproval ? `
+          <button type="button" class="wf-approve-seal" data-flow-action="open-approval" data-approval-node-id="${esc(lead.id)}" title="${esc(txt.approveSealTip)}" aria-label="${esc(txt.approveSealTip)}">
+            <span class="wf-approve-seal-label">${esc(leadSealText)}</span>
+          </button>
+        ` : ''}
         <span class="wf-port wf-port-bottom state-${leadVisual}" aria-hidden="true"></span>
         <div class="wf-lead-top">
           <span class="wf-role-icon state-${leadVisual}">${uiIcon('lead', 13)}</span>
@@ -799,6 +1187,7 @@ export function createFlowViewController({
           </div>
           <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
         </div>
+        ${renderApprovalBlock(node, { inModal: false, extraSource: detail, sessionUrl })}
         <div class="flow-drawer-desc">${esc(summary)}</div>
         ${reworkNote ? `<div class="flow-drawer-note"><strong>${esc(txt.reworkPrefix)}</strong>${esc(reworkNote)}</div>` : ''}
         <div class="flow-drawer-actions">
@@ -990,6 +1379,7 @@ export function createFlowViewController({
               <span>${esc(liveAction)}</span>
             </div>
           ` : ''}
+          ${renderApprovalBlock(feedNode, { inModal: true, extraSource: data, sessionUrl })}
           <div class="wf-feed-foot">
             <div class="wf-feed-foot-left">
               ${primaryDoc ? `
@@ -1401,6 +1791,7 @@ export function createFlowViewController({
           state.feedData = data;
           state.feedSignature = nextSig;
           render();
+          ensureNodeInteractionsLoaded(state.feedMeta, data);
         }
       } else {
         throw new Error(tr().feedError);
@@ -1441,6 +1832,7 @@ export function createFlowViewController({
     state.feedExpandedUsers = new Set();
     state.feedExpandedTools = new Set();
     render();
+    ensureNodeInteractionsLoaded(meta, cached?.data || null);
     void refreshFeedModal(false);
     state.feedPollTimer = setInterval(() => {
       if (!state.active || !state.feedOpen || state.feedError || document.hidden) return;
@@ -1568,6 +1960,13 @@ export function createFlowViewController({
         state.revision = typeof data.revision === 'number' ? data.revision : state.revision + 1;
         if (activeSid) cacheSnapshotFor(activeSid, state.snapshot, state.revision);
         render();
+        if (state.selectedNodeId) {
+          const selNode = findNodeMetaById(state.selectedNodeId);
+          if (selNode) ensureNodeInteractionsLoaded(selNode, state.selectedDetail);
+        } else if (state.feedOpen && state.feedSessionId) {
+          const modalNode = [data.lead, ...(data.workers || [])].find((w) => w?.sessionId === state.feedSessionId) || state.feedMeta;
+          if (modalNode) ensureNodeInteractionsLoaded(modalNode, state.feedData);
+        }
       }
     } catch {
       if (reqGen === snapshotReqGen && !state.snapshot) { state.loading = false; render(); }
@@ -1698,6 +2097,19 @@ export function createFlowViewController({
     const f = e.target.getAttribute('data-flow-field');
     if (f === 'role') state.draftRole = e.target.value;
     if (f === 'prompt') state.draftPrompt = e.target.value;
+    if (f === 'plan-feedback') {
+      const k = e.target.getAttribute('data-interaction-key') || '';
+      if (k) getInteractionDraft(k).planFeedback = e.target.value;
+    }
+    if (f === 'question-text') {
+      const k = e.target.getAttribute('data-interaction-key') || '';
+      const qIdx = Number(e.target.getAttribute('data-q-idx') || 0);
+      if (k) {
+        const d = getInteractionDraft(k);
+        d.textByQ.set(qIdx, e.target.value);
+        d.inlineError = '';
+      }
+    }
   });
 
   // Slot-only drag & drop reordering when order lock is unlocked (strictly preserves orthogonal grid)
@@ -1816,6 +2228,138 @@ export function createFlowViewController({
       return;
     }
 
+    if (act === 'open-approval') {
+      const nid = el.getAttribute('data-approval-node-id') || el.getAttribute('data-node-id') || '';
+      if (!nid) return;
+      state.selectedNodeId = nid;
+      state.addDrawerOpen = false;
+      state.wrappedDrawerOpen = false;
+      state.traceOpen = false;
+      state.selectedDetail = null;
+      render();
+      const found = findNodeMetaById(nid);
+      if (found) {
+        ensureNodeInteractionsLoaded(found);
+        clearDetail();
+        void loadSelectedWorkerDetail(found);
+      }
+      return;
+    }
+
+    if (act === 'interaction-retry') {
+      const cid = el.getAttribute('data-companion-id') || '';
+      const ref = el.getAttribute('data-interaction-ref') || '';
+      if (cid && ref) void loadInteractionDetail({ companionId: cid, ref }, true);
+      return;
+    }
+
+    if (act === 'interaction-switch') {
+      const ownerKey = el.getAttribute('data-owner-key') || '';
+      const idx = Number(el.getAttribute('data-idx') || 0);
+      const cid = el.getAttribute('data-companion-id') || '';
+      const ref = el.getAttribute('data-interaction-ref') || '';
+      if (ownerKey) state.interactionActiveIdx.set(ownerKey, idx);
+      render();
+      if (cid && ref) void loadInteractionDetail({ companionId: cid, ref }, false);
+      return;
+    }
+
+    if (act === 'interaction-toggle-opt') {
+      const key = el.getAttribute('data-interaction-key') || '';
+      const qIdx = Number(el.getAttribute('data-q-idx') || 0);
+      const multi = el.getAttribute('data-multi') === '1';
+      const label = el.getAttribute('data-opt-label') || '';
+      if (!key || !label) return;
+      const draft = getInteractionDraft(key);
+      let set = draft.choicesByQ.get(qIdx);
+      if (!set) {
+        set = new Set();
+        draft.choicesByQ.set(qIdx, set);
+      }
+      if (multi) {
+        if (set.has(label)) set.delete(label);
+        else set.add(label);
+      } else {
+        if (set.has(label)) set.clear();
+        else { set.clear(); set.add(label); }
+      }
+      draft.inlineError = '';
+      render();
+      return;
+    }
+
+    if (act === 'interaction-allow' || act === 'interaction-deny' || act === 'interaction-open-cindy' || act === 'interaction-submit-question') {
+      const cid = el.getAttribute('data-companion-id') || '';
+      const ref = el.getAttribute('data-interaction-ref') || '';
+      if (!cid || !ref) return;
+      const key = interactionKey(cid, ref);
+      const draft = getInteractionDraft(key);
+      if (draft.submitting) return;
+      const detail = state.interactionDetails.get(key)?.detail || null;
+      const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
+
+      let toolArgs = { companionId: cid, interactionRef: ref, locale: loc };
+      if (act === 'interaction-open-cindy') {
+        toolArgs.openInCindy = true;
+      } else if (act === 'interaction-allow' || act === 'interaction-deny') {
+        const iKind = el.getAttribute('data-interaction-kind') || detail?.kind || 'permission';
+        const decision = act === 'interaction-allow' ? 'allow' : 'deny';
+        const ans = { kind: iKind, decision };
+        if (iKind === 'plan' && decision === 'deny' && draft.planFeedback.trim()) {
+          ans.feedback = draft.planFeedback.trim();
+        }
+        toolArgs.answer = ans;
+      } else if (act === 'interaction-submit-question') {
+        const qs = Array.isArray(detail?.questions) ? detail.questions : [];
+        const answers = qs.map((_, qIdx) => {
+          const choices = [...(draft.choicesByQ.get(qIdx) || [])];
+          const text = (draft.textByQ.get(qIdx) || '').trim();
+          return text ? { choices, text } : { choices };
+        });
+        if (answers.length === 0 || answers.some((a) => a.choices.length === 0 && !a.text)) {
+          draft.inlineError = txt.approvalQuestionNeedAll;
+          render();
+          return;
+        }
+        toolArgs.answer = { kind: 'question', answers };
+      }
+
+      draft.submitting = true;
+      draft.inlineError = '';
+      render();
+      try {
+        const res = await callTool('flow_interaction_answer', toolArgs);
+        if (res?.ok && (res.answered === true || res.opened === true)) {
+          if (res.answered === true) {
+            removeInteractionLocally(cid, ref);
+            void refreshSnapshot(true);
+          }
+          onToast(res.message || txt.opened);
+        } else if (res?.ok && res.cancelled) {
+          onToast(res.message || '');
+        } else if (res?.errorCode === 'ALLOW_IN_CINDY' || res?.allowInCindy) {
+          draft.allowInCindy = true;
+          draft.inlineError = res.message || '';
+          onToast(res.message || '');
+        } else if (res?.errorCode === 'TARGET_UNAVAILABLE' || res?.cleared) {
+          removeInteractionLocally(cid, ref);
+          onToast(res.message || '');
+          void refreshSnapshot(true);
+        } else {
+          draft.inlineError = res?.message || '';
+          if (res?.message) onToast(res.message);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        draft.inlineError = msg;
+        onToast(msg);
+      } finally {
+        draft.submitting = false;
+        render();
+      }
+      return;
+    }
+
     if (act === 'select-node') {
       if (!state.orderLocked) return;
       const nid = el.getAttribute('data-node-id');
@@ -1834,6 +2378,8 @@ export function createFlowViewController({
           startedAt: found?.startedAt || found?.lastActivityAt || 0,
           sessionUrl: found?.sessionUrl || el.getAttribute('data-session-url') || '',
           relatedDocPath: found?.relatedDocPath || null,
+          pendingQuestion: found?.pendingQuestion || '',
+          pendingInteractions: found?.pendingInteractions || [],
         });
         return;
       }
@@ -1847,6 +2393,7 @@ export function createFlowViewController({
       if (state.selectedNodeId) {
         const found = findNodeMetaById(state.selectedNodeId);
         if (found) {
+          ensureNodeInteractionsLoaded(found);
           clearDetail();
           detailTimer = setTimeout(() => {
             if (state.selectedNodeId === found.id) void loadSelectedWorkerDetail(found);
@@ -2094,8 +2641,8 @@ export function createFlowViewController({
 
   listen(stageEl, 'dblclick', (e) => {
     if (!state.orderLocked) return;
-    // Ignore double-clicks on direct document buttons or action buttons so they never trigger modal
-    if (e.target.closest('.wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
+    // Ignore double-clicks on direct document buttons, corner seal, or action buttons so they never trigger modal
+    if (e.target.closest('.wf-approve-seal, .wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
     const targetEl = e.target.closest('[data-feed-session]');
     if (!targetEl) return;
     const feedSid = targetEl.getAttribute('data-feed-session') || '';
@@ -2118,6 +2665,8 @@ export function createFlowViewController({
       startedAt: src.startedAt || src.lastActivityAt || 0,
       sessionUrl: src.sessionUrl || targetEl.getAttribute('data-session-url') || '',
       relatedDocPath: src.relatedDocPath || null,
+      pendingQuestion: src.pendingQuestion || '',
+      pendingInteractions: src.pendingInteractions || [],
     });
   });
 

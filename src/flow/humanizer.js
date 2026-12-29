@@ -6,7 +6,8 @@
 export const DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey)\s*[:=]\s*[^\s,;)\]]+/gi;
+const SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey|queue_id|queued_message_id|workflow_id|task_id)\s*[:：=]?\s*[a-zA-Z0-9_-]{4,}/gi;
+const QUEUE_ID_ZH_RE = /(?:[，,、；;：:\s]*)(?:队列|消息|任务|工单|会话|成员|批处理)\s*ID\s*[:：=]?\s*[a-zA-Z0-9_-]{6,}/gi;
 const MODEL_CODE_RE = /\b(?:claude-[a-z0-9._-]+|gpt-[a-z0-9._-]+|gemini-[a-z0-9._-]+|o[134]-[a-z0-9._-]+|deepseek-[a-z0-9._-]+|qwen[0-9a-z._-]+|glm-[a-z0-9._-]+)\b/gi;
 const RAW_TOOL_TOKEN_RE = /\b(?:read_file|write_file|edit_file|run_command|exec_command|grep_search|find_by_name|list_dir|view_file|apply_patch|replace_file_content|multi_replace_file_content|search_web|send_to_lead|send_to_worker|send_to_session|create_worker|create_workers|list_workers|start_team|invoke_subagent|spawn_agent|run_workflow|get_chat_history|get_task_digest|mcp_[a-z0-9_]+|cindy_[a-z0-9_]+)\b/gi;
 const BRACKET_TAG_RE = /\[(?:From Orca Worker[^\]]*|From Subagent[^\]]*|Subagent[^\]]*|Auto-bridged[^\]]*|flow [^\]]*|af-launch [^\]]*)\]|〔来自伙伴「[^」]+」〕/gi;
@@ -25,7 +26,8 @@ export function sanitizeHumanText(raw, maxLen = 110) {
     .replace(BRACKET_TAG_RE, ' ')
     .replace(/\breceipt_status\s*[:=]\s*["']?[a-z_]+["']?/gi, ' ')
     .replace(/\[([^\]]{1,60})\]\((?:file:\/\/|https?:\/\/|\/)[^)]+\)/g, '$1')
-    .replace(SHORT_ID_RE, ' ')
+    .replace(QUEUE_ID_ZH_RE, '')
+    .replace(SHORT_ID_RE, '')
     .replace(UUID_RE, ' ')
     .replace(MODEL_CODE_RE, ' ')
     .replace(RAW_TOOL_TOKEN_RE, ' ')
@@ -36,8 +38,14 @@ export function sanitizeHumanText(raw, maxLen = 110) {
       return DOC_EXT_RE.test(base) ? `《${base.replace(DOC_EXT_RE, '')}》` : '';
     })
     .replace(/[#*_>]+/g, ' ')
+    .replace(/[（(]\s*[，,、；;：:\s]*[）)]/g, '')
+    .replace(/([（(])\s*[，,、；;：:\s]+/g, '$1')
+    .replace(/[，,、；;：:\s]+([）)])/g, '$1')
+    .replace(/[，,]\s*[，,]+/g, '，')
+    .replace(/[，,;；、]+\s*([。！？.!?])/g, '$1')
     .replace(/\s+/g, ' ')
     .replace(/^[\s:：,，;；\-—·•]+/, '')
+    .replace(/[\s,，;；：:]+$/, '')
     .trim();
 
   if (!s) return '';
