@@ -1,6 +1,19 @@
 import { App } from '@modelcontextprotocol/ext-apps';
-import { marked } from 'marked';
 import { organizeDocuments } from './docArchive.js';
+
+let mdEngineMod = null;
+let mdEnginePromise = null;
+function ensureMdEngine() {
+  if (mdEngineMod) return Promise.resolve(mdEngineMod);
+  if (!mdEnginePromise) {
+    mdEnginePromise = import('./md-engine.mjs').then((m) => {
+      mdEngineMod = m;
+      return m;
+    }).catch(() => null);
+  }
+  return mdEnginePromise;
+}
+import { createFlowViewController } from './flowView.js';
 import {
   computeTextStats,
   extractSrtPlainText,
@@ -10,9 +23,29 @@ import {
   renderTxtReadView,
 } from './richFormatViews.js';
 
-const app = new App({ name: '编辑模式', version: '2.8.0' }, {}, { autoResize: false });
+const app = new App({ name: '编辑模式', version: '3.9.2' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
+
+// Unified v3.0.0 studio shell & workflow DOM
+const appShell = document.querySelector('#app');
+const studioTabFlowBtn = document.querySelector('#studio-tab-flow');
+const studioTabDocBtn = document.querySelector('#studio-tab-doc');
+const studioTabFlowLabel = document.querySelector('#studio-tab-flow-label');
+const studioTabDocLabel = document.querySelector('#studio-tab-doc-label');
+const docTabCountBadge = document.querySelector('#doc-tab-count-badge');
+const flowTabAlertDot = document.querySelector('#flow-tab-alert-dot');
+const docTopbarLeft = document.querySelector('#doc-topbar-left');
+const docTopbarRight = document.querySelector('#doc-topbar-right');
+const flowTopbarRight = document.querySelector('#flow-topbar-right');
+const flowTaskBtn = document.querySelector('#flow-task-btn');
+const flowTaskDot = document.querySelector('#flow-task-dot');
+const flowTaskLabel = document.querySelector('#flow-task-label');
+const flowLockBtn = document.querySelector('#flow-lock-btn');
+const flowRefreshBtn = document.querySelector('#flow-refresh-btn');
+const flowTaskPopover = document.querySelector('#flow-task-popover');
+const flowStageContainer = document.querySelector('#flow-stage-container');
+const docStageContainer = document.querySelector('#doc-stage-container');
 
 // Topbar & custom document picker DOM
 const docPickerBtn = document.querySelector('#doc-picker-btn');
@@ -351,6 +384,8 @@ function hydrateSessionViewFromCache(sessionKey, workingDir, preferredPath = nul
 }
 
 const state = {
+  studioTab: 'flow',     // 'flow' (default on manual open) | 'doc' (auto on fileOpener / open_studio with path)
+  locale: (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN',
   workingDir: null,
   sessionId: null,
   capabilities: [],
@@ -762,6 +797,123 @@ async function callStudio(tool, op, payload = {}) {
   return {};
 }
 
+async function callFlowTool(toolName, args = {}) {
+  const timeout = args.payload?.foregroundOnly ? 900 : ['flow_node_feed','flow_open_session'].includes(toolName) ? 10000 : toolName === 'flow_snapshot' ? 30000 : 0;
+  const res = await app.callServerTool({ name: toolName, arguments: args },
+    timeout ? { ...LONG_TIMEOUT, timeout, maxTotalTimeout: timeout } : LONG_TIMEOUT);
+  if (res?.isError) {
+    const errText = res.content?.find((b) => b.type === 'text')?.text || '工作流请求失败';
+    throw new Error(errText);
+  }
+  if (res?.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent;
+  }
+  const text = res?.content?.find((b) => b.type === 'text')?.text;
+  if (text) {
+    try { return JSON.parse(text); } catch { return { text }; }
+  }
+  return {};
+}
+
+let flowController = null;
+
+function updateDocTabCountBadge(explicitCount = null) {
+  if (!docTabCountBadge) return;
+  let count = explicitCount;
+  if (count === null || count === undefined) {
+    const docs = Array.isArray(state.docs) ? state.docs : [];
+    const userDocs = docs.filter((d) => d && !d.isRepoDoc);
+    if (userDocs.length > 0) {
+      try {
+        const org = organizeDocuments(userDocs, state.simEdges || [], {});
+        count = org.current.length || userDocs.length;
+      } catch {
+        count = userDocs.length;
+      }
+    } else {
+      count = docs.length;
+    }
+  }
+  const n = Math.max(0, Number(count) || 0);
+  if (n > 0) {
+    docTabCountBadge.textContent = String(n);
+    docTabCountBadge.hidden = false;
+  } else {
+    docTabCountBadge.hidden = true;
+  }
+}
+
+function applyStudioTabLocale() {
+  const isEn = String(state.locale || '').toLowerCase().startsWith('en');
+  if (studioTabFlowLabel) studioTabFlowLabel.textContent = isEn ? 'Flow' : '工作流';
+  if (studioTabDocLabel) studioTabDocLabel.textContent = isEn ? 'Docs' : '文档';
+}
+
+function setStudioTab(nextTab, opts = {}) {
+  const target = nextTab === 'doc' ? 'doc' : 'flow';
+  state.studioTab = target;
+  if (appShell) appShell.setAttribute('data-studio-tab', target);
+
+  const isFlow = target === 'flow';
+  if (studioTabFlowBtn) {
+    studioTabFlowBtn.classList.toggle('active', isFlow);
+    studioTabFlowBtn.setAttribute('aria-selected', isFlow ? 'true' : 'false');
+  }
+  if (studioTabDocBtn) {
+    studioTabDocBtn.classList.toggle('active', !isFlow);
+    studioTabDocBtn.setAttribute('aria-selected', !isFlow ? 'true' : 'false');
+  }
+  if (flowTopbarRight) flowTopbarRight.hidden = !isFlow;
+  if (docTopbarLeft) docTopbarLeft.hidden = isFlow;
+  if (docTopbarRight) docTopbarRight.hidden = isFlow;
+  if (flowStageContainer) flowStageContainer.hidden = !isFlow;
+  if (docStageContainer) docStageContainer.hidden = isFlow;
+
+  if (isFlow) {
+    closeDocPopover();
+    hidePopover();
+    if (flowController) flowController.setActive(true);
+  } else {
+    if (flowController) flowController.setActive(false);
+    if (!opts.skipAutoLoad && !state.workingDir && !state.activeDoc) {
+      void ensureWorkspace();
+    } else if (!opts.skipAutoLoad && state.workingDir && !state.activeDoc && !state.isRestoring) {
+      void loadDocuments();
+    }
+  }
+}
+
+async function openFlowRelatedDocument(rawDocPath) {
+  const target = String(rawDocPath || '').trim();
+  if (!target || /[\x00-\x1f\x7f]|(?:^|[\\/])\.\.(?:[\\/]|$)|^[a-z][\w+.-]*:|^\/\//i.test(target)) return;
+  const gen = loadGeneration;
+  const dir = state.workingDir;
+  state.requestedPath = target;
+  state.sessionPaths.add(target);
+  setStudioTab('doc', { skipAutoLoad: true });
+  if (!state.workingDir) {
+    await ensureWorkspace();
+    return;
+  }
+  if (target.startsWith('/') || target.startsWith('~/')) {
+    try {
+      await callStudio('studio_write', 'registerExternal', {
+        workingDir: state.workingDir,
+        paths: [target],
+        fileOnly: true,
+      });
+    } catch {}
+  }
+  if (gen !== loadGeneration || dir !== state.workingDir) return;
+  await refreshDocListOnly();
+  if (gen !== loadGeneration || dir !== state.workingDir) return;
+  try {
+    await openDocument(target);
+  } catch (err) {
+    toast(err instanceof Error ? err.message : '无法打开关联文档', 3000);
+  }
+}
+
 async function callAiEdit(items, globalInstruction = '', includeSessionContext = true) {
   const reqSessionId = state.sessionId;
   let res;
@@ -807,14 +959,15 @@ async function callAiEdit(items, globalInstruction = '', includeSessionContext =
 function sanitizeHtmlToFragment(html) {
   const parser = new DOMParser();
   const doc = parser.parseFromString(html, 'text/html');
-  doc.querySelectorAll('script, iframe, object, embed, style, link, meta, form, base').forEach((n) => n.remove());
+  doc.querySelectorAll('script, iframe, object, embed, style, link, meta, form, base, svg, math, template').forEach((n) => n.remove());
   const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT);
   let node;
   while ((node = walker.nextNode())) {
     for (const attr of [...node.attributes]) {
       const k = attr.name.toLowerCase();
-      const v = attr.value.trim().toLowerCase();
-      if (k.startsWith('on') || ((k === 'href' || k === 'src') && v.startsWith('javascript:'))) {
+      const v = attr.value.replace(/[\x00-\x20\x7f]/g, '').toLowerCase();
+      if (k.startsWith('on') || ['srcdoc','formaction','srcset','style','autofocus'].includes(k) ||
+          (['href','src','xlink:href'].includes(k) && /^(javascript|vbscript|data):/.test(v) && !(k === 'src' && /^data:image\/(png|gif|webp|jpeg);base64,/.test(v)))) {
         node.removeAttribute(attr.name);
       }
     }
@@ -1105,6 +1258,7 @@ async function refreshDocListOnly({ forceHistory = false } = {}) {
     state.docs = Array.isArray(res.docs) ? res.docs : [];
     state.simEdges = Array.isArray(res.simEdges) ? res.simEdges : [];
     state.externalRoots = Array.isArray(res.externalRoots) ? res.externalRoots : [];
+    updateDocTabCountBadge();
     if (!state.activeDoc) syncTriggerHeader();
     else updateHistoryAlertPill();
     if (!docPopover.hidden) renderDocPickerList();
@@ -2256,8 +2410,15 @@ function renderMarkdownMode() {
     }
     const article = document.createElement('div');
     article.className = 'md-article';
-    const rawHtml = marked.parse(body, { gfm: true, breaks: true });
-    article.appendChild(sanitizeHtmlToFragment(rawHtml));
+    if (!mdEngineMod) {
+      article.textContent = body;
+      void ensureMdEngine().then((m) => {
+        if (m && article.isConnected && state.viewMode === 'md' && state.mdSub === 'read') renderActiveDocument();
+      });
+    } else {
+      const rawHtml = mdEngineMod.parseMarkdown(body);
+      article.appendChild(sanitizeHtmlToFragment(rawHtml));
+    }
     // Wrap tables in a responsive horizontal scroll container so wide Markdown tables never overflow paper
     article.querySelectorAll('table').forEach((tbl) => {
       if (tbl.parentElement?.classList?.contains('md-table-wrap')) return;
@@ -4129,6 +4290,7 @@ function resetSessionState() {
   state.isRestoring = false;
   clearToast();
   state.docs = [];
+  updateDocTabCountBadge(0);
   state.simEdges = [];
   state.externalRoots = [];
   state.activeFolder = null;
@@ -4181,6 +4343,27 @@ async function syncActiveDocIfChanged(opts = {}) {
   if (hasActiveInlineParagraphEditor()) return;
   syncInFlight = true;
   try {
+    // Even while viewing Workflow tab, keep polling pending fileOpener handoffs so clicking a doc switches to Docs seamlessly.
+    if (state.studioTab === 'flow') {
+      lastAutoSyncAt = now;
+      const gen = loadGeneration;
+      try {
+        const pollRes = await callStudio('studio_read', 'pollOpenFile', {
+          workingDir: state.workingDir,
+          ...(state.sessionId ? { sessionId: state.sessionId } : {}),
+        }).catch(() => null);
+        if (gen !== loadGeneration) return;
+        if (pollRes?.foregroundSession) handleForegroundSessionSignal(pollRes.foregroundSession);
+        if (pollRes?.pendingOpenFile?.path && gen === loadGeneration) {
+          const nextPath = pollRes.pendingOpenFile.path;
+          state.sessionPaths.add(nextPath);
+          setStudioTab('doc', { skipAutoLoad: true });
+          await refreshDocListOnly();
+          await openDocument(nextPath, null, null, gen);
+        }
+      } catch {}
+      return;
+    }
     if (!state.activeDoc) {
       lastAutoSyncAt = now;
       const gen = loadGeneration;
@@ -4191,8 +4374,11 @@ async function syncActiveDocIfChanged(opts = {}) {
           workingDir: reqDir,
           ...(reqSession ? { sessionId: reqSession } : {}),
         }).catch(() => null);
+        if (gen !== loadGeneration) return;
+        if (pollRes?.foregroundSession && handleForegroundSessionSignal(pollRes.foregroundSession)) return;
         if (pollRes?.pendingOpenFile?.path && gen === loadGeneration) {
           state.sessionPaths.add(pollRes.pendingOpenFile.path);
+          setStudioTab('doc', { skipAutoLoad: true });
           await refreshDocListOnly();
           await openDocument(pollRes.pendingOpenFile.path, null, null, gen);
           return;
@@ -4234,11 +4420,15 @@ async function syncActiveDocIfChanged(opts = {}) {
         workingDir: state.workingDir,
         path: activePath,
       });
+      if (gen !== loadGeneration) return;
+      if (st?.foregroundSession && handleForegroundSessionSignal(st.foregroundSession)) return;
       if (gen !== loadGeneration || state.activeDoc?.path !== activePath) return;
       if (st?.pendingOpenFile?.path) {
         const nextOpenPath = st.pendingOpenFile.path;
         state.sessionPaths.add(nextOpenPath);
+        setStudioTab('doc', { skipAutoLoad: true });
         await refreshDocListOnly();
+        if (gen !== loadGeneration) return;
         if (nextOpenPath !== activePath) {
           await openDocument(nextOpenPath);
         }
@@ -4415,6 +4605,7 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
     } else {
       state.mdDraft = file.content || '';
       state.viewMode = 'md';
+      if (!mdEngineMod) await ensureMdEngine();
     }
     state.mdSub = (!switchingDoc && preserveMdSub) ? prevMdSub : 'read';
 
@@ -4795,6 +4986,7 @@ async function loadDocuments(preferredPath = null, preserveMode = null) {
     state.simEdges = Array.isArray(res.simEdges) ? res.simEdges : [];
     state.externalRoots = Array.isArray(res.externalRoots) ? res.externalRoots : [];
     state.requestedPath = null;
+    updateDocTabCountBadge();
 
     const matched =
       (explicitPath && state.docs.find((d) => d.path === explicitPath)) ||
@@ -4876,10 +5068,16 @@ async function ensureWorkspace() {
   try {
     const r = await callStudio('studio_read', 'resolveSession', { sessionId: reqSession });
     if (gen !== loadGeneration) return;
+    if (r?.foregroundSession && handleForegroundSessionSignal(r.foregroundSession)) return;
     if (r?.sessionId && !state.sessionId) state.sessionId = r.sessionId;
     if (r?.workingDir) {
       state.workingDir = normalizeDir(r.workingDir);
-      await loadDocuments();
+      if (flowController) flowController.setContext(state.sessionId, state.workingDir);
+      if (state.studioTab === 'flow' && !state.requestedPath) {
+        await refreshDocListOnly();
+      } else {
+        await loadDocuments();
+      }
     } else {
       clearActiveDocumentState();
       renderEmpty('未检测到本地工作目录', '请在绑定了本地项目目录的任务中打开编辑模式。');
@@ -4901,10 +5099,53 @@ async function ensureWorkspace() {
   }
 }
 
+let lastSeenForegroundSeq = 0;
+
+function handleForegroundSessionSignal(fg) {
+  if (!fg || typeof fg !== 'object') return false;
+  const seq = Number(fg.seq || 0);
+  const nextSid = typeof fg.sessionId === 'string' ? fg.sessionId.trim() : '';
+  if (!nextSid || seq <= lastSeenForegroundSeq) return false;
+  clearTimeout(sessionClearedTimer);
+  sessionClearedTimer = null;
+  lastSeenForegroundSeq = seq;
+  const nextDir = normalizeDir(fg.workingDir) || null;
+  const sessionChanged = !state.sessionId || !isSameSession(nextSid, state.sessionId);
+  const dirChanged = Boolean(nextDir && (!state.workingDir || !isSameDir(nextDir, state.workingDir)));
+  if (!sessionChanged && !dirChanged) {
+    if (flowController) flowController.followForegroundSession(nextSid, nextDir || state.workingDir || '');
+    return false;
+  }
+
+  saveSessionViewCache();
+  flushPersistSessionState();
+  resetSessionState();
+  state.sessionId = nextSid;
+  state.workingDir = nextDir;
+  state.requestedPath = null;
+  state.lastConsumedInputPath = null;
+
+  if (flowController) {
+    flowController.followForegroundSession(nextSid, nextDir || '');
+  }
+
+  if (state.workingDir) {
+    if (state.studioTab === 'flow') void refreshDocListOnly();
+    else void loadDocuments();
+  } else if (state.studioTab !== 'flow') {
+    void ensureWorkspace();
+  }
+  return true;
+}
+
 let sessionClearedTimer = null;
 
 function syncHostContext() {
   const hc = app.getHostContext() ?? {};
+  if (typeof hc.locale === 'string' && hc.locale.trim()) {
+    state.locale = hc.locale.trim();
+    applyStudioTabLocale();
+  }
   const prevTheme = document.documentElement.style.colorScheme;
   if (hc.theme && hc.theme !== prevTheme) {
     document.documentElement.style.colorScheme = hc.theme;
@@ -4920,7 +5161,10 @@ function syncHostContext() {
   state.capabilities = Array.isArray(cindyCtx.capabilities) ? cindyCtx.capabilities : [];
   const nextSessionId =
     cindyCtx.source?.sessionId ||
+    cindyCtx.source?.companionSessionId ||
     cindyCtx.context?.sessionId ||
+    cindyCtx.context?.companionSessionId ||
+    cindyCtx.context?.taskId ||
     cindyCtx.context?.task?.id ||
     cindyCtx.context?.task?.sessionId ||
     null;
@@ -4954,15 +5198,22 @@ function syncHostContext() {
   if (sessionCleared) {
     // Debounce transient null sessionId emitted briefly while switching conversations
     if (!sessionClearedTimer) {
-      sessionClearedTimer = setTimeout(() => {
+      const gen = loadGeneration;
+      const timer = sessionClearedTimer = setTimeout(async () => {
+        const signal = await callFlowTool('studio_read', {
+          op: 'pollOpenFile', payload: { foregroundOnly: true },
+        }).catch(() => null);
+        if (sessionClearedTimer !== timer) return;
         sessionClearedTimer = null;
+        if (!signal || gen !== loadGeneration || handleForegroundSessionSignal(signal.foregroundSession)) return;
+        if (signal.hasLocalConsumer && signal.foregroundSession?.sessionId === state.sessionId) return;
         saveSessionViewCache();
         flushPersistSessionState();
         resetSessionState();
         state.sessionId = null;
         state.workingDir = null;
         renderEmpty('当前对话暂无文档', '请在已绑定本地目录的 Cindy 对话中打开编辑模式。');
-      }, 180);
+      }, 1100);
     }
     return;
   }
@@ -4970,37 +5221,20 @@ function syncHostContext() {
   if (sessionChanged) {
     saveSessionViewCache();
     flushPersistSessionState();
-    const nextKey = getSessionKey(nextSessionId, nextDir);
-    const hasWarmCache = Boolean(
-      nextKey && nextDir && (sessionViewCache.has(nextKey) || readLocalRenderCache(nextKey, nextDir))
-    );
-    if (!hasWarmCache) {
-      resetSessionState();
-    } else {
-      // Soft reset metadata without flashing a blank screen; loadDocuments() hydrates cache synchronously
-      clearTimeout(persistTimer);
-      persistTimer = null;
-      clearPluginEngineColdPause();
-      loadGeneration++;
-      docListRefreshGen++;
-      lastAutoSyncAt = 0;
-      clearToast();
-      hidePopover();
-      closeDocPopover();
-      state.activeLatestPeer = null;
-      state.requestedPath = null;
-      state.lastConsumedInputPath = null;
-    }
+    resetSessionState();
     state.sessionId = nextSessionId;
     state.workingDir = nextDir || null;
     if (inputPath) {
       state.requestedPath = inputPath;
       state.lastConsumedInputPath = inputPath;
       state.sessionPaths.add(inputPath);
+      setStudioTab('doc');
     }
+    if (flowController) flowController.setContext(state.sessionId, state.workingDir);
     if (state.workingDir) {
-      void loadDocuments();
-    } else {
+      if (state.studioTab === 'flow' && !inputPath) void refreshDocListOnly();
+      else void loadDocuments();
+    } else if (state.studioTab !== 'flow' || inputPath) {
       void ensureWorkspace();
     }
     return;
@@ -5013,6 +5247,7 @@ function syncHostContext() {
       resetSessionState();
       state.sessionId = nextSessionId;
       state.workingDir = nextDir;
+      flowController?.setContext(nextSessionId, nextDir);
       if (inputPath) {
         state.requestedPath = inputPath;
         state.lastConsumedInputPath = inputPath;
@@ -5023,6 +5258,7 @@ function syncHostContext() {
     }
     // Same workspace, sessionId arrived late: keep any active editing state intact
     state.sessionId = nextSessionId;
+    flowController?.setContext(nextSessionId, state.workingDir);
     if (state.activeDoc) {
       saveSessionViewCache();
       schedulePersistSessionState(true);
@@ -5042,7 +5278,10 @@ function syncHostContext() {
     state.requestedPath = inputPath;
     state.lastConsumedInputPath = inputPath;
     state.sessionPaths.add(inputPath);
+    setStudioTab('doc');
   }
+
+  if (flowController) flowController.setContext(state.sessionId, state.workingDir || nextDir || '');
 
   if (dirChanged) {
     saveSessionViewCache();
@@ -5053,16 +5292,20 @@ function syncHostContext() {
       state.requestedPath = inputPath;
       state.lastConsumedInputPath = inputPath;
       state.sessionPaths.add(inputPath);
+      setStudioTab('doc', { skipAutoLoad: true });
     }
-    void loadDocuments();
+    if (state.studioTab === 'flow' && !inputPath) void refreshDocListOnly();
+    else void loadDocuments();
   } else if (nextDir && !state.workingDir) {
     state.workingDir = nextDir;
-    void loadDocuments();
+    if (state.studioTab === 'flow' && !inputPath) void refreshDocListOnly();
+    else void loadDocuments();
   } else if (!state.workingDir) {
-    void ensureWorkspace();
+    if (state.studioTab !== 'flow' || inputPath || !state.sessionId) void ensureWorkspace();
   } else if (isNewInputPath && state.activeDoc && inputPath !== state.activeDoc.path) {
     state.lastConsumedInputPath = inputPath;
     state.sessionPaths.add(inputPath);
+    setStudioTab('doc');
     void openDocument(inputPath);
   }
 }
@@ -5081,6 +5324,12 @@ app.ontoolresult = (result) => {
     state.workingDir = initDir || null;
   } else if (init.sessionId && !state.sessionId) {
     state.sessionId = init.sessionId;
+  }
+  if (flowController) flowController.setContext(state.sessionId, initDir || state.workingDir || '');
+  if (initPath || init.initialTab === 'doc') {
+    setStudioTab('doc');
+  } else if (init.initialTab === 'flow') {
+    setStudioTab('flow');
   }
   if (initPath) {
     state.requestedPath = initPath;
@@ -5109,6 +5358,7 @@ app.onteardown = async () => {
   clearTimeout(sessionClearedTimer);
   clearAutoSaveTimer();
   disposeActiveViewerHandle();
+  if (flowController) flowController.dispose();
   saveSessionViewCache();
   flushPersistSessionState();
   lifetime.abort();
@@ -5122,13 +5372,105 @@ async function boot() {
   syncArchiveToggleUi();
   syncTriggerHeader();
   updateTopActions();
+  applyStudioTabLocale();
+
+  flowController = createFlowViewController({
+    stageEl: flowStageContainer,
+    taskBtnEl: flowTaskBtn,
+    taskLabelEl: flowTaskLabel,
+    taskDotEl: flowTaskDot,
+    taskPopEl: flowTaskPopover,
+    lockBtnEl: flowLockBtn,
+    refreshBtnEl: flowRefreshBtn,
+    tabAlertDotEl: flowTabAlertDot,
+    callTool: callFlowTool,
+    openLink: async (url) => {
+      const match = /^cindy:\/\/session\/([a-zA-Z0-9_-]{1,128})(?:\?((?:device|message)=[a-zA-Z0-9_-]{1,128}(?:&(?:device|message)=[a-zA-Z0-9_-]{1,128})?))?$/.exec(url);
+      if (!match || typeof app.openLink !== 'function') return { isError: true };
+      const params = new URLSearchParams(match[2]);
+      const device = params.get('device');
+      if (device === 'local' || params.getAll('device').length > 1 || params.getAll('message').length > 1) return { isError: true };
+      // Drop optional message anchors on retry. Never redirect a remote session to another computer.
+      const simple = 'cindy://session/' + match[1] + (device ? '?device=' + device : '');
+      for (const target of [url, simple]) {
+        let timer;
+        try {
+          const res = await Promise.race([
+            app.openLink({ url: target }),
+            new Promise(resolve => { timer = setTimeout(() => resolve({ isError: true }), 4000); }),
+          ]);
+          if (!res?.isError) return res;
+        } catch { /* Retry once, then surface the failure in the current drawer. */ }
+        finally { clearTimeout(timer); }
+        if (lifetime.signal.aborted) break;
+      }
+      return { isError: true };
+    },
+    onOpenDoc: (docPath) => {
+      void openFlowRelatedDocument(docPath);
+    },
+    getForegroundSeq: () => lastSeenForegroundSeq,
+    onForegroundSession: (fg) => {
+      handleForegroundSessionSignal(fg);
+    },
+    onToast: (msg) => toast(msg, 2400),
+    getLocale: () => state.locale,
+  });
+
+  if (studioTabFlowBtn) studioTabFlowBtn.addEventListener('click', () => setStudioTab('flow'));
+  if (studioTabDocBtn) studioTabDocBtn.addEventListener('click', () => setStudioTab('doc'));
+  if (flowRefreshBtn) {
+    flowRefreshBtn.addEventListener('click', () => {
+      if (flowController) void flowController.refresh(true);
+    });
+  }
+
+  // Expose lightweight local inspection hook for headless build verification
+  window.__SIDECAR_STUDIO_TEST__ = {
+    setTab: (tab) => setStudioTab(tab),
+    setDocCount: (n) => updateDocTabCountBadge(n),
+    setTheme: (theme) => {
+      document.documentElement.style.colorScheme = theme === 'dark' ? 'dark' : 'light';
+    },
+    injectFlowSnapshot: (snap, opts) => {
+      setStudioTab('flow');
+      if (flowController) flowController.injectSnapshotForTest(snap, opts);
+    },
+    injectDemoDoc: (title, markdown) => {
+      state.activeDoc = {
+        path: `${title}.md`,
+        name: `${title}.md`,
+        kind: 'markdown',
+        content: markdown,
+        mtimeMs: Date.now(),
+        size: markdown.length,
+      };
+      state.docs = [{ ...state.activeDoc, folder: '' }];
+      updateDocTabCountBadge();
+      state.viewMode = 'md';
+      state.mdSub = 'read';
+      state.mdDraft = markdown;
+      setStudioTab('doc');
+      syncTriggerHeader();
+      renderActiveDocument();
+      updateTopActions();
+    },
+  };
+
+  // Default to Workflow tab on manual open; fileOpener / open_studio(path) auto-switches to Docs
+  setStudioTab('flow');
+
   try {
     await app.connect();
     syncHostContext();
-    if (!state.workingDir && resolvingGen !== loadGeneration) await ensureWorkspace();
+    if (flowController) flowController.setContext(state.sessionId, state.workingDir || '');
+    if (!state.workingDir && resolvingGen !== loadGeneration && (!state.sessionId || state.studioTab !== 'flow')) await ensureWorkspace();
+    else if (state.studioTab === 'flow' && state.workingDir) void refreshDocListOnly();
   } catch (err) {
-    clearActiveDocumentState();
-    renderEmpty('连接未完成', err instanceof Error ? err.message : '请重新打开编辑模式');
+    if (state.studioTab === 'doc') {
+      clearActiveDocumentState();
+      renderEmpty('连接未完成', err instanceof Error ? err.message : '请重新打开编辑模式');
+    }
   }
 }
 

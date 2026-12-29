@@ -3,27 +3,71 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>编辑模式</title>
+  <title>工作流与编辑模式</title>
   <style>
 /*__STUDIO_CSS__*/
   </style>
 </head>
 <body>
-  <div id="app" class="editor-shell">
-    <!-- Refined Minimal Topbar -->
+  <div id="app" class="editor-shell" data-studio-tab="flow">
+    <!-- Unified Single-Row Topbar: [ Workflow | Document ] -->
     <header class="topbar">
       <div class="topbar-left">
-        <button id="doc-picker-btn" class="doc-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
-          <span id="doc-kind-badge" class="kind-badge docx" hidden>DOCX</span>
-          <span id="doc-trigger-name" class="doc-trigger-name">选择文档</span>
+        <div id="studio-mode-switch" class="studio-seg-tabs" role="tablist" aria-label="工作台视图切换">
+          <button id="studio-tab-flow" class="studio-seg-tab active" type="button" role="tab" aria-selected="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="3" r="1.7"/>
+              <circle cx="3.4" cy="12.6" r="1.7"/>
+              <circle cx="12.6" cy="12.6" r="1.7"/>
+              <path d="M8 4.7v2.6c0 1.4-4.6 1.2-4.6 3.6M8 7.3c0 1.4 4.6 1.2 4.6 3.6"/>
+            </svg>
+            <span id="studio-tab-flow-label">工作流</span>
+            <span id="flow-tab-alert-dot" class="studio-tab-dot" hidden></span>
+          </button>
+          <button id="studio-tab-doc" class="studio-seg-tab" type="button" role="tab" aria-selected="false">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 2.2h5.2L12.8 5.8v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.6a1 1 0 0 1 1-1Z"/>
+              <path d="M9 2.2V6h3.8"/>
+              <path d="M5.5 9h5M5.5 11.5h3.4"/>
+            </svg>
+            <span id="studio-tab-doc-label">文档</span>
+            <span id="doc-tab-count-badge" class="studio-tab-count" hidden>0</span>
+          </button>
+        </div>
+
+        <div id="doc-topbar-left" class="doc-topbar-group" hidden>
+          <button id="doc-picker-btn" class="doc-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span id="doc-kind-badge" class="kind-badge docx" hidden>DOCX</span>
+            <span id="doc-trigger-name" class="doc-trigger-name">选择文档</span>
+            <span class="doc-chevron" aria-hidden="true">▾</span>
+          </button>
+          <span id="dirty-badge" class="status-pill warn" hidden>未保存</span>
+          <button id="btn-goto-latest" class="status-pill history-alert" type="button" hidden title="当前正在查看历史版本，点击切换到最新版本">历史版本 · 看最新</button>
+          <button id="btn-set-latest" class="status-pill promote-latest" type="button" hidden title="将当前打开的这份文档设为最新版本">改为最新版本</button>
+          <span id="ai-busy-pill" class="status-pill ai" hidden>🤖 智能修改中…</span>
+        </div>
+      </div>
+
+      <div id="flow-topbar-right" class="topbar-right flow-topbar-right">
+        <button id="flow-task-btn" class="flow-task-pill" type="button" aria-haspopup="listbox" aria-expanded="false">
+          <span id="flow-task-dot" class="flow-task-dot"></span>
+          <span id="flow-task-label" class="flow-task-label">当前任务</span>
           <span class="doc-chevron" aria-hidden="true">▾</span>
         </button>
-        <span id="dirty-badge" class="status-pill warn" hidden>未保存</span>
-        <button id="btn-goto-latest" class="status-pill history-alert" type="button" hidden title="当前正在查看历史版本，点击切换到最新版本">历史版本 · 看最新</button>
-        <button id="btn-set-latest" class="status-pill promote-latest" type="button" hidden title="将当前打开的这份文档设为最新版本">改为最新版本</button>
-        <span id="ai-busy-pill" class="status-pill ai" hidden>🤖 智能修改中…</span>
+        <button id="flow-lock-btn" class="flow-top-icon-btn" type="button" aria-pressed="false" title="锁定排序（点击解锁可拖拽调整节点顺序）">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3.5" y="7" width="9" height="6.8" rx="1.8"/>
+            <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/>
+          </svg>
+        </button>
+        <button id="flow-refresh-btn" class="flow-top-icon-btn" type="button" title="刷新工作流">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 7a5 5 0 1 0-1.1 4.2M13 3.5V7H9.5"/>
+          </svg>
+        </button>
       </div>
-      <div class="topbar-right">
+
+      <div id="doc-topbar-right" class="topbar-right doc-topbar-right" hidden>
         <span id="txt-stats-pill" class="status-pill stats-pill" hidden title="点击切换口播参考语速（220 / 240 / 280 字/分）"></span>
         <button id="btn-copy-srt-text" class="btn subtle small" type="button" hidden title="一键复制全部纯台词（不含序号与时间码）">复制纯台词</button>
         <button id="btn-pdf-extract-md" class="btn primary small" type="button" hidden title="提取 PDF 全文存为 .md 草稿并切入编辑">提取存为 .md</button>
@@ -39,6 +83,12 @@
         </button>
       </div>
     </header>
+
+    <!-- Workflow Task Switcher Popover -->
+    <div id="flow-task-popover" class="flow-task-popover" role="dialog" aria-label="切换协同任务" hidden></div>
+
+    <!-- Vertical Glowing Pipeline Workflow Stage (Default Tab) -->
+    <section id="flow-stage-container" class="flow-stage-container" aria-label="实时工作流画布"></section>
 
     <!-- Custom Categorized Document Picker Popover -->
     <div id="doc-popover" class="doc-popover" role="dialog" aria-label="选择文档" hidden>
@@ -68,7 +118,7 @@
     </div>
 
     <!-- Main Reading & Editing Stage + Calm Right Utility Rail -->
-    <div class="stage-container">
+    <div id="doc-stage-container" class="stage-container" hidden>
       <main id="doc-scroll" class="doc-scroll">
         <div id="doc-stage" class="doc-stage"></div>
       </main>

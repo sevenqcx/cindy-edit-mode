@@ -1,1508 +1,4639 @@
-// Sidecar Studio - sandboxed main.js bridge between MCP Apps UI, Node worker, and Cindy host tools.
+(() => {
+  // src/flow/humanizer.js
+  var DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
+  var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+  var SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey)\s*[:=]\s*[^\s,;)\]]+/gi;
+  var MODEL_CODE_RE = /\b(?:claude-[a-z0-9._-]+|gpt-[a-z0-9._-]+|gemini-[a-z0-9._-]+|o[134]-[a-z0-9._-]+|deepseek-[a-z0-9._-]+|qwen[0-9a-z._-]+|glm-[a-z0-9._-]+)\b/gi;
+  var RAW_TOOL_TOKEN_RE = /\b(?:read_file|write_file|edit_file|run_command|exec_command|grep_search|find_by_name|list_dir|view_file|apply_patch|replace_file_content|multi_replace_file_content|search_web|send_to_lead|send_to_worker|send_to_session|create_worker|create_workers|list_workers|start_team|invoke_subagent|spawn_agent|run_workflow|get_chat_history|get_task_digest|mcp_[a-z0-9_]+|cindy_[a-z0-9_]+)\b/gi;
+  var BRACKET_TAG_RE = /\[(?:From Orca Worker[^\]]*|From Subagent[^\]]*|Subagent[^\]]*|Auto-bridged[^\]]*|flow [^\]]*|af-launch [^\]]*)\]|〔来自伙伴「[^」]+」〕/gi;
+  function clipChars(str, maxLen) {
+    const clean = String(str || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 1)).trim()}\u2026`;
+  }
+  function sanitizeHumanText(raw, maxLen = 110) {
+    if (typeof raw !== "string") return "";
+    let s = raw.replace(/```[\s\S]*?```/g, " ").replace(BRACKET_TAG_RE, " ").replace(/\breceipt_status\s*[:=]\s*["']?[a-z_]+["']?/gi, " ").replace(/\[([^\]]{1,60})\]\((?:file:\/\/|https?:\/\/|\/)[^)]+\)/g, "$1").replace(SHORT_ID_RE, " ").replace(UUID_RE, " ").replace(MODEL_CODE_RE, " ").replace(RAW_TOOL_TOKEN_RE, " ").replace(/\{[\s\S]{0,600}?"[a-zA-Z0-9_]+"[\s\S]{0,600}?\}/g, " ").replace(/`([^`]{1,80})`/g, "$1").replace(/(?:\/Users\/|\/Volumes\/|\/home\/|\/var\/)[^\s"'<>|`\r\n,;，；。！？]+/g, (p) => {
+      const base = p.split("/").filter(Boolean).pop() || "";
+      return DOC_EXT_RE.test(base) ? `\u300A${base.replace(DOC_EXT_RE, "")}\u300B` : "";
+    }).replace(/[#*_>]+/g, " ").replace(/\s+/g, " ").replace(/^[\s:：,，;；\-—·•]+/, "").trim();
+    if (!s) return "";
+    if (/^(?:npm|node|python3?|git|bash|zsh|sh|cd|ls|cat|curl|rg|grep|find|mkdir|rm|cp|mv)\s+/i.test(s)) {
+      return "";
+    }
+    return clipChars(s, maxLen);
+  }
+  var BOILERPLATE_PREFIX_RE = /^(?:好的|收到|明白|汇报如下|总结如下|任务已完成|已完成交付|已通过\s*向\s*Lead\s*汇报|向\s*Lead\s*汇报|核心结论|最终结论|结果如下|以下为|以下是|汇报|结论)[：:，,。\s]*/i;
+  var GENERIC_ONLY_RE = /^(?:已完成|已完成交付|完成|已交付|处理完成|已处理|已收口|OK|Done|Completed|Finished)[。！!.\s]*$/i;
+  function extractSubstantiveSummary(rawText, fallbackBrief = "", maxLen = 56, locale = "zh-CN") {
+    const isEn = String(locale || "").toLowerCase().startsWith("en");
+    const tryPickFrom = (source) => {
+      if (typeof source !== "string" || !source.trim()) return "";
+      const lines = source.replace(/```[\s\S]*?```/g, "\n").replace(BRACKET_TAG_RE, "\n").split(/\r?\n+/).map((line) => line.replace(/^\s*(?:[-*•+]|\d+[.)、])\s*/, "").trim()).filter(Boolean);
+      let best = "";
+      for (const line of lines) {
+        let clean = sanitizeHumanText(line, maxLen + 24);
+        if (!clean) continue;
+        clean = clean.replace(BOILERPLATE_PREFIX_RE, "").trim();
+        if (!clean || clean.length < 6 || GENERIC_ONLY_RE.test(clean)) continue;
+        if (/^[A-Za-z0-9_.-]+\.(?:html|png|js|ts|json|md|docx)\b\s*(?:\(\d+.*\))?$/i.test(clean)) continue;
+        const firstSentence = clean.split(/[。！？\n]/).map((x) => x.trim()).find((x) => x.length >= 8 && !GENERIC_ONLY_RE.test(x)) || clean;
+        if (firstSentence.length >= 10) {
+          return clipChars(firstSentence, maxLen);
+        }
+        if (!best) best = firstSentence;
+      }
+      return best ? clipChars(best, maxLen) : "";
+    };
+    const fromReport = tryPickFrom(rawText);
+    if (fromReport) return fromReport;
+    const fromBrief = tryPickFrom(fallbackBrief);
+    if (fromBrief) {
+      return isEn ? clipChars(`Goal: ${fromBrief}`, maxLen) : clipChars(`\u8D1F\u8D23\uFF1A${fromBrief}`, maxLen);
+    }
+    return "";
+  }
+  function shortToolKey(rawToolName) {
+    const cleaned = String(rawToolName || "").trim();
+    if (!cleaned) return "";
+    const parts = cleaned.split(/[:/]|__/).filter(Boolean);
+    return (parts[parts.length - 1] || cleaned).toLowerCase();
+  }
+  function isDocPath(p) {
+    return typeof p === "string" && DOC_EXT_RE.test(p.trim());
+  }
+  function humanizeToolAction(rawToolName, inputObj = {}, locale = "zh-CN") {
+    const isEn = String(locale || "").toLowerCase().startsWith("en");
+    const key = shortToolKey(rawToolName);
+    const inp = inputObj && typeof inputObj === "object" ? inputObj : {};
+    const targetPath = String(
+      inp.path || inp.Path || inp.file_path || inp.TargetFile || inp.AbsolutePath || ""
+    ).trim();
+    const baseName = targetPath ? targetPath.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "" : "";
+    const docTarget = isDocPath(targetPath);
+    if (key === "read" || key === "read_file" || key === "view_file" || key === "view_file_outline" || key === "view_code_item") {
+      return {
+        short: isEn ? "Reviewing files" : docTarget ? "\u5BA1\u9605\u6587\u7A3F\u7EC6\u8282" : "\u6838\u5BF9\u6587\u4EF6\u7EC6\u8282",
+        detail: isEn ? baseName ? `Reviewing ${baseName} to align details.` : "Reviewing project files and references." : baseName ? `\u6B63\u5728\u67E5\u9605\u300A${baseName}\u300B\uFF0C\u6838\u5BF9\u5173\u952E\u5185\u5BB9\u4E0E\u4E0A\u4E0B\u6587\u3002` : "\u6B63\u5728\u67E5\u9605\u76F8\u5173\u8D44\u6599\u4E0E\u6587\u4EF6\u7EC6\u8282\u3002"
+      };
+    }
+    if (key === "edit" || key === "edit_file" || key === "write" || key === "write_file" || key === "apply_patch" || key === "replace_file_content" || key === "multi_replace_file_content" || key === "patch_document") {
+      const isWrite = key.includes("write");
+      if (docTarget) {
+        return {
+          short: isEn ? isWrite ? "Drafting doc" : "Revising doc" : isWrite ? "\u64B0\u5199\u65B0\u6587\u7A3F" : "\u4FEE\u8BA2\u6587\u7A3F\u5185\u5BB9",
+          detail: isEn ? `${isWrite ? "Drafting" : "Revising"} ${baseName}.` : `\u6B63\u5728${isWrite ? "\u64B0\u5199" : "\u4FEE\u8BA2"}\u300A${baseName}\u300B\u7684\u5185\u5BB9\u4E0E\u6392\u7248\u3002`
+        };
+      }
+      return {
+        short: isEn ? isWrite ? "Creating file" : "Updating work" : isWrite ? "\u751F\u6210\u4EA7\u51FA\u6587\u4EF6" : "\u8C03\u6574\u5B9E\u73B0\u7EC6\u8282",
+        detail: isEn ? baseName ? `Updating ${baseName}.` : "Updating project deliverables." : baseName ? `\u6B63\u5728\u66F4\u65B0\u300A${baseName}\u300B\u7684\u6539\u52A8\u5185\u5BB9\u3002` : "\u6B63\u5728\u4FEE\u6539\u5E76\u5B8C\u5584\u5F53\u524D\u4EA7\u51FA\u5185\u5BB9\u3002"
+      };
+    }
+    if (key === "bash" || key === "run_command" || key === "exec_command" || key === "shell" || key === "terminal_start" || key === "terminal_write") {
+      const cmd = String(inp.command || inp.CommandLine || inp.cmd || "").toLowerCase();
+      if (/\b(?:test|pytest|vitest|jest|mocha|check)\b/.test(cmd)) {
+        return {
+          short: isEn ? "Running checks" : "\u6267\u884C\u6D4B\u8BD5\u9A8C\u6536",
+          detail: isEn ? "Running automated checks to verify quality." : "\u6B63\u5728\u8FD0\u884C\u81EA\u52A8\u5316\u68C0\u67E5\uFF0C\u786E\u8BA4\u6539\u52A8\u7A33\u5B9A\u65E0\u56DE\u5F52\u3002"
+        };
+      }
+      if (/\b(?:build|bundle|pack|compile|tsc|vite|esbuild)\b/.test(cmd)) {
+        return {
+          short: isEn ? "Building output" : "\u6267\u884C\u6821\u9A8C\u6784\u5EFA",
+          detail: isEn ? "Building and validating the deliverable package." : "\u6B63\u5728\u7F16\u8BD1\u6253\u5305\u5E76\u6838\u9A8C\u6700\u65B0\u4EA7\u7269\u3002"
+        };
+      }
+      if (/\b(?:screenshot|playwright|chrome|ffmpeg|render)\b/.test(cmd)) {
+        return {
+          short: isEn ? "Rendering preview" : "\u6E32\u67D3\u9884\u89C8\u6838\u9A8C",
+          detail: isEn ? "Rendering preview assets for visual inspection." : "\u6B63\u5728\u6E32\u67D3\u6700\u65B0\u9884\u89C8\u6548\u679C\u4EE5\u4FBF\u590D\u6838\u68C0\u67E5\u3002"
+        };
+      }
+      return {
+        short: isEn ? "Running check" : "\u6267\u884C\u672C\u5730\u6838\u9A8C",
+        detail: isEn ? "Executing verification steps in the workspace." : "\u6B63\u5728\u672C\u5730\u6267\u884C\u6821\u9A8C\u4E0E\u73AF\u5883\u68C0\u67E5\u6B65\u9AA4\u3002"
+      };
+    }
+    if (key === "grep" || key === "grep_search" || key === "find" || key === "glob" || key === "find_by_name" || key === "ls" || key === "list_dir") {
+      return {
+        short: isEn ? "Searching repo" : "\u68C0\u7D22\u9879\u76EE\u8D44\u6599",
+        detail: isEn ? "Searching the workspace for relevant files and clues." : "\u6B63\u5728\u68B3\u7406\u76EE\u5F55\u7ED3\u6784\u5E76\u5B9A\u4F4D\u5173\u8054\u6587\u4EF6\u3002"
+      };
+    }
+    if (key === "search_web" || key === "browser" || key === "fetch") {
+      return {
+        short: isEn ? "Researching web" : "\u68C0\u7D22\u53C2\u8003\u8D44\u6599",
+        detail: isEn ? "Gathering external references and live information." : "\u6B63\u5728\u8054\u7F51\u68C0\u7D22\u5916\u90E8\u53C2\u8003\u8D44\u6599\u4E0E\u6700\u65B0\u4FE1\u606F\u3002"
+      };
+    }
+    if (key === "invoke_subagent" || key === "spawn_agent" || key === "agent" || key === "task" || key === "subtask") {
+      return {
+        short: isEn ? "Splitting subtask" : "\u62C6\u5206\u5E76\u884C\u5B50\u6D3B",
+        detail: isEn ? "Delegating parallel helper subtasks to speed up delivery." : "\u6B63\u5728\u62C6\u5206\u72EC\u7ACB\u5B50\u4EFB\u52A1\u5E76\u884C\u52A0\u901F\u63A8\u8FDB\u3002"
+      };
+    }
+    if (key === "send_to_session") {
+      return {
+        short: isEn ? "Dispatching ticket" : "\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355",
+        detail: isEn ? "Handing off work to an independent ticket or collaborator session." : "\u6B63\u5728\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355\u6216\u8DE8\u4F1A\u8BDD\u534F\u540C\u4EFB\u52A1\u3002"
+      };
+    }
+    if (key === "run_workflow") {
+      return {
+        short: isEn ? "Running workflow" : "\u8FD0\u884C\u7F16\u6392\u6D41\u7A0B",
+        detail: isEn ? "Running a multi-step automated workflow script." : "\u6B63\u5728\u8FD0\u884C\u591A\u9636\u6BB5\u7F16\u6392\u5DE5\u4F5C\u6D41\u811A\u672C\u3002"
+      };
+    }
+    if (key === "swarm") {
+      return {
+        short: isEn ? "Coordinating swarm" : "\u62C9\u8D77\u5E76\u884C\u8702\u7FA4",
+        detail: isEn ? "Spawning parallel swarm workers to divide the workload." : "\u6B63\u5728\u62C9\u8D77\u5E76\u884C\u8702\u7FA4\u6210\u5458\u5206\u7247\u63A8\u8FDB\u3002"
+      };
+    }
+    if (key === "create_worker" || key === "create_workers" || key === "start_team" || key === "send_to_worker") {
+      return {
+        short: isEn ? "Coordinating team" : "\u62C6\u6D3E\u6210\u5458\u63A8\u8FDB",
+        detail: isEn ? "Assigning and coordinating team members across stages." : "\u6B63\u5728\u7EDF\u7B79\u5206\u5DE5\u5E76\u5411\u6210\u5458\u6D3E\u53D1\u6267\u884C\u4EFB\u52A1\u3002"
+      };
+    }
+    if (key === "send_to_lead") {
+      return {
+        short: isEn ? "Submitting report" : "\u6C47\u603B\u63D0\u4EA4\u8FDB\u5C55",
+        detail: isEn ? "Organizing deliverables and reporting back to Lead." : "\u6B63\u5728\u6C47\u603B\u9636\u6BB5\u4EA7\u51FA\u4E0E\u9A8C\u8BC1\u7ED3\u679C\u5E76\u63D0\u4EA4\u6C47\u62A5\u3002"
+      };
+    }
+    if (key.includes("sound") || key.includes("audio")) {
+      return {
+        short: isEn ? "Tuning audio" : "\u7B5B\u9009\u8C03\u6821\u97F3\u9891",
+        detail: isEn ? "Selecting and balancing audio tracks." : "\u6B63\u5728\u7B5B\u9009\u7D20\u6750\u5E76\u7CBE\u7EC6\u8C03\u6821\u97F3\u9891\u5C42\u6B21\u3002"
+      };
+    }
+    if (key.includes("image") || key.includes("design")) {
+      return {
+        short: isEn ? "Crafting visuals" : "\u6253\u78E8\u89C6\u89C9\u65B9\u6848",
+        detail: isEn ? "Refining visual layout and design output." : "\u6B63\u5728\u751F\u6210\u4E0E\u6253\u78E8\u89C6\u89C9\u5448\u73B0\u65B9\u6848\u3002"
+      };
+    }
+    return {
+      short: isEn ? "Working on task" : "\u63A8\u8FDB\u5F53\u524D\u4EFB\u52A1",
+      detail: isEn ? "Actively processing the assigned task." : "\u6B63\u5728\u6309\u76EE\u6807\u7A33\u6B65\u63A8\u8FDB\u5F53\u524D\u4EFB\u52A1\u3002"
+    };
+  }
+  function buildNodeShortStatus(node, locale = "zh-CN") {
+    const isEn = String(locale || "").toLowerCase().startsWith("en");
+    const phase = String(node?.phase || "idle").toLowerCase();
+    if (node?.kind === "lead") {
+      const total = Number(node?.workerCount || 0);
+      const active = Number(node?.runningWorkerCount || 0);
+      const waiting = Number(node?.waitingWorkerCount || 0);
+      const done = Number(node?.doneWorkerCount || 0);
+      if (total === 0) return isEn ? "Ready to coordinate" : "\u7B49\u5F85\u53D1\u8D77\u534F\u540C";
+      if (active === 0 && waiting === 0 && done === total) {
+        return isEn ? `${total} members \xB7 All delivered` : `${total} \u4F4D\u6210\u5458 \xB7 \u5168\u90E8\u5DF2\u4EA4\u4ED8`;
+      }
+      const parts = [];
+      if (active > 0) parts.push(isEn ? `${active} active` : `${active} \u8FDB\u884C\u4E2D`);
+      if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} \u5F85\u786E\u8BA4`);
+      if (done > 0) parts.push(isEn ? `${done} delivered` : `${done} \u5DF2\u4EA4\u4ED8`);
+      return parts.join(" \xB7 ") || (isEn ? `${total} members` : `\u5171 ${total} \u4F4D\u6210\u5458`);
+    }
+    if (phase === "error") return isEn ? "Needs attention" : "\u9047\u5230\u5361\u70B9\u5F85\u770B";
+    if (phase === "waiting") return isEn ? "Needs sign-off" : "\u7B49\u4F60\u786E\u8BA4\u62CD\u677F";
+    if (phase === "running") {
+      if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
+      return isEn ? "In progress" : "\u6B63\u5728\u63A8\u8FDB\u4EFB\u52A1";
+    }
+    if (phase === "done" || Number(node?.reportCount || 0) > 0) {
+      return isEn ? "Delivered" : "\u5DF2\u5B8C\u6210\u4EA4\u4ED8";
+    }
+    if (Number(node?.dispatchCount || 0) > 0) {
+      return isEn ? "Preparing work" : "\u63A5\u5355\u51C6\u5907\u4E2D";
+    }
+    return isEn ? "Standing by" : "\u5C31\u4F4D\u5F85\u6D3E\u5355";
+  }
+  function buildNodeCardSummary(node, locale = "zh-CN") {
+    const isEn = String(locale || "").toLowerCase().startsWith("en");
+    const phase = String(node?.phase || "idle").toLowerCase();
+    if (node?.kind === "lead") {
+      return buildNodeShortStatus(node, locale);
+    }
+    if (phase === "running") {
+      const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 40, locale);
+      if (node?.liveToolHuman?.short && goal) {
+        return clipChars(isEn ? `${node.liveToolHuman.short} \xB7 ${goal}` : `${node.liveToolHuman.short}\uFF0C${goal}`, 48);
+      }
+      if (node?.liveToolHuman?.detail) return clipChars(node.liveToolHuman.detail, 48);
+      if (goal) return clipChars(isEn ? `Working on: ${goal}` : `\u6B63\u5728\u63A8\u8FDB\uFF1A${goal}`, 48);
+      return isEn ? "Working on assigned deliverables." : "\u6B63\u5728\u6309\u5206\u5DE5\u76EE\u6807\u63A8\u8FDB\u5F53\u524D\u4EA7\u51FA\u3002";
+    }
+    if (phase === "waiting") {
+      const out = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
+      if (out) return out;
+      return isEn ? "Paused and waiting for your confirmation." : "\u9636\u6BB5\u6210\u679C\u5DF2\u6574\u7406\u597D\uFF0C\u6B63\u5728\u7B49\u4F60\u786E\u8BA4\u62CD\u677F\u3002";
+    }
+    if (phase === "error") {
+      const err = sanitizeHumanText(node?.errorText || node?.latestOutputRaw || "", 48);
+      if (err) return err;
+      return isEn ? "Execution hit a blocker; open chat to review." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\u5361\u70B9\uFF0C\u5EFA\u8BAE\u70B9\u8FDB\u4F1A\u8BDD\u67E5\u770B\u5904\u7406\u3002";
+    }
+    const outcome = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
+    if (outcome) return outcome;
+    if (node?.relatedDocPath) {
+      const docName = String(node.relatedDocPath).split("/").pop();
+      return isEn ? `Delivered document ${docName}` : `\u5DF2\u6574\u7406\u5E76\u4EA7\u51FA\u6587\u7A3F\u300A${docName}\u300B`;
+    }
+    return isEn ? "Ready for the next assignment." : "\u5DF2\u5C31\u4F4D\u5F85\u547D\uFF0C\u7B49\u5F85\u4E3B\u63A7\u6D3E\u53D1\u4E0B\u4E00\u6B65\u4EFB\u52A1\u3002";
+  }
+  function buildNodeHumanSummary(node, locale = "zh-CN") {
+    const isEn = String(locale || "").toLowerCase().startsWith("en");
+    const phase = String(node?.phase || "idle").toLowerCase();
+    if (node?.kind === "lead") {
+      const total = Number(node?.workerCount || 0);
+      if (total === 0) {
+        return isEn ? "No collaboration members yet. Add roles or launch a team template below." : "\u5F53\u524D\u4F1A\u8BDD\u5C1A\u672A\u62C6\u6D3E\u534F\u540C\u6210\u5458\uFF0C\u53EF\u5728\u5E95\u90E8\u5FEB\u6377\u6DFB\u52A0\u89D2\u8272\u6216\u5957\u7528\u56E2\u961F\u6A21\u677F\u3002";
+      }
+      return isEn ? `Coordinating ${total} team member(s). Select any card to inspect deliverables or jump to its chat.` : `\u5F53\u524D\u7EDF\u7B79 ${total} \u4F4D\u534F\u540C\u6210\u5458\uFF0C\u70B9\u51FB\u4EFB\u610F\u5361\u7247\u53EF\u67E5\u770B\u5177\u4F53\u4EA7\u51FA\u3001\u6587\u6863\u6216\u76F4\u8FBE\u5BF9\u5E94\u4F1A\u8BDD\u3002`;
+    }
+    if (phase === "running" && node?.liveToolHuman?.detail) {
+      const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 64, locale);
+      return goal ? `${node.liveToolHuman.detail}\uFF08\u5F53\u524D\u76EE\u6807\uFF1A${goal}\uFF09` : node.liveToolHuman.detail;
+    }
+    const substantive = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 110, locale);
+    if (substantive) return substantive;
+    if (phase === "error") {
+      return sanitizeHumanText(node?.errorText || "", 100) || (isEn ? "Hit an execution issue." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\u5361\u70B9\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u67E5\u770B\u3002");
+    }
+    return isEn ? "Standing by and ready for assignment." : "\u5DF2\u5C31\u4F4D\u5F85\u547D\uFF0C\u968F\u65F6\u53EF\u63A5\u6536\u6D3E\u5355\u3002";
+  }
+  function classifyNodeStage(node) {
+    if (!node) return 1;
+    if (node.kind === "lead") return 0;
+    const text = `${node.role || ""} ${node.label || ""}`.toLowerCase();
+    if (/(核查|审查|审阅|测试|质检|巡检|验收|终审|复核|校审|review|audit|qa|test|verify|uat|accept|check)/.test(text)) {
+      return 2;
+    }
+    return 1;
+  }
+  function extractDocPathsFromText(text, workingDir = "") {
+    if (typeof text !== "string" || !text.trim()) return [];
+    const normWorkdir = String(workingDir || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    const found = [];
+    const seen = /* @__PURE__ */ new Set();
+    const patterns = [
+      /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))>/gi,
+      /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))\)/gi,
+      /["'`]((?:\/Users\/|\/Volumes\/|\/home\/|~\/|[A-Za-z0-9_\u4e00-\u9fff./-]+)[^"'`\r\n]{1,320}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))["'`]/gi,
+      /((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？)\]}）】》]{2,320}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))/gi
+    ];
+    const pushPath = (raw) => {
+      let p = String(raw || "").trim().replace(/^file:\/\//i, "").replace(/\\+$/, "");
+      if (!p || !DOC_EXT_RE.test(p)) return;
+      if (p.includes("%")) {
+        try {
+          p = decodeURIComponent(p);
+        } catch {
+        }
+      }
+      if (/[\x00-\x1f\x7f]|(?:^|[\\/])\.\.(?:[\\/]|$)|^[a-z][\w+.-]*:|^\/\//i.test(p)) return;
+      if (p.includes("/Library/Application Support/Cindy") || p.includes("/.agents/")) return;
+      if (normWorkdir && p.startsWith(`${normWorkdir}/`)) {
+        p = p.slice(normWorkdir.length + 1);
+      }
+      if (!seen.has(p)) {
+        seen.add(p);
+        found.push(p);
+      }
+    };
+    for (const re of patterns) {
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        pushPath(m[1] || m[0]);
+        if (found.length >= 6) return found;
+      }
+    }
+    return found;
+  }
+  function formatModelDisplay(rawModel) {
+    if (typeof rawModel !== "string") return null;
+    let clean = rawModel.trim();
+    if (!clean) return null;
+    clean = clean.replace(/\s*\([^)]*\)\s*$/g, "").trim();
+    const stripped = clean.includes("/") ? clean.split("/").pop().trim() : clean;
+    const low = stripped.toLowerCase();
+    if (!low || low === "auto" || low === "default" || low === "inherit") return null;
+    if (low.includes("gemini") || /^(?:neon|carbon|helium|hydrogen|argon)\b/.test(low)) {
+      if (low.includes("neon")) return { brand: "gemini", name: "Gemini Neon" };
+      if (low.includes("carbon")) return { brand: "gemini", name: "Gemini Carbon" };
+      if (low.includes("helium")) return { brand: "gemini", name: "Gemini Helium" };
+      if (low.includes("hydrogen")) return { brand: "gemini", name: "Gemini Hydrogen" };
+      if (low.includes("argon")) return { brand: "gemini", name: "Gemini Argon" };
+      const verMatch = stripped.match(/gemini[-_\s]*(\d+(?:\.\d+)?)[-_\s]*(pro|flash[-_\s]*lite|flash|ultra)?/i);
+      if (verMatch) {
+        const ver = verMatch[1];
+        const tier = verMatch[2] ? " " + verMatch[2].replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()) : "";
+        return { brand: "gemini", name: clipChars(`Gemini ${ver}${tier}`, 16) };
+      }
+      return { brand: "gemini", name: "Gemini" };
+    }
+    if (/(?:^|[-_/])gpt[-_\s]*\d|^o[134](?:[-_]|$)|^chatgpt/i.test(low)) {
+      const gptVer = stripped.match(/gpt[-_\s]*(\d+(?:\.\d+)?)(?:[-_\s]*(mini|nano|turbo))?/i);
+      if (gptVer) {
+        const tier = gptVer[2] ? ` ${gptVer[2].toLowerCase()}` : "";
+        return { brand: "openai", name: clipChars(`GPT-${gptVer[1]}${tier}`, 16) };
+      }
+      const oVer = stripped.match(/^(o[134])(?:[-_\s]*(mini|pro))?/i);
+      if (oVer) {
+        const tier = oVer[2] ? ` ${oVer[2].toLowerCase()}` : "";
+        return { brand: "openai", name: clipChars(`${oVer[1].toLowerCase()}${tier}`, 16) };
+      }
+      return { brand: "openai", name: "GPT" };
+    }
+    if (low.includes("claude")) {
+      if (low.includes("opus")) return { brand: "claude", name: "Claude Opus" };
+      if (low.includes("sonnet")) return { brand: "claude", name: "Claude Sonnet" };
+      if (low.includes("haiku")) return { brand: "claude", name: "Claude Haiku" };
+      return { brand: "claude", name: "Claude" };
+    }
+    if (low.includes("deepseek")) {
+      if (low.includes("flash")) return { brand: "deepseek", name: "DeepSeek Flash" };
+      const dsVer = stripped.match(/deepseek[-_\s]*([vr]\d+(?:\.\d+)?)/i);
+      if (dsVer) return { brand: "deepseek", name: `DeepSeek ${dsVer[1].toUpperCase()}` };
+      return { brand: "deepseek", name: "DeepSeek" };
+    }
+    if (low.includes("qwen")) {
+      const qVer = stripped.match(/qwen[-_\s]*(\d+(?:\.\d+)?)/i);
+      if (qVer) return { brand: "qwen", name: `Qwen ${qVer[1]}` };
+      return { brand: "qwen", name: "Qwen" };
+    }
+    const pretty = stripped.replace(/[-_]+/g, " ").replace(/\b([a-z])([a-z]*)/g, (_, a, b) => a.toUpperCase() + b).trim();
+    return pretty ? { brand: "generic", name: clipChars(pretty, 16) } : null;
+  }
 
-function replyOk(callId, structuredContent, textSummary = 'OK', extra = {}) {
-  return cindy.send({
-    type: 'tool-result',
-    callId,
-    ok: true,
-    result: {
-      content: [{ type: 'text', text: textSummary }],
-      structuredContent,
-      ...extra,
+  // src/flow/flowEngine.js
+  var ORCA_ACTIONS = /* @__PURE__ */ new Set([
+    "start_team",
+    "end_team",
+    "create_worker",
+    "create_workers",
+    "send_to_worker",
+    "interrupt_worker",
+    "list_workers",
+    "read_worker",
+    "worker_status",
+    "update_worker",
+    "set_worker_runtime",
+    "get_workspace_info",
+    "archive_worker",
+    "delete_worker",
+    "remove_worker",
+    "get_worker_queue_status",
+    "update_queued_message",
+    "cancel_queued_message",
+    "merge_queued_messages"
+  ]);
+  var SUBAGENT_ACTIONS = /* @__PURE__ */ new Set([
+    "invoke_subagent",
+    "send_message",
+    "spawn_agent",
+    "Agent",
+    "Task"
+  ]);
+  var FLOW_PRESETS_KV_KEY = "studioFlowTeamPresets";
+  var FLOW_ROLES_KV_KEY = "studioFlowPersonalRoles";
+  var DIGEST_TTL_MS = 6e3;
+  var SESSION_INDEX_TTL_MS = 12e3;
+  var WORKER_ACT_ACTIVE_TTL_MS = 5e3;
+  var WORKER_ACT_IDLE_TTL_MS = 3e4;
+  var LIVE_POLL_BYPASS_MS = 12e3;
+  var REMOTE_LIVE_POLL_BYPASS_MS = 6e3;
+  var FEED_IDLE_CACHE_TTL_MS = 6e3;
+  var RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1e3;
+  var CROSS_SESSION_GRACE_MS = 15 * 60 * 1e3;
+  var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
+  var DEFAULT_FLOW_PRESETS = [
+    {
+      id: "agile-trio",
+      name: "\u7814\u53D1\u534F\u540C\u4E09\u4EBA\u7EC4",
+      description: "\u5F00\u53D1\u5B9E\u73B0 \u2192 \u72EC\u7ACB\u6D4B\u8BD5 \u2192 \u4EE3\u7801\u5BA1\u67E5\u8F7B\u91CF\u95ED\u73AF\uFF0C\u9002\u5408\u529F\u80FD\u5F00\u53D1\u4E0E\u5FEB\u901F\u8FED\u4EE3\u3002",
+      builtin: true,
+      roles: [
+        { id: "developer", role: "\u5F00\u53D1", label: "developer", prompt: "\u627F\u63A5\u5177\u4F53\u529F\u80FD\u5F00\u53D1\u4E0E\u81EA\u6D4B\u4FEE\u590D\uFF0C\u5B8C\u6210\u540E\u6309\u6539\u52A8\u6E05\u5355\u548C\u9A8C\u8BC1\u7ED3\u679C\u5411\u4E3B\u63A7\u6C47\u62A5\u3002" },
+        { id: "tester", role: "\u6D4B\u8BD5", label: "tester", prompt: "\u72EC\u7ACB\u9A8C\u8BC1\u529F\u80FD\u95ED\u73AF\u4E0E\u8FB9\u754C\u5F02\u5E38\uFF0C\u7F16\u5199\u5E76\u8FD0\u884C\u81EA\u52A8\u5316\u6D4B\u8BD5\uFF0C\u53D1\u73B0\u95EE\u9898\u7ED9\u51FA\u6E05\u6670\u590D\u73B0\u4E0E\u6253\u56DE\u5EFA\u8BAE\u3002" },
+        { id: "reviewer", role: "\u5BA1\u67E5", label: "reviewer", prompt: "\u53EA\u8BFB\u6838\u67E5\u4EE3\u7801\u8D28\u91CF\u3001\u5B89\u5168\u8FB9\u754C\u4E0E\u9700\u6C42\u4E00\u81F4\u6027\uFF0C\u7ED9\u51FA\u660E\u786E\u901A\u8FC7\u6216\u9700\u4FEE\u6539\u7ED3\u8BBA\u3002" }
+      ]
     },
-  });
-}
-
-function replyErr(callId, message) {
-  return cindy.send({
-    type: 'tool-result',
-    callId,
-    ok: true,
-    result: {
-      isError: true,
-      content: [{ type: 'text', text: String(message || 'Operation failed.') }],
+    {
+      id: "content-studio",
+      name: "\u5185\u5BB9\u4E0E\u5F71\u89C6\u5236\u4F5C\u7EC4",
+      description: "\u7B56\u5212/\u5206\u955C \u2192 \u6587\u6848\u64B0\u5199 \u2192 \u5BA1\u6821\u6838\u67E5\u5E76\u884C\u63A8\u8FDB\uFF0C\u9002\u5408\u4E13\u9898\u7A3F\u4EF6\u4E0E\u77ED\u7247\u5236\u7247\u3002",
+      builtin: true,
+      roles: [
+        { id: "planner", role: "\u7B56\u5212\u5206\u955C", label: "planner", prompt: "\u68B3\u7406\u7ED3\u6784\u65B9\u6848\u4E0E\u753B\u9762\u5B9A\u8C03\uFF0C\u7ED9\u51FA\u6E05\u6670\u5907\u9009\u65B9\u5411\u4F9B\u62CD\u677F\u3002" },
+        { id: "writer", role: "\u6587\u6848\u64B0\u5199", label: "writer", prompt: "\u6309\u786E\u8BA4\u65B9\u5411\u64B0\u5199\u6B63\u6587\u3001\u6807\u9898\u4E0E\u914D\u5957\u8BF4\u660E\uFF0C\u4FDD\u6301\u81EA\u7136\u4EBA\u8BDD\u98CE\u683C\u3002" },
+        { id: "checker", role: "\u903B\u8F91\u6838\u67E5", label: "checker", prompt: "\u53EA\u8BFB\u590D\u6838\u4E8B\u5B9E\u3001\u65F6\u95F4\u7EBF\u4E0E\u7EC6\u8282\u4E00\u81F4\u6027\uFF0C\u6807\u51FA\u9700\u4FEE\u6B63\u9879\u6216\u7B7E\u53D1\u901A\u8FC7\u3002" }
+      ]
     },
-  });
-}
-
-async function callWorker(method, params, timeoutMs = 45000) {
-  const res = await cindy.node.request({ method, params, timeoutMs });
-  if (!res || !res.ok) {
-    throw new Error(res?.message || `Worker request failed: ${method}`);
-  }
-  return res.result;
-}
-
-function parseMcpJson(result) {
-  if (!result || result.isError) {
-    const errText = result?.content?.find((b) => b.type === 'text')?.text || 'Host tool failed';
-    throw new Error(errText);
-  }
-  if (result.structuredContent && typeof result.structuredContent === 'object') {
-    return result.structuredContent;
-  }
-  const text = result.content?.find((b) => b.type === 'text')?.text;
-  if (!text) return {};
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { rawText: text };
-  }
-}
-
-// Per-session editor state persistence (full fidelity in memory + compact backup in /kv)
-const MAX_STORED_SESSIONS = 16;
-const MAX_DOCS_PER_SESSION = 12;
-const MAX_KV_STATE_BYTES = 44000;
-const sessionStateStore = new Map();
-const pickedDirsByScope = new Map();    // scopeKey -> Set<absDir>
-const autoDirsByScope = new Map();      // scopeKey -> Set<absDir>
-const autoFilesByScope = new Map();     // scopeKey -> Set<absFile>
-const dismissedDirsByScope = new Map(); // scopeKey -> Set<absDir>
-const uiHeartbeatByScope = new Map();   // scopeKey -> timestamp ms
-const activeConsumerSessions = new Set(); // sessionId strings from ui-consumers
-let lastActiveUiScopeKey = '';
-let pendingOpenFileRequest = null; // { id, path, createdAt, resolve }
-let kvHydratePromise = null;
-let kvPersistTimer = null;
-
-const UI_HEARTBEAT_TTL_MS = 6500;
-
-function touchUiHeartbeat(scopeKey) {
-  if (!scopeKey) return;
-  const now = Date.now();
-  uiHeartbeatByScope.set(scopeKey, now);
-  lastActiveUiScopeKey = scopeKey;
-}
-
-function hasActiveUiClient() {
-  const now = Date.now();
-  for (const [k, ts] of uiHeartbeatByScope.entries()) {
-    if (now - ts <= UI_HEARTBEAT_TTL_MS) return true;
-    uiHeartbeatByScope.delete(k);
-  }
-  return false;
-}
-
-function consumePendingOpenFile(scopeKey, openedPath = null) {
-  const req = pendingOpenFileRequest;
-  if (!req) return null;
-  if (Date.now() - req.createdAt > 15_000) {
-    pendingOpenFileRequest = null;
-    try { req.resolve(false); } catch {}
-    return null;
-  }
-  if (openedPath && openedPath !== req.path) {
-    return null;
-  }
-  // Ensure the receiving scope is authorized to read this file immediately
-  if (scopeKey) {
-    getOrCreateSet(autoFilesByScope, scopeKey).add(req.path);
-  }
-  pendingOpenFileRequest = null;
-  try { req.resolve(true); } catch {}
-  return { id: req.id, path: req.path };
-}
-
-function normalizeSessionId(id) {
-  if (typeof id !== 'string') return '';
-  const trimmed = id.trim();
-  if (!trimmed) return '';
-  const parts = trimmed.split('::');
-  return parts[parts.length - 1].trim() || trimmed;
-}
-
-function resolveScopeKey(sessionId, workingDir) {
-  const sid = normalizeSessionId(sessionId);
-  if (sid) return `s:${sid}`;
-  const dir = normalizeDirPath(workingDir);
-  if (dir) return `d:${dir}`;
-  return '__global__';
-}
-
-function getOrCreateSet(map, scopeKey) {
-  const k = scopeKey || '__global__';
-  let s = map.get(k);
-  if (!s) {
-    s = new Set();
-    map.set(k, s);
-  }
-  return s;
-}
-
-function isCindyInternalHostPath(p) {
-  const norm = String(p || '').replace(/\\/g, '/');
-  return (
-    norm.includes('/Library/Application Support/Cindy/') ||
-    norm.includes('/Library/Application Support/CindyGlobal/') ||
-    norm.includes('/.agents/') ||
-    norm.includes('/.claude/') ||
-    norm.includes('/.codex/') ||
-    norm.includes('/.gemini/') ||
-    norm.includes('/.config/magpie/')
-  );
-}
-
-const sessionCorpusCache = new Map(); // sessionId -> { corpus, fetchedAt }
-const SESSION_CORPUS_TTL_MS = 8_000;
-
-function getAuthPayload(sessionId, workingDir) {
-  const k = resolveScopeKey(sessionId, workingDir);
-  const picked = pickedDirsByScope.get(k);
-  const autoD = autoDirsByScope.get(k);
-  const autoF = autoFilesByScope.get(k);
-  const dismissed = dismissedDirsByScope.get(k);
-  const manualRoots = new Set();
-  if (picked) {
-    for (const d of picked) manualRoots.add(d);
-  }
-  const autoRoots = new Set();
-  if (autoD) {
-    for (const d of autoD) {
-      if (isCindyInternalHostPath(d)) continue;
-      if (!dismissed?.has(d) && !manualRoots.has(d)) autoRoots.add(d);
+    {
+      id: "doc-review-duo",
+      name: "\u516C\u6587\u4E0E\u6750\u6599\u590D\u6838\u7EC4",
+      description: "\u4E3B\u7B14\u64B0\u5199 \u2192 \u683C\u5F0F\u4E0E\u6570\u636E\u6821\u5BA1\u53CC\u4EBA\u534F\u4F5C\uFF0C\u4EA7\u51FA\u76F4\u63A5\u8FDB\u300C\u6587\u6863\u300D\u9875\u7B7E\u5BA1\u6539\u3002",
+      builtin: true,
+      roles: [
+        { id: "drafter", role: "\u6750\u6599\u4E3B\u7B14", label: "drafter", prompt: "\u6309\u8981\u6C42\u8D77\u8349\u6216\u4FEE\u8BA2\u6B63\u5F0F\u6587\u6863\uFF0C\u4FDD\u7559\u6E05\u6670\u7ED3\u6784\u4E0E\u51C6\u786E\u6570\u636E\u3002" },
+        { id: "proofreader", role: "\u683C\u5F0F\u6821\u5BA1", label: "proofreader", prompt: "\u9010\u9879\u6838\u5BF9\u683C\u5F0F\u89C4\u8303\u3001\u53E3\u5F84\u4E00\u81F4\u4E0E\u7B97\u672F\u52A0\u603B\uFF0C\u6807\u51FA\u4FEE\u6B63\u9879\u6216\u786E\u8BA4\u53EF\u5B9A\u7A3F\u3002" }
+      ]
     }
-  }
-  const files = new Set();
-  if (autoF) {
-    for (const f of autoF) {
-      if (isCindyInternalHostPath(f)) continue;
-      files.add(f);
-    }
-  }
-  return {
-    extraRoots: [...manualRoots],
-    autoRoots: [...autoRoots],
-    extraFiles: [...files],
-  };
-}
-
-function hasBoundedMatch(haystack, needle) {
-  if (!haystack || !needle) return false;
-  const startsAscii = /^[A-Za-z0-9_]/.test(needle);
-  let from = 0;
-  while (true) {
-    const idx = haystack.indexOf(needle, from);
-    if (idx < 0) return false;
-    const before = idx > 0 ? haystack[idx - 1] : '';
-    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : '';
-    const beforeOk = !before || !(startsAscii && /[A-Za-z0-9_-]/.test(before));
-    const afterOk = !after || !/[A-Za-z0-9_.-]/.test(after);
-    if (beforeOk && afterOk) return true;
-    from = idx + 1;
-  }
-}
-
-function collectTextLeaves(value, out, depth = 0) {
-  if (value === null || value === undefined || depth > 8 || out.length >= 2000) return;
-  if (typeof value === 'string') {
-    if (value) out.push(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectTextLeaves(item, out, depth + 1);
-    return;
-  }
-  if (typeof value === 'object') {
-    for (const val of Object.values(value)) {
-      collectTextLeaves(val, out, depth + 1);
-    }
-  }
-}
-
-function extractMessageCorpusText(messages) {
-  const parts = [];
-  for (const m of Array.isArray(messages) ? messages : []) {
-    if (!m) continue;
-    const content = m.content !== undefined ? m.content : m;
-    collectTextLeaves(content, parts, 0);
-  }
-  return parts.join('\n');
-}
-
-const DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)$/i;
-
-function extractCandidatePathsFromCorpus(corpus) {
-  if (!corpus || typeof corpus !== 'string') return [];
-  const docCandidates = new Set();
-  const otherCandidates = new Set();
-  const MAX_TOTAL = 400;
-
-  const pushCandidate = (rawVal) => {
-    if (docCandidates.size + otherCandidates.size >= MAX_TOTAL) return;
-    let val = String(rawVal || '').trim();
-    // Strip trailing backslashes left over from escaped JSON quotes (e.g. \"...docx\")
-    val = val.replace(/\\+$/, '').trim();
-    if (!val || val.length < 4) return;
-    if (DOC_EXT_TAIL_RE.test(val)) {
-      docCandidates.add(val);
-    } else {
-      otherCandidates.add(val);
-    }
-  };
-
-  // Ordered from most explicit delimiters (supporting spaces & CJK/ASCII parens) to bare fallbacks
-  const patterns = [
-    // 1. Angle-bracketed paths (standard Markdown links for paths with spaces: [name](</Users/...>))
-    /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,420})>/gi,
-    // 2. Markdown link targets without angle brackets (supports one level of balanced ASCII parens & CJK parens)
-    /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,420})\)/gi,
-    // 3. Backtick-quoted paths
-    /`((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^`\r\n]{3,420})`/gi,
-    // 4. Single/double-quoted paths (supports spaces & parens inside shell/Python commands)
-    /["']((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'\r\n]{3,420})["']/gi,
-    // 5. Bare file:// URLs
-    /file:\/\/[^\s"'<>|`\r\n,;，；。！？]+/gi,
-    // 6. Bare paths with spaces ending in a known document extension
-    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
-    // 7. Generic bare path fallback (allows CJK parens inside folder/file names)
-    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()\[\]【】]{3,320}/g,
   ];
-
-  for (const re of patterns) {
-    let m;
-    while ((m = re.exec(corpus)) !== null) {
-      pushCandidate(m[1] || m[0] || '');
-      if (docCandidates.size + otherCandidates.size >= MAX_TOTAL) break;
-    }
-  }
-  return [...docCandidates, ...otherCandidates];
-}
-
-function normalizeDirPath(dir) {
-  if (typeof dir !== 'string') return '';
-  const trimmed = dir.trim();
-  if (!trimmed) return '';
-  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') : trimmed;
-}
-
-function utf8ByteLength(str) {
-  try {
-    return new TextEncoder().encode(str).length;
-  } catch {
-    return str.length * 2;
-  }
-}
-
-const ALLOWED_VIEW_MODES = new Set(['word', 'md', 'txt', 'srt', 'html', 'pdf']);
-const ALLOWED_SUB_MODES = new Set(['read', 'source', 'preview']);
-
-function sanitizeDocState(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const viewMode = ALLOWED_VIEW_MODES.has(raw.viewMode) ? raw.viewMode : 'word';
-  const mdSub = ALLOWED_SUB_MODES.has(raw.mdSub) ? raw.mdSub : 'read';
-  const scrollTop = Number.isFinite(Number(raw.scrollTop)) ? Math.max(0, Math.round(Number(raw.scrollTop))) : 0;
-  const baseMtimeMs = Number.isFinite(Number(raw.baseMtimeMs)) ? Number(raw.baseMtimeMs) : null;
-  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
-
-  const docxParagraphEdits = Array.isArray(raw.docxParagraphEdits)
-    ? raw.docxParagraphEdits
-      .filter((e) => e && Number.isInteger(Number(e.pIndex)) && typeof e.text === 'string')
-      .slice(0, 300)
-      .map((e) => ({ pIndex: Number(e.pIndex), text: e.text }))
-    : [];
-
-  const docxTableEdits = Array.isArray(raw.docxTableEdits)
-    ? raw.docxTableEdits
-      .filter((e) => e && typeof e.key === 'string' && typeof e.text === 'string')
-      .slice(0, 300)
-      .map((e) => ({
-        key: e.key,
-        tIndex: Number(e.tIndex) || 0,
-        rowIndex: Number(e.rowIndex) || 0,
-        colIndex: Number(e.colIndex) || 0,
-        text: e.text,
-      }))
-    : [];
-
-  const mdDirty = Boolean(raw.mdDirty);
-  const mdUndoStack = Array.isArray(raw.mdUndoStack)
-    ? raw.mdUndoStack.filter((s) => typeof s === 'string').slice(-20)
-    : [];
-  const mdDraft = (mdDirty || mdUndoStack.length > 0) && typeof raw.mdDraft === 'string'
-    ? raw.mdDraft
-    : null;
-
-  const stash = Array.isArray(raw.stash)
-    ? raw.stash
-      .filter((s) => s && typeof s.text === 'string' && s.text.length > 0)
-      .slice(0, 60)
-      .map((s) => ({
-        id: typeof s.id === 'string' ? s.id : `stash-${Date.now()}`,
-        text: s.text,
-        location: typeof s.location === 'string' ? s.location : '',
-        context: typeof s.context === 'string' ? s.context.slice(0, 800) : '',
-        target: s.target && typeof s.target === 'object' ? s.target : { kind: 'md-read' },
-        note: typeof s.note === 'string' ? s.note : '',
-        charOffset: Number.isInteger(Number(s.charOffset)) ? Number(s.charOffset) : -1,
-      }))
-    : [];
-
-  const stashGlobalNote = typeof raw.stashGlobalNote === 'string' ? raw.stashGlobalNote.slice(0, 2000) : '';
-
-  return {
-    updatedAt,
-    viewMode,
-    mdSub,
-    scrollTop,
-    baseMtimeMs,
-    docxParagraphEdits,
-    docxTableEdits,
-    mdDraft,
-    mdDirty,
-    mdUndoStack,
-    stash,
-    stashGlobalNote,
-  };
-}
-
-function sanitizeSessionSnapshot(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const workingDir = normalizeDirPath(raw.workingDir);
-  const activeDocPath = typeof raw.activeDocPath === 'string' && raw.activeDocPath.trim() ? raw.activeDocPath.trim() : null;
-  const consumedInputPath = typeof raw.consumedInputPath === 'string' && raw.consumedInputPath.trim() ? raw.consumedInputPath.trim() : null;
-  const sessionPaths = Array.isArray(raw.sessionPaths)
-    ? [...new Set(raw.sessionPaths.filter((p) => typeof p === 'string' && p.trim()).map((p) => p.trim()))].slice(0, 40)
-    : [];
-  const rawFilter = typeof raw.docFilter === 'string' ? raw.docFilter.trim() : 'all';
-  const docFilter = rawFilter && rawFilter !== 'session' ? rawFilter : 'all';
-  const showRepoDocs = Boolean(raw.showRepoDocs);
-  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
-  const manualEdits = {};
-  if (raw.manualEdits && typeof raw.manualEdits === 'object') {
-    const mEntries = Object.entries(raw.manualEdits)
-      .filter(([k, v]) => typeof k === 'string' && k.trim() && Number.isFinite(Number(v)))
-      .sort((a, b) => Number(b[1]) - Number(a[1]))
-      .slice(0, 60);
-    for (const [k, v] of mEntries) {
-      manualEdits[k.trim()] = Number(v);
-    }
-  }
-
-  const docs = {};
-  if (raw.docs && typeof raw.docs === 'object') {
-    const entries = Object.entries(raw.docs)
-      .filter(([k, v]) => typeof k === 'string' && k.trim() && v && typeof v === 'object')
-      .map(([k, v]) => [k.trim(), sanitizeDocState(v)])
-      .filter(([, v]) => Boolean(v))
-      .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
-      .slice(0, MAX_DOCS_PER_SESSION);
-    for (const [k, v] of entries) {
-      docs[k] = v;
-    }
-  }
-
-  return {
-    updatedAt,
-    workingDir,
-    activeDocPath,
-    consumedInputPath,
-    sessionPaths,
-    docFilter,
-    showRepoDocs,
-    manualEdits,
-    docs,
-  };
-}
-
-function pruneSessionStore() {
-  if (sessionStateStore.size <= MAX_STORED_SESSIONS) return;
-  const ordered = [...sessionStateStore.entries()].sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
-  sessionStateStore.clear();
-  for (const [k, v] of ordered.slice(0, MAX_STORED_SESSIONS)) {
-    sessionStateStore.set(k, v);
-  }
-}
-
-async function hydrateSessionStoreFromKv() {
-  if (kvHydratePromise) return kvHydratePromise;
-  kvHydratePromise = (async () => {
+  function safeJsonParse(str) {
+    if (typeof str !== "string") return null;
     try {
-      if (typeof fetch !== 'function') return;
-      const res = await fetch('/kv');
-      if (!res || !res.ok) return;
-      const kv = await res.json();
-      const saved = kv && typeof kv === 'object' ? kv.studioSessionStates : null;
-      if (saved && typeof saved === 'object') {
-        for (const [key, raw] of Object.entries(saved)) {
-          if (!key || typeof key !== 'string') continue;
-          const clean = sanitizeSessionSnapshot(raw);
-          if (!clean) continue;
-          const existing = sessionStateStore.get(key);
-          if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
-            sessionStateStore.set(key, clean);
-          }
-        }
-        pruneSessionStore();
-      }
-      const savedDirs = kv && typeof kv === 'object' ? kv.studioSessionPickedDirs : null;
-      if (savedDirs && typeof savedDirs === 'object') {
-        for (const [scopeKey, list] of Object.entries(savedDirs)) {
-          if (!scopeKey || !Array.isArray(list)) continue;
-          const set = getOrCreateSet(pickedDirsByScope, scopeKey);
-          for (const d of list) {
-            if (typeof d === 'string' && d.trim()) set.add(normalizeDirPath(d));
-          }
-        }
-      }
+      return JSON.parse(str);
     } catch {
-      // Non-fatal: in-memory store still works
+      return null;
     }
-  })();
-  return kvHydratePromise;
-}
+  }
+  function parseScopedSessionId(input) {
+    if (typeof input !== "string") return { scopedId: "", deviceId: null, rawSessionId: "", isRemote: false };
+    const trimmed = input.trim();
+    if (!trimmed) return { scopedId: "", deviceId: null, rawSessionId: "", isRemote: false };
+    const idx = trimmed.indexOf("::");
+    if (idx > 0 && idx < trimmed.length - 2) {
+      const deviceId = trimmed.slice(0, idx).trim();
+      const rawSessionId = trimmed.slice(idx + 2).trim();
+      return { scopedId: `${deviceId}::${rawSessionId}`, deviceId, rawSessionId, isRemote: true };
+    }
+    return { scopedId: trimmed, deviceId: null, rawSessionId: trimmed, isRemote: false };
+  }
+  function scopeSessionId(deviceId, rawSessionId) {
+    const raw = parseScopedSessionId(rawSessionId).rawSessionId;
+    if (!raw) return "";
+    return deviceId ? `${deviceId}::${raw}` : raw;
+  }
+  var SESSION_SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+  function buildSessionUrl(sessionId, deviceId, ...candidates) {
+    const parsed = parseScopedSessionId(sessionId);
+    const raw = parsed.rawSessionId;
+    const dev = parsed.deviceId || deviceId || "";
+    if (!SESSION_SEGMENT.test(raw) || dev && !SESSION_SEGMENT.test(dev)) return "";
+    const target = dev && dev !== "local" ? dev : "";
+    for (const url of candidates) {
+      if (typeof url !== "string") continue;
+      const match = /^cindy:\/\/session\/([A-Za-z0-9_-]{1,128})(?:\?((?:device|message)=[A-Za-z0-9_-]{1,128}(?:&(?:device|message)=[A-Za-z0-9_-]{1,128})?))?$/.exec(url);
+      if (!match || match[1] !== raw) continue;
+      const pairs = match[2]?.split("&").map((x) => x.split("=")) || [];
+      const params = Object.fromEntries(pairs);
+      if (Object.keys(params).length !== pairs.length || params.device === "local") continue;
+      if ((params.device || "") === target) return url;
+    }
+    return "cindy://session/" + raw + (target ? "?device=" + target : "");
+  }
+  function isSessionIdLike(v) {
+    if (typeof v !== "string") return false;
+    const raw = parseScopedSessionId(v).rawSessionId;
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw) || /^[a-z0-9_-]{20,}$/i.test(raw);
+  }
+  function parseTimestampMs(val) {
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (typeof val === "string" && val.trim()) {
+      const ms = Date.parse(val);
+      if (Number.isFinite(ms)) return ms;
+    }
+    return 0;
+  }
+  function unpackHostCall(raw) {
+    if (!raw) return { ok: false, data: null, error: "Empty host response" };
+    if (raw.isError) {
+      const text2 = raw.content?.find((b) => b?.type === "text")?.text || "Host call failed";
+      return { ok: false, data: null, error: text2 };
+    }
+    if (raw.structuredContent && typeof raw.structuredContent === "object") {
+      return { ok: true, data: raw.structuredContent };
+    }
+    const text = raw.content?.find((b) => b?.type === "text")?.text || "";
+    if (!text) return { ok: true, data: {} };
+    const parsed = safeJsonParse(text);
+    return { ok: true, data: parsed && typeof parsed === "object" ? parsed : { rawText: text } };
+  }
+  function parseWorkerTitle(title) {
+    if (typeof title !== "string") return { role: "", label: "" };
+    const trimmed = title.trim();
+    const parts = trimmed.split(/\s*[·|]\s*/).filter(Boolean);
+    if (parts.length >= 3 && /^worker$/i.test(parts[0])) {
+      return { role: parts[1], label: parts[2] };
+    }
+    if (parts.length === 2 && /^worker$/i.test(parts[0])) {
+      return { role: parts[1], label: parts[1] };
+    }
+    return { role: trimmed, label: "" };
+  }
+  function mapPhaseString(phase) {
+    const p = String(phase || "").toLowerCase();
+    if (p === "running" || p === "working" || p === "streaming" || p === "active" || p === "provisioning") return "running";
+    if (p === "waiting-permission" || p === "waiting-answer" || p === "waiting" || p === "approval" || p === "needs-interaction") return "waiting";
+    if (p === "error" || p === "failed" || p === "errored" || p === "usage-limit") return "error";
+    if (p === "done" || p === "completed" || p === "finished") return "done";
+    if (p === "idle" || p === "stopped") return "idle";
+    return "";
+  }
+  function normalizePhase(rawPhase, liveStateEntry) {
+    if (liveStateEntry && liveStateEntry.state) {
+      const s = liveStateEntry.state;
+      const act = s.activity && typeof s.activity === "object" ? s.activity : null;
+      const cand = act && (act.phase || act.status) || s.phase || s.status || "";
+      const norm = mapPhaseString(cand);
+      if (norm) return norm;
+    }
+    return mapPhaseString(rawPhase) || "idle";
+  }
+  function extractNormalizedToolCall(content) {
+    if (!content || typeof content !== "object") return null;
+    const rawNames = [content.mcpToolName, content.toolName, content.name].filter((s) => typeof s === "string" && s.trim());
+    if (rawNames.length === 0) return null;
+    let input = content.input && typeof content.input === "object" ? content.input : {};
+    let channel = null;
+    let action = null;
+    for (const raw of rawNames) {
+      const trimmed = raw.trim();
+      if (/(?:^|[:_/.])cindy_orca[:_/.]+(?:run_tool|call_tool)$/i.test(trimmed) || /^(?:run_tool|call_tool)$/.test(trimmed)) {
+        const innerName = typeof input.name === "string" ? input.name.trim() : "";
+        if (ORCA_ACTIONS.has(innerName)) {
+          channel = "orca";
+          action = innerName;
+          input = input.args && typeof input.args === "object" ? input.args : input.arguments && typeof input.arguments === "object" ? input.arguments : {};
+          break;
+        }
+      }
+      const orcaMatch = trimmed.match(/(?:^|[:_/.])cindy_orca(?:[:_/.]+|__+)([a-z0-9_]+)$/i);
+      if (orcaMatch && ORCA_ACTIONS.has(orcaMatch[1])) {
+        channel = "orca";
+        action = orcaMatch[1];
+        break;
+      }
+      if (ORCA_ACTIONS.has(trimmed)) {
+        channel = "orca";
+        action = trimmed;
+        break;
+      }
+      if (/(?:^|[:_/.])cindy_helper(?:[:_/.]+|__+)(?:call_tool|run_tool)$/i.test(trimmed) || trimmed === "call_tool" || trimmed === "run_tool") {
+        const innerName = typeof input.name === "string" ? input.name.trim() : "";
+        if (innerName === "send_to_session") {
+          channel = "session";
+          action = "send_to_session";
+          const innerArgs = input.args && typeof input.args === "object" ? input.args : input.arguments && typeof input.arguments === "object" ? input.arguments : {};
+          input = innerArgs;
+          break;
+        }
+      }
+      if (/(?:^|[:_/.]|__)send_to_session$/i.test(trimmed)) {
+        channel = "session";
+        action = "send_to_session";
+        break;
+      }
+      if (/(?:^|[:_/.]|__)run_workflow$/i.test(trimmed)) {
+        channel = "workflow";
+        action = "run_workflow";
+        break;
+      }
+      if (/(?:^|[:_/.]|__)swarm$/i.test(trimmed)) {
+        if (String(input.action || "").toLowerCase() === "add") {
+          channel = "swarm";
+          action = "add";
+          break;
+        }
+        return null;
+      }
+      const lastSeg = trimmed.split(/[:/]/).pop();
+      if (SUBAGENT_ACTIONS.has(trimmed) || SUBAGENT_ACTIONS.has(lastSeg)) {
+        channel = "subagent";
+        action = SUBAGENT_ACTIONS.has(trimmed) ? trimmed : lastSeg;
+        break;
+      }
+    }
+    if (!channel || !action) return null;
+    return { channel, action, input, rawName: rawNames[0] };
+  }
+  function parseToolResultPayload(content) {
+    if (!content) return null;
+    if (Array.isArray(content)) return parseToolResultPayload({ content });
+    if (typeof content === "object") {
+      if (content.structuredContent) return content.structuredContent;
+      if (content.output && typeof content.output === "object") return parseToolResultPayload(content.output);
+      if (typeof content.output === "string") {
+        const parsed = safeJsonParse(content.output);
+        return parsed && typeof parsed === "object" ? parseToolResultPayload(parsed) : { text: content.output };
+      }
+      if (Array.isArray(content.content)) {
+        const text = content.content.filter((b) => b && b.type === "text").map((b) => b.text).join("\n");
+        return safeJsonParse(text) || { text };
+      }
+      return content;
+    }
+    if (typeof content === "string") return safeJsonParse(content) || { text: content };
+    return null;
+  }
+  function extractWorkerRecordFields(rec) {
+    if (!rec || typeof rec !== "object") return null;
+    const rawSid = rec.session_id || rec.sessionId || rec.target_session_id || rec.worker_session_id || "";
+    const sessionId = isSessionIdLike(rawSid) ? parseScopedSessionId(rawSid).rawSessionId : "";
+    const workerId = typeof rec.worker_id === "string" ? rec.worker_id.trim() : typeof rec.workerId === "string" ? rec.workerId.trim() : "";
+    const role = typeof rec.role === "string" ? rec.role.trim() : "";
+    const label = typeof rec.label === "string" ? rec.label.trim() : "";
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    const status = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+    const model = typeof rec.model === "string" ? rec.model.trim() : typeof rec.current_route?.model === "string" ? rec.current_route.model.trim() : "";
+    return { sessionId, workerId, role, label, title, status, model };
+  }
+  function flowStamp(text) {
+    const body = String(text || "").replace(/^\[From Orca Worker[^\]\n]+\]\s*/i, "").trimStart();
+    const match = /^\[flow ([^\s\[\]]{1,64})(?: (handoff|return) ([A-Za-z0-9_.:-]{1,64}))?\](?=\s|$)/u.exec(body);
+    if (!match) return null;
+    return { feature: match[1], kind: match[2] || "", ref: match[3] || "" };
+  }
+  function structuredReceiptStatus(msg) {
+    return msg?.agentMeta?.receipt_status || msg?.agentMeta?.origin?.receipt_status || msg?.content?.receipt_status;
+  }
+  function extractWorkerReportInfos(msg) {
+    if (!msg || msg.role !== "user") return [];
+    const origin = msg.agentMeta && typeof msg.agentMeta === "object" ? msg.agentMeta.origin : null;
+    const contentObj = msg.content && typeof msg.content === "object" ? msg.content : null;
+    let text = "";
+    if (typeof msg.content === "string") text = msg.content;
+    else if (contentObj) text = typeof contentObj.content === "string" ? contentObj.content : typeof contentObj.text === "string" ? contentObj.text : "";
+    const wireContent = msg.agentMeta?.agentFacingWireContent?.content;
+    const wireText = typeof wireContent === "string" ? wireContent : text;
+    const batchMatch = wireText.match(/^\[Auto-bridged batch:\s*\d+\s*worker reports?\]\s*/i);
+    if (batchMatch) {
+      const body = wireText.slice(batchMatch[0].length);
+      const segments = body.split(/\r?\n\s*---+\s*\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const parsedBatch = [];
+      for (const seg of segments) {
+        const hm = seg.match(/^\[From Orca Worker\s+([^\(\]\n]+?)(?:\s*\(worker_id:\s*([^)\s]+)\))?\]/i);
+        if (!hm) continue;
+        const rawWid = hm[2]?.trim() || "";
+        parsedBatch.push({
+          senderSessionId: "",
+          workerId: rawWid,
+          senderLabel: hm[1]?.trim() || "",
+          text: seg,
+          failed: /^(?:\[From Orca Worker[^\]\n]+\]\s*)?(?:FAILED\b|ERROR\b|任务失败|执行失败)/i.test(seg.trimStart()),
+          stamp: flowStamp(seg)
+        });
+      }
+      if (parsedBatch.length > 0) return parsedBatch;
+    }
+    const headerMatch = wireText.match(/^\[From Orca Worker\s+([^\(\]\n]+?)(?:\s*\(worker_id:\s*([^)\s]+)\))?\]/i);
+    const isFromOrcaLead = Boolean(
+      /^\[From Orca Lead\]/i.test((wireText || text || "").trimStart()) || origin?.orcaRole === "lead" || origin?.role === "lead" || contentObj?.orcaSource === "lead"
+    );
+    const isOrcaOrigin = origin && origin.kind === "orca" && !isFromOrcaLead;
+    const isOrcaContent = contentObj && contentObj.orcaSource === "worker";
+    if (isOrcaOrigin || isOrcaContent || headerMatch) {
+      const rawSenderSid = origin && typeof origin.senderSessionId === "string" && origin.senderSessionId || contentObj && typeof contentObj.senderSessionId === "string" && contentObj.senderSessionId || "";
+      const workerId = headerMatch?.[2]?.trim() || origin?.workerId || contentObj?.workerId || "";
+      const senderSessionId = parseScopedSessionId(rawSenderSid).rawSessionId;
+      const senderLabel = origin && typeof origin.senderLabel === "string" && origin.senderLabel.trim() || (headerMatch?.[1] ? headerMatch[1].trim() : "");
+      const failed = Boolean(msg.isError || contentObj?.isError) || [origin?.outcome, contentObj?.outcome, msg.agentMeta?.outcome].some((v) => v === "failed" || v === "error");
+      return [{
+        senderSessionId,
+        workerId,
+        senderLabel,
+        text: text || wireText,
+        failed,
+        blocked: false,
+        hasReceipt: true,
+        receiptStatus: failed ? "failed" : "done",
+        reportKind: "worker",
+        stamp: flowStamp(text) || flowStamp(wireText)
+      }];
+    }
+    const receipt = msg.agentMeta && typeof msg.agentMeta.dispatchReceipt === "object" && msg.agentMeta.dispatchReceipt || origin && typeof origin.dispatchReceipt === "object" && origin.dispatchReceipt || null;
+    const isSessionOrigin = Boolean(origin && (origin.kind === "session" || origin.kind === "ticket" || origin.kind === "partner"));
+    const combinedText = text || wireText || "";
+    const partnerMatch = partnerHeader(combinedText) || partnerHeader(wireText);
+    const receiptTextMatch = receiptHeader(combinedText);
+    const statusField = structuredReceiptStatus(msg);
+    if (isSessionOrigin || receipt || partnerMatch || receiptTextMatch || statusField) {
+      const rawSenderSid = origin && typeof origin.senderSessionId === "string" && origin.senderSessionId || origin && typeof origin.sessionId === "string" && origin.sessionId || receipt && typeof receipt.senderSessionId === "string" && receipt.senderSessionId || receipt && typeof receipt.sessionId === "string" && receipt.sessionId || contentObj && typeof contentObj.senderSessionId === "string" && contentObj.senderSessionId || "";
+      const senderSessionId = parseScopedSessionId(rawSenderSid).rawSessionId;
+      const senderLabel = origin && typeof origin.senderSessionTitle === "string" && origin.senderSessionTitle.trim() || origin && typeof origin.senderLabel === "string" && origin.senderLabel.trim() || origin && typeof origin.senderBotName === "string" && origin.senderBotName.trim() || origin && typeof origin.partnerName === "string" && origin.partnerName.trim() || receipt && typeof receipt.senderTitle === "string" && receipt.senderTitle.trim() || (partnerMatch?.[1] ? partnerMatch[1].trim() : "");
+      const receiptStatus = String(
+        receipt?.status || statusField || origin?.status || receiptTextMatch?.[1] || ""
+      ).toLowerCase();
+      const failed = Boolean(msg.isError || contentObj?.isError) || receiptStatus === "failed" || receiptStatus === "error";
+      const blocked = receiptStatus === "blocked";
+      const displayText = typeof msg.agentMeta?.displayText === "string" && msg.agentMeta.displayText.trim() ? msg.agentMeta.displayText.trim() : typeof contentObj?.displayText === "string" && contentObj.displayText.trim() ? contentObj.displayText.trim() : combinedText;
+      return [{
+        senderSessionId,
+        workerId: senderSessionId || "",
+        senderLabel,
+        text: displayText,
+        failed,
+        blocked,
+        hasReceipt: Boolean(receipt || receiptTextMatch || statusField),
+        hasPartnerTag: Boolean(partnerMatch),
+        receiptStatus: receiptStatus || (failed ? "failed" : "done"),
+        reportKind: "session",
+        stamp: flowStamp(displayText)
+      }];
+    }
+    const isSubOrigin = Boolean(origin && (origin.kind === "subagent" || origin.kind === "agent"));
+    const subHeaderMatch = combinedText.match(/^\[(?:From\s+)?Subagent\s+([^\(\]\n]+?)(?:\s*\((?:conversationId|id):\s*([^)\s]+)\))?\]/i);
+    const subSenderRaw = origin && (origin.conversationId || origin.senderSessionId || origin.subagentId) || msg.agentMeta?.senderConversationId || contentObj?.conversationId || subHeaderMatch?.[2] || "";
+    if (isSubOrigin || subHeaderMatch || msg.agentMeta?.senderConversationId) {
+      const subId = String(subSenderRaw || "").trim();
+      const senderSessionId = isSessionIdLike(subId) ? parseScopedSessionId(subId).rawSessionId : "";
+      const senderLabel = (origin?.senderLabel || origin?.role || subHeaderMatch?.[1] || "\u5B50\u4EFB\u52A1").trim();
+      const failed = Boolean(msg.isError || origin?.outcome === "failed" || origin?.outcome === "error");
+      return [{
+        senderSessionId,
+        workerId: subId,
+        senderLabel,
+        text: combinedText,
+        failed,
+        blocked: false,
+        receiptStatus: failed ? "failed" : "done",
+        reportKind: "subagent",
+        stamp: null
+      }];
+    }
+    return [];
+  }
+  function extractResultText(payload) {
+    if (!payload) return "";
+    if (typeof payload === "string") return payload.trim();
+    if (typeof payload !== "object") return "";
+    const candidates = [
+      payload.result,
+      payload.output,
+      payload.summary,
+      payload.displayText,
+      payload.text,
+      payload.message,
+      payload.error
+    ];
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim()) return c.trim();
+    }
+    return "";
+  }
+  function isRealHumanUserMessage(msg) {
+    if (!msg || msg.role !== "user") return false;
+    if (extractWorkerReportInfos(msg).length > 0) return false;
+    const meta = msg.agentMeta && typeof msg.agentMeta === "object" ? msg.agentMeta : null;
+    const origin = meta?.origin && typeof meta.origin === "object" ? meta.origin : null;
+    const originKind = String(origin?.kind || "").toLowerCase();
+    if (originKind && !["user", "human", "chat", "im", "feishu", "wechat", "discord", "desktop", "mobile"].includes(originKind)) {
+      return false;
+    }
+    if (meta?.isScheduled || meta?.scheduled || meta?.cron || meta?.timer || meta?.autoReviewUserText) {
+      return false;
+    }
+    const rawText = typeof msg.content === "string" ? msg.content : typeof msg.content?.content === "string" ? msg.content.content : typeof msg.content?.text === "string" ? msg.content.text : "";
+    const head = String(rawText || "").trimStart();
+    if (/^\[(?:From Orca|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(head)) {
+      return false;
+    }
+    return true;
+  }
+  function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = {}) {
+    if (!node || node.kind === "lead") return false;
+    if (Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)) {
+      return false;
+    }
+    if (node.phase === "running" || Number(node.queuedCount || 0) > 0) return false;
+    if (node.phase === "waiting" || node.phase === "error" || node.lastReportStatus === "blocked" || node.lastReportStatus === "needs_fix") {
+      return false;
+    }
+    if (node.isCurrentSession) return false;
+    if (node.kind === "worker") {
+      return Boolean(node.archived);
+    }
+    const ts = Number(node.lastActivityAt || node.startedAt || 0);
+    const isIndependentSession = node.kind === "ticket" || node.kind === "session" && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion;
+    if (isIndependentSession) {
+      if (!node.archived) return false;
+      if (ts > 0 && ts >= lastRealUserTurnAt && nowMs - ts <= RECENT_ARCHIVE_GRACE_MS) {
+        return false;
+      }
+      return true;
+    }
+    if (Number(node.reportCount || 0) === 0 && node.phase !== "done") {
+      return false;
+    }
+    if (ts > 0 && (lastRealUserTurnAt > 0 && ts >= lastRealUserTurnAt || nowMs - ts <= CROSS_SESSION_GRACE_MS)) {
+      return false;
+    }
+    return true;
+  }
+  function isOrcaMember(meta) {
+    return meta?.orcaRole === "worker" || (meta?.taskKind || meta?.task_kind) === "orca_worker";
+  }
+  function isCompanionRoot(meta) {
+    if (!meta || isOrcaMember(meta) || meta.companion?.role === "clone") return false;
+    return meta.companion?.role === "canonical" || meta.source === "bot" && typeof meta.companion === "string" && !!meta.companion && !meta.parentSessionId && !meta.parent_session_id || (meta.task_kind || meta.taskKind) === "companion" && !meta.parentSessionId && !meta.parent_session_id;
+  }
+  function partnerHeader(text) {
+    return String(text || "").match(/^\s*〔来自伙伴「([^」\n]+)」〕/);
+  }
+  function receiptHeader(text) {
+    return String(text || "").match(/^\s*(?:〔来自伙伴「[^」\n]+」〕\s*)?receipt_status\s*[:=]\s*["']?(done|failed|blocked|error)\b/i);
+  }
+  function companionKey(name) {
+    return String(name || "").normalize("NFKC").replace(/[\s\uFE0F]/g, "").toLowerCase();
+  }
+  function findCanonical(index, scope, botId, name) {
+    if (!index || !botId && !name) return null;
+    const matches = /* @__PURE__ */ new Map();
+    for (const s of index.values()) {
+      if (!isCompanionRoot(s) || s.status === "deleted" || !s.id) continue;
+      const parsed = parseScopedSessionId(s.id);
+      if ((parsed.deviceId || s.deviceId || null) !== scope.deviceId) continue;
+      const ids = [s.companion?.id, s.botId, s.companionId, typeof s.companion === "string" && s.companion].filter(Boolean);
+      const names = [s.companion?.name, s.companionName, s.title];
+      if (botId && ids.length ? ids.includes(botId) : name && names.some((n) => companionKey(n) === companionKey(name))) {
+        matches.set(s.id, s);
+      }
+    }
+    return matches.size === 1 ? matches.values().next().value : null;
+  }
+  function partnerOfMessage(msg, index, scope) {
+    const origin = msg?.agentMeta?.origin;
+    const text = typeof msg?.content === "string" ? msg.content : msg?.content?.text || msg?.content?.content;
+    const name = origin?.senderBotName || origin?.partnerName || origin?.senderSessionTitle || partnerHeader(text)?.[1] || partnerHeader(msg?.agentMeta?.agentFacingWireContent?.content)?.[1];
+    const botId = origin?.senderBotId || origin?.botId || origin?.companionId;
+    return findCanonical(index, scope, botId, name);
+  }
+  function isRootSession(meta) {
+    return isCompanionRoot(meta) || meta?.orcaRole === "lead" || meta?.source === "bot" && meta.companion?.role !== "clone" && !meta.parentSessionId;
+  }
+  function sessionTarget(input, payload, index, scope) {
+    const sid = payload?.target_session_id || payload?.session_id || payload?.sessionId || input.target_session_id || input.session_id || input.sessionId;
+    if (sid) return parseScopedSessionId(sid).rawSessionId;
+    const partner = findCanonical(index, scope, input.partner_id || input.bot_id || input.companion_id, input.partner_name);
+    return partner?.rawId || parseScopedSessionId(partner?.id).rawSessionId;
+  }
+  function priorDispatches(messages, index, scope) {
+    const outgoing = /* @__PURE__ */ new Set();
+    const receipts = new Map(messages.filter((m) => m?.role === "tool_result" && m.toolUseId).map((m) => [m.toolUseId, m]));
+    for (const m of messages) {
+      if (m?.role === "user") break;
+      if (m?.role !== "tool_use") continue;
+      const tool = extractNormalizedToolCall(m.content);
+      if (!tool) continue;
+      const result = receipts.get(m.toolUseId);
+      const payload = parseToolResultPayload(result?.content);
+      if (result?.isError || payload?.ok === false) continue;
+      if (tool.channel === "session" && !tool.input.receipt_status) {
+        outgoing.add(sessionTarget(tool.input, payload, index, scope));
+      } else if (tool.channel === "orca" && ["create_workers", "create_worker", "send_to_worker"].includes(tool.action)) {
+        const list = payload?.workers || payload?.results;
+        for (const item of Array.isArray(list) ? list : [payload]) {
+          outgoing.add(extractWorkerRecordFields(item)?.sessionId || tool.input.target_session_id);
+        }
+      }
+    }
+    return outgoing;
+  }
+  function detectUpstreamParent(messages, digest, self, historyHasMore, scope, index) {
+    if (isCompanionRoot(self) || isCompanionRoot(digest)) return null;
+    const parent = (id, label2) => {
+      const parsed = parseScopedSessionId(id);
+      if (!SESSION_SEGMENT.test(parsed.rawSessionId)) return null;
+      const parentScopedId = scopeSessionId(parsed.deviceId || scope.deviceId, parsed.rawSessionId);
+      if (parentScopedId === scope.scopedId) return null;
+      const title = label2 || index?.get(parentScopedId)?.title || "";
+      return {
+        parentRawSid: parsed.rawSessionId,
+        parentScopedId,
+        title: clipChars(sanitizeHumanText(title, 36) || String(title), 32)
+      };
+    };
+    for (const src of [self, digest]) {
+      const hit = parent(src?.parentSessionId || src?.parent_session_id || src?.leadSessionId || src?.lead_session_id || src?.originSessionId, src?.parentTitle || src?.parent_title || src?.leadTitle);
+      if (hit) return hit;
+    }
+    if (isRootSession(self) || isRootSession(digest)) return null;
+    const first = messages.find((m) => m?.role === "user");
+    const meta = first?.agentMeta;
+    const origin = meta?.origin;
+    const content = first?.content;
+    const body = typeof content === "string" ? content : content?.content || content?.text || "";
+    const auto = meta?.autoReviewUserText?.request;
+    const prior = priorDispatches(messages, index, scope);
+    const creator = findCanonical(index, scope, digest?.creator_bot_id || self?.creatorBotId);
+    const creatorHit = creator && parent(creator.id, creator.title);
+    const inferred = (value) => value && !prior.has(value.parentRawSid) ? value : null;
+    if (!first || historyHasMore || structuredReceiptStatus(first) || meta?.dispatchReceipt || origin?.dispatchReceipt || receiptHeader(body) || /^\s*\[(?:From Orca Worker|Auto-bridged)\b/i.test(body) || content?.orcaSource === "worker" || origin?.reportOutcome || origin?.reportSummary || origin?.kind === "groupThread" || origin?.kind === "groupRequest") return inferred(creatorHit);
+    const label = origin?.senderSessionTitle || origin?.senderBotName || origin?.partnerName || origin?.senderLabel || auto?.sessionTitle || auto?.title || partnerHeader(body)?.[1];
+    const fromSession = ["session", "partner", "ticket", "orca"].includes(origin?.kind);
+    const workerReport = origin?.kind === "orca" && (origin.orcaRole === "worker" || origin.role === "worker");
+    if (workerReport) return inferred(creatorHit);
+    const directId = fromSession && (origin.senderSessionId || origin.sessionId || origin.leadSessionId || origin.parentSessionId) || auto?.sessionId || auto?.senderSessionId;
+    const direct = parent(directId, label);
+    if (direct) return inferred(direct);
+    const partner = partnerOfMessage(first, index, scope);
+    return inferred(partner && parent(partner.id, label || partner.title) || creatorHit);
+  }
+  function classifyReportStatus(text, isError) {
+    if (isError) return "error";
+    const head = String(text || "").slice(0, 400);
+    if (/\[Auto-bridged:\s*worker\s*异常终止\]|FAILED_PRECONDITION|status is now error/i.test(head)) return "error";
+    if (/(?:复审|最终|审查|复查)?结论[：:]\s*(?:需修复|不通过|打回)|^[^\n]{0,40}(?:需修复|待修复|不通过|打回返修|REJECTED|CHANGES_REQUESTED)/i.test(head)) {
+      return "needs_fix";
+    }
+    return "ok";
+  }
+  function normalizeRoleKey(value) {
+    return String(value || "").normalize("NFKC").trim().toLowerCase().replace(/[\s_·•\-]+/g, "");
+  }
+  function slugifyRoleLabel(role, idx = 0) {
+    const ascii = String(role || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+    return ascii || `member-${idx + 1}`;
+  }
+  function normalizeTeamRole(raw, idx = 0) {
+    const role = typeof raw?.role === "string" ? raw.role.trim().slice(0, 40) : "";
+    if (!role) return null;
+    const id = typeof raw?.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 64) : `role-${Date.now()}-${idx}`;
+    const label = typeof raw?.label === "string" && raw.label.trim() ? raw.label.trim().slice(0, 32) : slugifyRoleLabel(role, idx);
+    const prompt = typeof raw?.prompt === "string" ? raw.prompt.trim().slice(0, 4e3) : "";
+    const modelRoute = raw?.modelRoute && typeof raw.modelRoute === "object" && !Array.isArray(raw.modelRoute) ? raw.modelRoute : null;
+    const modelHint = typeof raw?.modelHint === "string" ? raw.modelHint.trim().slice(0, 120) : "";
+    return { id, role, label, enabled: raw?.enabled !== false, prompt, modelRoute, modelHint };
+  }
+  function normalizeTeamPreset(raw, idx = 0) {
+    const name = typeof raw?.name === "string" ? raw.name.trim().slice(0, 60) : "";
+    const roles = Array.isArray(raw?.roles) ? raw.roles.map((r, i) => normalizeTeamRole(r, i)).filter(Boolean).slice(0, 16) : [];
+    if (!name || roles.length === 0) return null;
+    const id = typeof raw?.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 64) : `preset-${idx + 1}`;
+    const description = typeof raw?.description === "string" ? raw.description.trim().slice(0, 180) : "";
+    return { id, name, description, builtin: Boolean(raw?.builtin), roles };
+  }
+  function isDispatchTurn(m) {
+    const meta = m?.agentMeta;
+    const origin = meta?.origin;
+    if (m?.role !== "user" || structuredReceiptStatus(m) || meta?.dispatchReceipt || origin?.dispatchReceipt || meta?.scheduled || meta?.isScheduled || meta?.cron || meta?.timer) return false;
+    if (meta?.autoReviewUserText) return Boolean(meta.autoReviewUserText.request?.delegatedText);
+    const body = typeof m.content === "string" ? m.content : m.content?.text || m.content?.content || "";
+    if (origin?.role === "lead" || origin?.orcaRole === "lead" || /^\s*\[From Orca Lead\]/i.test(body)) return true;
+    return origin?.role !== "worker" && origin?.orcaRole !== "worker" && !origin?.workerId && !/^\s*\[(?:From Orca Worker|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(body);
+  }
+  var BoundedMap = class extends Map {
+    constructor(limit = 256) {
+      super();
+      this.limit = limit;
+    }
+    set(key, value) {
+      this.delete(key);
+      super.set(key, value);
+      if (this.size > this.limit) this.delete(this.keys().next().value);
+      return this;
+    }
+  };
+  async function mapLimited(items, fn) {
+    let cursor = 0;
+    await Promise.all(Array.from({ length: Math.min(items.length, MAX_ACTIVE_ENRICH_CONCURRENCY) }, async () => {
+      while (cursor < items.length) await fn(items[cursor++]);
+    }));
+  }
+  function createFlowEngine(deps = {}) {
+    const getCindy = () => deps.cindy || (typeof cindy !== "undefined" ? cindy : null);
+    const getFetch = () => deps.fetch || (typeof fetch === "function" ? fetch : null);
+    const getNow = () => typeof deps.now === "function" ? deps.now() : Date.now();
+    let localDeviceId = deps.localDeviceId || "";
+    const sessionCaches = /* @__PURE__ */ new Map();
+    const workerToLeads = new BoundedMap();
+    const childToParentMap = new BoundedMap();
+    const openingBySession = new BoundedMap();
+    const roundsBySession = new BoundedMap();
+    const reads = new BoundedMap(128);
+    let serial = getNow();
+    let droppedAt = ++serial;
+    const revisionFor = (sid) => feedRevisionBySession.get(sid) ?? droppedAt;
+    const digestCache = new BoundedMap();
+    const workerActCache = new BoundedMap();
+    const feedRevisionBySession = new BoundedMap();
+    const feedCacheBySession = /* @__PURE__ */ new Map();
+    const liveToolActivity = new BoundedMap();
+    const liveTaskState = new BoundedMap();
+    const liveWorkerTrail = new BoundedMap();
+    let indexGeneration = 0;
+    function invalidateIndex() {
+      indexGeneration++;
+      sessionIndexCache.fetchedAt = 0;
+    }
+    let sessionIndexCache = { map: /* @__PURE__ */ new Map(), fetchedAt: 0 };
+    let foregroundSession = { sessionId: "", workingDir: "", seq: deps.foregroundSeqBase ?? 0, updatedAt: 0 };
+    let kvWriteChain = Promise.resolve();
+    function bumpFeedRevision(rawSid) {
+      if (!rawSid) return;
+      feedRevisionBySession.set(rawSid, ++serial);
+    }
+    function updateForegroundSession(nextSessionId, nextWorkingDir = "") {
+      const sid = typeof nextSessionId === "string" ? nextSessionId.trim() : "";
+      const dir = typeof nextWorkingDir === "string" ? nextWorkingDir.trim().replace(/[\\/]+$/, "") : "";
+      if (!sid) return foregroundSession;
+      const sidChanged = sid !== foregroundSession.sessionId;
+      const dirUpdated = Boolean(dir && dir !== foregroundSession.workingDir);
+      if (sidChanged || dirUpdated) {
+        foregroundSession = {
+          sessionId: sid,
+          workingDir: sidChanged ? dir : dir || foregroundSession.workingDir,
+          seq: foregroundSession.seq + 1,
+          updatedAt: getNow()
+        };
+      }
+      return foregroundSession;
+    }
+    function getForegroundSession() {
+      return { ...foregroundSession };
+    }
+    function getOrCreateCache(scopedId) {
+      let c = sessionCaches.get(scopedId);
+      if (!c) {
+        c = {
+          leadSessionId: scopedId,
+          revision: ++serial,
+          dirty: true,
+          hasInitialLoad: false,
+          historyHasMore: false,
+          lastLiveRefreshAt: 0,
+          messagesById: /* @__PURE__ */ new Map(),
+          lastSnapshot: null
+        };
+        sessionCaches.set(scopedId, c);
+        if (sessionCaches.size > 16) {
+          const oldest = sessionCaches.keys().next().value;
+          sessionCaches.delete(oldest);
+        }
+      }
+      return c;
+    }
+    function linkWorkerToLead(rawWorkerId, scopedLeadId) {
+      if (!rawWorkerId || !scopedLeadId) return;
+      let set = workerToLeads.get(rawWorkerId);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        workerToLeads.set(rawWorkerId, set);
+      }
+      set.add(scopedLeadId);
+      if (set.size > 16) set.delete(set.values().next().value);
+    }
+    function bumpRelatedLeads(rawSessionId, markDirty) {
+      if (!rawSessionId) return;
+      const targets = /* @__PURE__ */ new Set();
+      if (sessionCaches.has(rawSessionId)) targets.add(rawSessionId);
+      const linked = workerToLeads.get(rawSessionId);
+      if (linked) {
+        for (const leadId of linked) targets.add(leadId);
+      }
+      for (const leadId of targets) {
+        const c = sessionCaches.get(leadId);
+        if (!c) continue;
+        c.revision = ++serial;
+        if (markDirty && leadId === rawSessionId) c.dirty = true;
+      }
+    }
+    async function hostCall(server, toolName, args) {
+      const c = getCindy();
+      if (!c?.host || typeof c.host.call !== "function") {
+        throw new Error("Host history capability unavailable.");
+      }
+      const key = JSON.stringify([server, toolName, args, toolName === "list_sessions" ? indexGeneration : revisionFor(args.session_id || args.session_ids?.[0])]);
+      if (reads.has(key)) return reads.get(key);
+      const request = Promise.resolve().then(() => c.host.call(server, toolName, args)).then(unpackHostCall);
+      reads.set(key, request);
+      try {
+        return await request;
+      } finally {
+        if (reads.get(key) === request) reads.delete(key);
+      }
+    }
+    async function fetchDigest(scopedSessionId, force = false) {
+      if (!scopedSessionId) return null;
+      const now = getNow();
+      const rev = revisionFor(scopedSessionId);
+      const cached = digestCache.get(scopedSessionId);
+      if (!force && cached && now - cached.fetchedAt < DIGEST_TTL_MS) return cached.data;
+      try {
+        const res = await hostCall("cindy_helper", "get_task_digest", { session_id: scopedSessionId });
+        if (res.ok && res.data) {
+          if (rev === revisionFor(scopedSessionId)) digestCache.set(scopedSessionId, { data: res.data, fetchedAt: now });
+          return res.data;
+        }
+      } catch {
+      }
+      return cached?.data || null;
+    }
+    async function fetchWorkerActivity(scopedWorkerId, isActive, force, workingDir = "") {
+      const now = getNow();
+      const rev = revisionFor(scopedWorkerId);
+      const cached = workerActCache.get(scopedWorkerId);
+      const ttl = isActive ? WORKER_ACT_ACTIVE_TTL_MS : WORKER_ACT_IDLE_TTL_MS;
+      if (!force && cached && now - cached.fetchedAt < ttl) return cached;
+      try {
+        const res = await hostCall("cindy_helper", "get_chat_history", {
+          session_ids: [scopedWorkerId],
+          roles: ["user", "tool_use", "assistant", "error"],
+          order: "desc",
+          limit: 40,
+          include_rewound: false,
+          include_full_history: false
+        });
+        if (res.ok && Array.isArray(res.data?.messages)) {
+          const msgs = res.data.messages.slice().reverse();
+          const rawLogs = [];
+          let latestTool = null;
+          let latestAssistant = "";
+          let latestError = "";
+          let userTurnCount = 0;
+          const docPaths = [];
+          const docSeen = /* @__PURE__ */ new Set();
+          for (const m of msgs) {
+            if (!m) continue;
+            if (m.role === "user") {
+              if (isDispatchTurn(m)) userTurnCount += 1;
+            } else if (m.role === "tool_use") {
+              const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || "tool";
+              const inp = m.content?.input && typeof m.content.input === "object" ? m.content.input : {};
+              const human = humanizeToolAction(rawName, inp);
+              latestTool = { rawName, input: inp, human, tsMs: parseTimestampMs(m.createdAt) };
+              const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || "";
+              for (const dp of extractDocPathsFromText(String(pCand), workingDir)) {
+                if (!docSeen.has(dp)) {
+                  docSeen.add(dp);
+                  docPaths.push(dp);
+                }
+              }
+              rawLogs.push({
+                timestamp: m.createdAt || "",
+                kind: "tool",
+                label: shortToolKey(rawName) || "tool",
+                text: human.detail,
+                raw: `${rawName}${pCand ? ` (${pCand})` : ""}`
+              });
+            } else if (m.role === "assistant") {
+              const txt = typeof m.content === "string" ? m.content : m.content?.text || "";
+              if (txt.trim()) {
+                latestAssistant = txt.trim();
+                for (const dp of extractDocPathsFromText(txt, workingDir)) {
+                  if (!docSeen.has(dp)) {
+                    docSeen.add(dp);
+                    docPaths.push(dp);
+                  }
+                }
+              }
+            } else if (m.role === "error") {
+              const errStr = typeof m.content === "string" ? m.content : m.content?.message || JSON.stringify(m.content || "");
+              if (errStr.trim()) {
+                latestError = errStr.trim();
+                rawLogs.push({ timestamp: m.createdAt || "", kind: "error", label: "error", text: sanitizeHumanText(errStr, 120) || "\u6267\u884C\u5F02\u5E38", raw: errStr.slice(0, 240) });
+              }
+            }
+          }
+          const entry = {
+            latestTool,
+            latestAssistant,
+            latestError,
+            userTurnCount,
+            complete: !res.data.hasMore && !res.data.nextCursor && msgs.length < 40,
+            docPaths: docPaths.slice(0, 4),
+            rawLogs: rawLogs.slice(-8),
+            fetchedAt: now
+          };
+          if (rev === revisionFor(scopedWorkerId)) workerActCache.set(scopedWorkerId, entry);
+          return entry;
+        }
+      } catch {
+      }
+      return cached || null;
+    }
+    async function fetchSessionIndexMap(force = false) {
+      const now = getNow();
+      const generation = indexGeneration;
+      if (!force && sessionIndexCache.fetchedAt > 0 && now - sessionIndexCache.fetchedAt < SESSION_INDEX_TTL_MS) {
+        return sessionIndexCache.map;
+      }
+      try {
+        const res = await hostCall("cindy_helper", "list_sessions", {
+          include_deleted: false,
+          time_field: "activity",
+          order: "desc",
+          limit: 80
+        });
+        if (res.ok && res.data) {
+          const nextMap = /* @__PURE__ */ new Map();
+          const groups = Array.isArray(res.data.groups) ? res.data.groups : Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: "local", sessions: res.data.sessions }] : [];
+          for (const grp of groups) {
+            if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+            if (grp.local && grp.deviceId && grp.deviceId !== "local") localDeviceId = grp.deviceId;
+            const devId = grp.local || grp.deviceId === "local" ? null : grp.deviceId || null;
+            for (const s of grp.sessions) {
+              if (!s || !s.id) continue;
+              const parsed = parseScopedSessionId(s.id);
+              const rawId = parsed.rawSessionId;
+              if (!rawId) continue;
+              const status = String(s.status || "").toLowerCase();
+              const entry = {
+                id: scopeSessionId(devId, rawId),
+                queuedCount: Number(s.queuedCount || s.queued_count || 0),
+                rawId,
+                title: s.title || "",
+                status,
+                archived: status === "archived" || s.archived === true,
+                phase: s.phase || "",
+                source: s.source || "",
+                companion: s.companion || null,
+                companionId: s.companionId || s.botId || "",
+                companionName: s.companionName || s.botName || "",
+                creatorBotId: s.creator_bot_id || s.creatorBotId || "",
+                orcaRole: s.orcaRole || "",
+                taskKind: s.task_kind || s.taskKind || "",
+                parentSessionId: s.parentSessionId || s.parent_session_id || s.leadSessionId || "",
+                sessionUrl: buildSessionUrl(s.id, devId, s.sessionUrl),
+                model: s.model || s.currentModel || s.current_route?.model || s.route?.model || "",
+                workingDir: s.workingDir || s.workdir || "",
+                userSendAt: s.userSendAt || s.user_send_at || "",
+                isLocal: !devId,
+                deviceId: devId,
+                lastActivityAt: s.lastActivityAt || s.updatedAt || s.createdAt || ""
+              };
+              nextMap.set(entry.id, entry);
+            }
+          }
+          if (indexGeneration === generation) sessionIndexCache = { map: nextMap, fetchedAt: now };
+          return nextMap;
+        }
+      } catch {
+      }
+      return sessionIndexCache.map;
+    }
+    async function syncLeadHistory(cache, forceRefresh) {
+      const requestId = cache.requestId;
+      cache.dirty = false;
+      const receipts = /* @__PURE__ */ new Map();
+      const args = {
+        session_ids: [cache.leadSessionId],
+        roles: ["user", "tool_use", "tool_result"],
+        order: "desc",
+        limit: 120,
+        include_rewound: false,
+        include_full_history: false
+      };
+      const res = await hostCall("cindy_helper", "get_chat_history", args).catch((error) => ({ ok: false, error: error?.message }));
+      if (cache.requestId !== requestId) return;
+      if (!res.ok) {
+        cache.dirty = true;
+        cache.retryAt = getNow() + LIVE_POLL_BYPASS_MS;
+        throw new Error(res.error || "History unavailable");
+      }
+      cache.retryAt = 0;
+      if (forceRefresh) cache.messagesById.clear();
+      if (res.ok) {
+        const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+        cache.historyHasMore = Boolean(res.data?.hasMore);
+        for (const row of rows) {
+          if (!row || !row.id) continue;
+          if (row.role === "tool_result") {
+            if (row.toolUseId && !receipts.has(row.toolUseId)) receipts.set(row.toolUseId, row);
+            continue;
+          }
+          cache.messagesById.set(row.id, row);
+        }
+      }
+      for (const row of cache.messagesById.values()) {
+        if (row.role === "tool_use" && row.toolUseId && receipts.has(row.toolUseId)) {
+          const rec = receipts.get(row.toolUseId);
+          cache.messagesById.set(rec.id, rec);
+        }
+      }
+      if (cache.messagesById.size > 600) {
+        const recent = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, 480);
+        cache.messagesById = new Map(recent.map((m) => [m.id, m]));
+      }
+      cache.hasInitialLoad = true;
+      cache.revision = ++serial;
+    }
+    async function openingMessage(id) {
+      const cached = openingBySession.get(id);
+      if (cached) return cached;
+      const res = await hostCall("cindy_helper", "get_chat_history", {
+        session_ids: [id],
+        roles: ["user"],
+        order: "asc",
+        limit: 1,
+        include_rewound: false,
+        include_full_history: false
+      }).catch(() => null);
+      const first = res?.ok && res.data?.messages?.[0];
+      if (!first || first.role !== "user") return null;
+      openingBySession.set(id, first);
+      return first;
+    }
+    async function probeChildParent(id, index) {
+      const first = await openingMessage(id);
+      if (!first) return;
+      const scope = parseScopedSessionId(id);
+      const parent = detectUpstreamParent([first], null, index.get(id), false, scope, index);
+      if (!parent) return;
+      childToParentMap.set(id, parent.parentScopedId);
+      if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, parent.parentScopedId);
+    }
+    async function resolveActiveChildrenForLead(scopedLeadId, sessionIndexMap) {
+      if (!scopedLeadId || !sessionIndexMap || sessionIndexMap.size === 0) return [];
+      const leadScope = parseScopedSessionId(scopedLeadId);
+      const seenRaw = /* @__PURE__ */ new Set();
+      const candidates = [];
+      for (const item of sessionIndexMap.values()) {
+        if (!item || item.deviceId !== leadScope.deviceId || !item.rawId || seenRaw.has(item.rawId)) continue;
+        seenRaw.add(item.rawId);
+        if (item.rawId === leadScope.rawSessionId) continue;
+        if (item.archived || ["archived", "deleted"].includes(item.status)) continue;
+        const src = String(item.source || "").toLowerCase();
+        if (src === "scheduler" || src === "plugin-page") continue;
+        const isOrcaWorker = isOrcaMember(item);
+        const isCanonicalCompanion = isCompanionRoot(item);
+        const isOrcaLead = String(item.orcaRole || "").toLowerCase() === "lead";
+        const isActiveSecondaryTicket = !isOrcaWorker && !item.userSendAt && !isOrcaLead && !isCanonicalCompanion;
+        const hasExplicitParent = Boolean(item.parentSessionId);
+        if (isCanonicalCompanion || isOrcaLead || !isOrcaWorker && !isActiveSecondaryTicket && !hasExplicitParent) continue;
+        if (hasExplicitParent) {
+          const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
+          childToParentMap.set(item.id, pScoped);
+          if (item.isLocal) linkWorkerToLead(item.rawId, pScoped);
+        }
+        candidates.push({ item, isOrcaWorker });
+      }
+      candidates.sort(
+        (a, b) => Number(b.isOrcaWorker) - Number(a.isOrcaWorker) || parseTimestampMs(b.item.lastActivityAt) - parseTimestampMs(a.item.lastActivityAt)
+      );
+      const toProbe = [];
+      for (const c of candidates) {
+        const { item } = c;
+        const cachedParent = childToParentMap.get(item.id) || (item.isLocal && workerToLeads.get(item.rawId)?.size > 0 ? [...workerToLeads.get(item.rawId)][0] : "");
+        if (!cachedParent) {
+          toProbe.push(item);
+        }
+      }
+      await mapLimited(toProbe, (item) => probeChildParent(item.id, sessionIndexMap));
+      const matched = [];
+      for (const c of candidates) {
+        const { item, isOrcaWorker } = c;
+        let parentId = childToParentMap.get(item.id) || "";
+        if (!parentId) {
+          const leads = item.isLocal && workerToLeads.get(item.rawId);
+          if (leads && leads.size > 0) parentId = [...leads][0];
+        }
+        if (!parentId) continue;
+        const pParsed = parseScopedSessionId(parentId);
+        if (pParsed.scopedId === leadScope.scopedId || pParsed.rawSessionId === leadScope.rawSessionId) {
+          matched.push({
+            id: item.id,
+            rawId: item.rawId,
+            title: item.title || "",
+            kind: isOrcaWorker ? "worker" : "ticket",
+            model: item.model || "",
+            phase: item.phase || "",
+            sessionUrl: item.sessionUrl || buildSessionUrl(item.id, item.deviceId),
+            lastActivityAt: item.lastActivityAt || ""
+          });
+        }
+      }
+      return matched;
+    }
+    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0) {
+      const scopeInfo = parseScopedSessionId(scopedLeadId);
+      const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
+      const leadIndex = sessionIndexMap?.get(scopedLeadId) || null;
+      const leadDigest = digestsBySession.get(scopedLeadId) || null;
+      if (upstream === void 0) upstream = detectUpstreamParent(messages, leadDigest, leadIndex, false, scopeInfo, sessionIndexMap);
+      const upstreamParentIds = new Set(upstream ? [upstream.parentRawSid] : []);
+      const leadLive = !scopeInfo.isRemote ? liveTaskState.get(scopeInfo.rawSessionId) || null : null;
+      const leadTool = !scopeInfo.isRemote ? liveToolActivity.get(scopeInfo.rawSessionId) || null : null;
+      const toolResultsByUseId = /* @__PURE__ */ new Map();
+      const aliasToCanonical = /* @__PURE__ */ new Map();
+      const knownMetaBySid = /* @__PURE__ */ new Map();
+      const nowMs = getNow();
+      let lastRealUserTurnAt = 0;
+      for (const msg of messages) {
+        if (!msg) continue;
+        if (msg.role === "tool_result" && msg.toolUseId) {
+          toolResultsByUseId.set(msg.toolUseId, msg);
+        } else if (isRealHumanUserMessage(msg)) {
+          const ts = parseTimestampMs(msg.createdAt);
+          if (ts > lastRealUserTurnAt) lastRealUserTurnAt = ts;
+        }
+      }
+      for (const msg of messages) {
+        if (!msg) continue;
+        if (msg.role === "tool_use") {
+          const norm = extractNormalizedToolCall(msg.content);
+          if (!norm) continue;
+          const resMsg = msg.toolUseId ? toolResultsByUseId.get(msg.toolUseId) : null;
+          const payload = resMsg ? parseToolResultPayload(resMsg.content) : null;
+          if (norm.channel === "orca") {
+            const list = Array.isArray(payload?.workers) ? payload.workers : Array.isArray(payload?.results) ? payload.results : payload ? [payload] : [];
+            for (const item of list) {
+              const rec = extractWorkerRecordFields(item);
+              if (!rec) continue;
+              if (rec.sessionId) {
+                if (rec.workerId) aliasToCanonical.set(rec.workerId, rec.sessionId);
+                const prev = knownMetaBySid.get(rec.sessionId) || {};
+                knownMetaBySid.set(rec.sessionId, {
+                  sessionId: rec.sessionId,
+                  workerId: rec.workerId || prev.workerId || "",
+                  role: rec.role || prev.role || "",
+                  label: rec.label || prev.label || "",
+                  title: rec.title || prev.title || "",
+                  model: rec.model || prev.model || "",
+                  archived: rec.status === "archived" || rec.status === "deleted" || Boolean(prev.archived)
+                });
+              }
+            }
+          } else if (norm.channel === "session") {
+            const sid = sessionTarget(norm.input, payload, sessionIndexMap, scopeInfo);
+            if (norm.input.receipt_status || upstreamParentIds.has(sid)) continue;
+            if (sid) {
+              const prev = knownMetaBySid.get(sid) || {};
+              const tTitle = payload?.target_title || payload?.title || norm.input?.title || prev.title || "";
+              knownMetaBySid.set(sid, {
+                sessionId: sid,
+                workerId: sid,
+                role: tTitle || prev.role || "",
+                label: prev.label || "",
+                title: tTitle || prev.title || "",
+                model: payload?.model || payload?.current_route?.model || norm.input?.model || prev.model || "",
+                sessionUrl: payload?.sessionUrl || payload?.session_url || prev.sessionUrl || "",
+                archived: String(payload?.status || "").toLowerCase() === "archived" || Boolean(prev.archived)
+              });
+            }
+          }
+        } else if (msg.role === "user") {
+          for (const rep of extractWorkerReportInfos(msg)) {
+            if (rep.senderSessionId && rep.workerId && !upstreamParentIds.has(rep.senderSessionId)) {
+              aliasToCanonical.set(rep.workerId, rep.senderSessionId);
+            }
+          }
+        }
+      }
+      const nodesMap = /* @__PURE__ */ new Map();
+      const events = [];
+      const leadNode = {
+        id: scopedLeadId,
+        sessionId: scopedLeadId,
+        rawSessionId: scopeInfo.rawSessionId,
+        kind: "lead",
+        stage: 0,
+        role: String(locale || "").toLowerCase().startsWith("en") ? "Lead" : "\u4E3B\u63A7",
+        title: leadDigest?.title || leadIndex?.title || (String(locale || "").toLowerCase().startsWith("en") ? "Current Task" : "\u5F53\u524D\u4EFB\u52A1"),
+        phase: normalizePhase(leadDigest?.phase || leadIndex?.phase, leadLive),
+        modelDisplay: formatModelDisplay(
+          leadDigest?.current_route?.model || leadDigest?.currentRoute?.model || leadDigest?.model || leadIndex?.model || ""
+        ),
+        liveToolHuman: leadTool && leadTool.inFlight ? leadTool.human : null,
+        sessionUrl: buildSessionUrl(scopedLeadId, scopeInfo.deviceId, leadDigest?.sessionUrl, leadIndex?.sessionUrl),
+        dispatchCount: 0,
+        reportCount: 0,
+        reworkCount: 0,
+        workerCount: 0,
+        activeWorkerCount: 0,
+        lastActivityAt: 0
+      };
+      nodesMap.set(leadNode.id, leadNode);
+      function resolveCanonical(rawSid, workerId, role, label, kind) {
+        if (rawSid) return aliasToCanonical.get(rawSid) || rawSid;
+        if (workerId && aliasToCanonical.has(workerId)) return aliasToCanonical.get(workerId);
+        if (workerId && isSessionIdLike(workerId)) return parseScopedSessionId(workerId).rawSessionId;
+        if (workerId) return workerId;
+        return `provisional:${kind}:${normalizeRoleKey(label || role) || "member"}`;
+      }
+      function ensureWorker({ sessionId, workerId, role, label, title, kind = "worker", sessionUrl = "" }) {
+        const rawSid = sessionId ? parseScopedSessionId(sessionId).rawSessionId : "";
+        let id = resolveCanonical(rawSid, workerId, role, label, kind);
+        let node = nodesMap.get(id);
+        if (!node && !rawSid && role) {
+          const rk = normalizeRoleKey(role);
+          for (const cand of nodesMap.values()) {
+            if (cand.kind === "lead") continue;
+            if (rk && (normalizeRoleKey(cand.role) === rk || normalizeRoleKey(cand.title) === rk)) {
+              node = cand;
+              id = cand.id;
+              break;
+            }
+          }
+        }
+        const effectiveRawSid = aliasToCanonical.get(rawSid || workerId) || rawSid || (kind !== "worker" && isSessionIdLike(id) ? parseScopedSessionId(id).rawSessionId : "");
+        const scopedSid = effectiveRawSid ? scopeSessionId(scopeInfo.deviceId, effectiveRawSid) : null;
+        const meta = effectiveRawSid ? knownMetaBySid.get(effectiveRawSid) : null;
+        const parsedT = parseWorkerTitle(title || meta?.title || "");
+        const defaultRoleByKind = {
+          ticket: "\u72EC\u7ACB\u5DE5\u5355",
+          session: "\u8DE8\u4F1A\u8BDD\u534F\u540C",
+          subagent: "\u5B50\u4EFB\u52A1",
+          workflow: "\u52A8\u6001\u5DE5\u4F5C\u6D41",
+          swarm: "\u8702\u7FA4\u6210\u5458",
+          worker: "\u6210\u5458"
+        };
+        if (!node) {
+          const rawFinalRole = role || meta?.role || parsedT.role || label || meta?.label || defaultRoleByKind[kind] || "\u6210\u5458";
+          const cleanFinalRole = sanitizeHumanText(rawFinalRole, 22) || rawFinalRole;
+          const finalLabel = label || meta?.label || parsedT.label || "";
+          node = {
+            id,
+            sessionId: scopedSid,
+            rawSessionId: effectiveRawSid || null,
+            workerId: workerId || meta?.workerId || null,
+            kind,
+            role: clipChars(cleanFinalRole, 18),
+            label: finalLabel,
+            title: title || meta?.title || cleanFinalRole,
+            stage: 1,
+            phase: "idle",
+            syntheticPhase: "",
+            queuedCount: 0,
+            dispatchCount: 0,
+            reportCount: 0,
+            reworkCount: 0,
+            lastReportStatus: "ok",
+            latestDispatchRaw: "",
+            latestOutputRaw: "",
+            reworkReasonRaw: "",
+            errorText: "",
+            docPaths: [],
+            relatedDocPath: null,
+            milestones: [],
+            rawLogs: [],
+            liveToolHuman: null,
+            sessionUrl: sessionUrl || meta?.sessionUrl || (scopedSid ? buildSessionUrl(scopedSid, scopeInfo.deviceId) : ""),
+            archived: Boolean(meta?.archived),
+            sessionIndexMatched: false,
+            isCanonicalCompanion: false,
+            isCurrentSession: false,
+            startedAt: 0,
+            lastDispatchAt: 0,
+            lastReportAt: 0,
+            lastActivityAt: 0
+          };
+          node.stage = classifyNodeStage(node);
+          nodesMap.set(id, node);
+        } else {
+          if (scopedSid && !node.sessionId) {
+            node.sessionId = scopedSid;
+            node.rawSessionId = effectiveRawSid;
+            node.sessionUrl = sessionUrl || meta?.sessionUrl || buildSessionUrl(scopedSid, scopeInfo.deviceId);
+          } else if (sessionUrl && !node.sessionUrl) {
+            node.sessionUrl = sessionUrl;
+          }
+          if (kind === "ticket" && node.kind === "session") {
+            node.kind = "ticket";
+          }
+          const genericNames = /* @__PURE__ */ new Set(["\u6210\u5458", "Worker", "\u72EC\u7ACB\u5DE5\u5355", "\u8DE8\u4F1A\u8BDD\u534F\u540C", "\u5B50\u4EFB\u52A1"]);
+          if (role && genericNames.has(node.role)) {
+            const cleanR = sanitizeHumanText(role, 22) || role;
+            node.role = clipChars(cleanR, 18);
+            node.stage = classifyNodeStage(node);
+          }
+          if (meta?.archived) node.archived = true;
+        }
+        if (effectiveRawSid) aliasToCanonical.set(effectiveRawSid, id);
+        return node;
+      }
+      const needsFixByWorker = /* @__PURE__ */ new Map();
+      for (const msg of messages) {
+        if (!msg) continue;
+        const tsMs = parseTimestampMs(msg.createdAt);
+        if (msg.role === "tool_use") {
+          const norm = extractNormalizedToolCall(msg.content);
+          if (!norm) continue;
+          const { channel, action, input } = norm;
+          const resMsg = msg.toolUseId ? toolResultsByUseId.get(msg.toolUseId) : null;
+          const payload = resMsg ? parseToolResultPayload(resMsg.content) : null;
+          if (channel === "orca") {
+            if (action === "create_workers") {
+              const specs = Array.isArray(input.workers) ? input.workers : [];
+              const resArr = Array.isArray(payload?.workers) ? payload.workers : Array.isArray(payload?.results) ? payload.results : [];
+              const count = Math.max(specs.length, resArr.length);
+              for (let i = 0; i < count; i++) {
+                const spec = specs[i] || {};
+                const rec = extractWorkerRecordFields(resArr[i] || {}) || {};
+                if (!rec.sessionId && !rec.workerId && (resArr[i]?.ok === false || resArr[i]?.created === false)) continue;
+                const node = ensureWorker({
+                  sessionId: rec.sessionId,
+                  workerId: rec.workerId,
+                  role: spec.role || rec.role || spec.label || `\u6210\u5458${i + 1}`,
+                  label: spec.label || rec.label || "",
+                  title: rec.title
+                });
+                node.dispatchCount += 1;
+                if (tsMs > 0) {
+                  node.startedAt = tsMs;
+                  node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+                }
+                node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+                const brief = spec.initial_task || spec.task || spec.message || "";
+                if (brief) node.latestDispatchRaw = brief;
+                leadNode.dispatchCount += 1;
+                events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(brief), text: brief });
+              }
+            } else if (action === "create_worker") {
+              const rec = extractWorkerRecordFields(payload || {}) || {};
+              if (rec.sessionId || rec.workerId || !(resMsg?.isError || payload?.ok === false)) {
+                const node = ensureWorker({
+                  sessionId: rec.sessionId,
+                  workerId: rec.workerId,
+                  role: input.role || rec.role || input.label || "\u6210\u5458",
+                  label: input.label || rec.label || "",
+                  title: rec.title
+                });
+                node.dispatchCount += 1;
+                if (tsMs > 0) {
+                  node.startedAt = tsMs;
+                  node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+                }
+                node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+                const brief = input.initial_task || input.task || input.message || "";
+                if (brief) node.latestDispatchRaw = brief;
+                leadNode.dispatchCount += 1;
+                events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(brief), text: brief });
+              }
+            } else if (action === "send_to_worker" || action === "interrupt_worker") {
+              const rec = extractWorkerRecordFields(payload || {}) || {};
+              const rawTarget = input.target_session_id || payload?.target_session_id || "";
+              const wid = rec.workerId || input.worker_id || "";
+              const sid = rec.sessionId || aliasToCanonical.get(wid) || (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : "");
+              if (!sid && !wid) continue;
+              const node = ensureWorker({
+                sessionId: sid,
+                workerId: wid,
+                role: rec.role || parseWorkerTitle(rec.title || payload?.target_title || "").role,
+                label: rec.label,
+                title: rec.title || payload?.target_title || ""
+              });
+              const body = typeof input.message === "string" ? input.message : "";
+              const stamp = flowStamp(body);
+              const isExplicitRework = Boolean(
+                stamp?.kind === "return" || needsFixByWorker.get(node.id)
+              );
+              if (isExplicitRework) {
+                node.reworkCount += 1;
+                node.reworkReasonRaw = body;
+                needsFixByWorker.delete(node.id);
+              }
+              node.dispatchCount += 1;
+              if (tsMs > 0) {
+                node.startedAt = tsMs;
+                node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+              }
+              node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+              if (body) node.latestDispatchRaw = body;
+              leadNode.dispatchCount += 1;
+              events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp, text: body });
+            }
+          } else if (channel === "session") {
+            const sid = sessionTarget(input, payload, sessionIndexMap, scopeInfo);
+            if (input.receipt_status || upstreamParentIds.has(sid)) continue;
+            const wakeKind = String(payload?.wake_kind || payload?.wakeKind || "").toLowerCase();
+            const hasInputTarget = Boolean(input.target_session_id || input.session_id || input.sessionId || input.partner_id || input.bot_id || input.recipient);
+            const kind = wakeKind === "created" || !hasInputTarget ? "ticket" : "session";
+            const dispatchBody = typeof input.message === "string" ? input.message : typeof input.prompt === "string" ? input.prompt : typeof input.task === "string" ? input.task : "";
+            const rawRole = payload?.target_title || payload?.title || input.title || payload?.partner_name || input.partner_name || payload?.target_name || "";
+            const fallbackRole = sanitizeHumanText(dispatchBody, 16) || (kind === "ticket" ? "\u72EC\u7ACB\u5DE5\u5355" : "\u8DE8\u4F1A\u8BDD\u534F\u540C");
+            const node = ensureWorker({
+              sessionId: sid,
+              workerId: sid || msg.toolUseId || `${kind}-${events.length + 1}`,
+              role: rawRole || fallbackRole,
+              label: kind,
+              title: payload?.target_title || input.title || rawRole || fallbackRole,
+              kind,
+              sessionUrl: payload?.sessionUrl || payload?.session_url || ""
+            });
+            node.dispatchCount += 1;
+            if (tsMs > 0) {
+              node.startedAt = tsMs;
+              node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+            }
+            node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            if (dispatchBody) node.latestDispatchRaw = dispatchBody;
+            if (String(payload?.status || "").toLowerCase() === "archived") node.archived = true;
+            if (resMsg?.isError || payload?.ok === false) {
+              node.syntheticPhase = "error";
+              node.errorText = extractResultText(payload) || "\u6D3E\u5355\u6267\u884C\u5931\u8D25";
+            } else {
+              node.syntheticPhase = "running";
+            }
+            leadNode.dispatchCount += 1;
+            events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(dispatchBody), text: dispatchBody });
+          } else if (channel === "workflow") {
+            const wfId = payload?.workflowId || payload?.taskId || msg.toolUseId || `wf-${events.length + 1}`;
+            const desc = typeof input.Description === "string" ? input.Description : typeof input.description === "string" ? input.description : "";
+            const node = ensureWorker({
+              sessionId: isSessionIdLike(wfId) ? wfId : "",
+              workerId: String(wfId),
+              role: sanitizeHumanText(desc, 18) || "\u52A8\u6001\u5DE5\u4F5C\u6D41",
+              label: "workflow",
+              title: desc || "\u52A8\u6001\u5DE5\u4F5C\u6D41",
+              kind: "workflow"
+            });
+            node.dispatchCount += 1;
+            if (tsMs > 0) {
+              node.startedAt = tsMs;
+              node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+            }
+            node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            if (desc) node.latestDispatchRaw = desc;
+            if (!resMsg) {
+              node.syntheticPhase = "running";
+            } else {
+              const resText = extractResultText(payload);
+              const st = String(payload?.status || "").toLowerCase();
+              const resTs = parseTimestampMs(resMsg.createdAt) || tsMs;
+              if (resMsg.isError || payload?.ok === false || st === "failed" || st === "error") {
+                node.reportCount += 1;
+                if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+                node.syntheticPhase = "error";
+                node.errorText = resText || "\u5DE5\u4F5C\u6D41\u6267\u884C\u5931\u8D25";
+              } else if (payload?.background === true || st === "running" || st === "started") {
+                node.syntheticPhase = "running";
+              } else {
+                node.reportCount += 1;
+                if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+                node.syntheticPhase = "done";
+                if (resText) {
+                  node.latestOutputRaw = resText;
+                  for (const dp of extractDocPathsFromText(resText, workingDir)) {
+                    if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+                  }
+                }
+                node.lastActivityAt = Math.max(node.lastActivityAt, resTs);
+              }
+            }
+            leadNode.dispatchCount += 1;
+            events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: null, text: desc });
+          } else if (channel === "swarm") {
+            const baseName = typeof input.name === "string" && input.name.trim() ? input.name.trim() : "\u8702\u7FA4\u6210\u5458";
+            const brief = typeof input.brief === "string" ? input.brief : "";
+            const tasks = Array.isArray(input.tasks) && input.tasks.length > 0 ? input.tasks : null;
+            const count = tasks ? tasks.length : Math.max(1, Math.min(12, Number(input.n || 1)));
+            const resList = Array.isArray(payload?.workers) ? payload.workers : Array.isArray(payload?.members) ? payload.members : [];
+            for (let i = 0; i < count; i++) {
+              const shardName = count > 1 ? `${baseName}-${i + 1}` : baseName;
+              const rec = extractWorkerRecordFields(resList[i] || (count === 1 ? payload : {}) || {}) || {};
+              const sliceBrief = tasks ? `${brief}
+${String(tasks[i] || "")}`.trim() : brief;
+              const node = ensureWorker({
+                sessionId: rec.sessionId,
+                workerId: rec.workerId || `${msg.toolUseId || "swarm"}-${shardName}`,
+                role: rec.role || shardName,
+                label: shardName,
+                title: rec.title || shardName,
+                kind: "swarm"
+              });
+              node.dispatchCount += 1;
+              if (tsMs > 0) {
+                node.startedAt = tsMs;
+                node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+              }
+              node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+              if (sliceBrief) node.latestDispatchRaw = sliceBrief;
+              if (resMsg?.isError || payload?.ok === false) {
+                node.syntheticPhase = "error";
+                node.errorText = extractResultText(payload) || "\u62C9\u8D77\u8702\u7FA4\u5931\u8D25";
+              } else {
+                node.syntheticPhase = "running";
+              }
+              leadNode.dispatchCount += 1;
+              events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: null, text: sliceBrief });
+            }
+          } else if (channel === "subagent") {
+            const subId = payload?.conversationId || payload?.sessionId || payload?.agentId || input.Recipient || input.conversationId || msg.toolUseId || `sub-${events.length + 1}`;
+            const role = input.Role || input.TypeName || input.subagent_type || input.description || "\u5B50\u4EFB\u52A1";
+            const prompt = input.Prompt || input.Message || input.prompt || input.description || "";
+            const node = ensureWorker({
+              sessionId: isSessionIdLike(subId) ? subId : "",
+              workerId: String(subId),
+              role,
+              label: input.TypeName || "subagent",
+              kind: "subagent"
+            });
+            node.dispatchCount += 1;
+            if (tsMs > 0) {
+              node.startedAt = tsMs;
+              node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+            }
+            node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            if (prompt) node.latestDispatchRaw = prompt;
+            if (!resMsg) {
+              node.syntheticPhase = "running";
+            } else {
+              const resText = extractResultText(payload);
+              const st = String(payload?.status || "").toLowerCase();
+              const resTs = parseTimestampMs(resMsg.createdAt) || tsMs;
+              const isExplicitDone = st === "done" || st === "completed" || st === "finished" || payload?.done === true;
+              const isExplicitRunning = st === "started" || st === "running" || st === "queued" || st === "pending" || payload?.background === true;
+              const isAsyncLaunchTool = action === "invoke_subagent" || action === "spawn_agent";
+              const looksLikeLaunchAck = isAsyncLaunchTool && !isExplicitDone && (isExplicitRunning || !resText || resText.length < 18 || /^(?:subagent|agent)\s+(?:started|launched|invoked|running)/i.test(resText));
+              if (resMsg.isError || payload?.ok === false || st === "failed" || st === "error") {
+                node.reportCount += 1;
+                if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+                node.syntheticPhase = "error";
+                node.errorText = resText || "\u5B50\u4EFB\u52A1\u6267\u884C\u5931\u8D25";
+              } else if (!looksLikeLaunchAck) {
+                node.reportCount += 1;
+                if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+                node.syntheticPhase = "done";
+                if (resText) {
+                  node.latestOutputRaw = resText;
+                  for (const dp of extractDocPathsFromText(resText, workingDir)) {
+                    if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+                  }
+                }
+                node.lastActivityAt = Math.max(node.lastActivityAt, resTs);
+              } else {
+                node.syntheticPhase = "running";
+              }
+            }
+            leadNode.dispatchCount += 1;
+            events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: null, text: prompt });
+          }
+        } else if (msg.role === "user") {
+          const reports = extractWorkerReportInfos(msg);
+          for (const rep of reports) {
+            if (upstreamParentIds.has(rep.senderSessionId)) continue;
+            if (rep.reportKind === "session") {
+              const partner = !rep.senderSessionId && partnerOfMessage(msg, sessionIndexMap, scopeInfo);
+              const sid = rep.senderSessionId || partner?.rawId || parseScopedSessionId(partner?.id).rawSessionId;
+              if (upstreamParentIds.has(sid) || !sid && upstream?.title && companionKey(rep.senderLabel) === companionKey(upstream.title)) continue;
+              const known = sid ? nodesMap.get(sid) : null;
+              const matched = !sid && rep.senderLabel && [...nodesMap.values()].find((n) => n.dispatchCount && companionKey(n.role) === companionKey(rep.senderLabel));
+              if (!rep.hasReceipt && !known?.dispatchCount && !matched) continue;
+              rep.senderSessionId = sid || matched?.rawSessionId || "";
+            }
+            const node = ensureWorker({
+              sessionId: rep.senderSessionId,
+              workerId: rep.workerId,
+              role: rep.senderLabel || (rep.reportKind === "session" ? "\u72EC\u7ACB\u5DE5\u5355" : "\u6210\u5458"),
+              kind: rep.reportKind || "worker"
+            });
+            const rStatus = rep.blocked ? "blocked" : classifyReportStatus(rep.text, rep.failed);
+            node.reportCount += 1;
+            node.lastReportStatus = rStatus;
+            node.latestOutputRaw = rep.text;
+            if (tsMs > 0) node.lastReportAt = Math.max(node.lastReportAt, tsMs);
+            node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            if (rStatus === "error") {
+              node.syntheticPhase = "error";
+              node.errorText = rep.text;
+            } else if (rStatus === "blocked") {
+              node.syntheticPhase = "waiting";
+            } else {
+              node.syntheticPhase = "done";
+            }
+            for (const dp of extractDocPathsFromText(rep.text, workingDir)) {
+              if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+            }
+            if (rStatus === "needs_fix") {
+              needsFixByWorker.set(node.id, rep.text);
+            }
+            leadNode.reportCount += 1;
+            events.push({ kind: "report", fromId: node.id, toId: leadNode.id, workerId: node.id, tsMs, stamp: rep.stamp, text: rep.text, status: rStatus });
+          }
+        }
+      }
+      if (Array.isArray(injectedChildren) && injectedChildren.length > 0) {
+        for (const ch of injectedChildren) {
+          if (!ch || !ch.rawId || upstreamParentIds.has(ch.rawId)) continue;
+          const parsedT = parseWorkerTitle(ch.title || "");
+          const existingMeta = knownMetaBySid.get(ch.rawId) || {};
+          if (ch.model && !existingMeta.model) {
+            knownMetaBySid.set(ch.rawId, { ...existingMeta, sessionId: ch.rawId, model: ch.model, title: ch.title || existingMeta.title || "" });
+          }
+          const node = ensureWorker({
+            sessionId: ch.id,
+            workerId: ch.rawId,
+            role: parsedT.role || ch.title || (ch.kind === "worker" ? "\u534F\u540C\u6210\u5458" : "\u72EC\u7ACB\u5DE5\u5355"),
+            label: parsedT.label || ch.kind,
+            title: ch.title || parsedT.role || "",
+            kind: ch.kind || "worker",
+            sessionUrl: ch.sessionUrl || ""
+          });
+          if (node.dispatchCount === 0) node.dispatchCount = 1;
+          const chTs = parseTimestampMs(ch.lastActivityAt || "");
+          if (chTs > node.lastActivityAt) node.lastActivityAt = chTs;
+          if (!node.startedAt && chTs > 0) node.startedAt = chTs;
+        }
+      }
+      const returnPairs = /* @__PURE__ */ new Map();
+      for (const ev of events) {
+        if (!ev.stamp || !ev.stamp.ref || ev.stamp.kind !== "return" || !ev.workerId) continue;
+        const key = `${ev.stamp.feature}::${ev.stamp.ref}`;
+        if (!returnPairs.has(key)) returnPairs.set(key, { fromIds: /* @__PURE__ */ new Set(), toIds: /* @__PURE__ */ new Set() });
+        const bucket = returnPairs.get(key);
+        if (ev.kind === "report") bucket.fromIds.add(ev.workerId);
+        if (ev.kind === "dispatch") bucket.toIds.add(ev.workerId);
+      }
+      const roleLinksMap = /* @__PURE__ */ new Map();
+      for (const bucket of returnPairs.values()) {
+        if (bucket.fromIds.size === 1 && bucket.toIds.size === 1) {
+          const fromId = [...bucket.fromIds][0];
+          const toId = [...bucket.toIds][0];
+          if (fromId !== toId && nodesMap.has(fromId) && nodesMap.has(toId)) {
+            const lk = `${fromId}->${toId}`;
+            const prev = roleLinksMap.get(lk) || { id: lk, kind: "return", fromId, toId, count: 0 };
+            prev.count += 1;
+            roleLinksMap.set(lk, prev);
+          }
+        }
+      }
+      const roleLinks = [...roleLinksMap.values()];
+      for (const rl of roleLinks) {
+        const target = nodesMap.get(rl.toId);
+        if (target && target.reworkCount < rl.count) target.reworkCount = rl.count;
+      }
+      const workers = [];
+      const wrappedWorkers = [];
+      const allDownstreamIds = /* @__PURE__ */ new Set();
+      for (const node of nodesMap.values()) {
+        if (node.kind === "lead" || upstreamParentIds.has(node.rawSessionId)) continue;
+        if (node.rawSessionId) allDownstreamIds.add(node.rawSessionId);
+        const idxMeta = sessionIndexMap ? sessionIndexMap.get(node.sessionId) || null : null;
+        const dg = node.sessionId ? digestsBySession.get(node.sessionId) : null;
+        const localRaw = !scopeInfo.isRemote ? node.rawSessionId : null;
+        const liveSt = localRaw ? liveTaskState.get(localRaw) || null : null;
+        const liveTool = localRaw ? liveToolActivity.get(localRaw) || null : null;
+        const liveTrail = localRaw ? liveWorkerTrail.get(localRaw) || null : null;
+        const histAct = node.sessionId ? workerActBySession.get(node.sessionId) || null : null;
+        if (viewerScope && (node.sessionId === viewerScope.scopedId || node.rawSessionId && node.rawSessionId === viewerScope.rawSessionId || node.id === viewerScope.rawSessionId)) {
+          node.isCurrentSession = true;
+        }
+        const genericNames = /* @__PURE__ */ new Set(["\u6210\u5458", "Worker", "\u72EC\u7ACB\u5DE5\u5355", "\u8DE8\u4F1A\u8BDD\u534F\u540C", "\u5B50\u4EFB\u52A1"]);
+        if (idxMeta) {
+          node.sessionIndexMatched = true;
+          node.queuedCount = idxMeta.queuedCount || 0;
+          if (isCompanionRoot(idxMeta)) {
+            node.isCanonicalCompanion = true;
+          }
+          const parsedIdx = parseWorkerTitle(idxMeta.title || "");
+          if (parsedIdx.role && genericNames.has(node.role)) {
+            node.role = clipChars(sanitizeHumanText(parsedIdx.role, 22) || parsedIdx.role, 18);
+            node.stage = classifyNodeStage(node);
+          }
+          if (idxMeta.title && (!node.title || genericNames.has(node.title))) node.title = idxMeta.title;
+          if (idxMeta.archived) node.archived = true;
+          if (idxMeta.sessionUrl && !node.sessionUrl) node.sessionUrl = idxMeta.sessionUrl;
+          const idxTs = parseTimestampMs(idxMeta.lastActivityAt || "");
+          if (idxTs > node.lastActivityAt) node.lastActivityAt = idxTs;
+        }
+        if (dg) {
+          if (isCompanionRoot(dg)) {
+            node.isCanonicalCompanion = true;
+          }
+          const parsed = parseWorkerTitle(dg.title || "");
+          if (parsed.role && genericNames.has(node.role)) {
+            node.role = clipChars(sanitizeHumanText(parsed.role, 22) || parsed.role, 18);
+            node.stage = classifyNodeStage(node);
+          }
+          if (dg.title) node.title = dg.title;
+          if (String(dg.status || "").toLowerCase() === "archived" || dg.archived === true) {
+            node.archived = true;
+          }
+          node.queuedCount = Number(dg.queued_count ?? dg.queuedCount ?? node.queuedCount ?? 0);
+          if (dg.error) node.errorText = typeof dg.error === "string" ? dg.error : dg.error.message || "";
+          if (dg.sessionUrl) node.sessionUrl = dg.sessionUrl;
+          const dgTs = parseTimestampMs(dg.lastActivityAt || dg.updatedAt || "");
+          if (dgTs > node.lastActivityAt) node.lastActivityAt = dgTs;
+        }
+        if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = "worker";
+        const rawStateSource = dg?.phase || idxMeta?.phase || "";
+        if (dg || liveSt || rawStateSource) {
+          node.phase = normalizePhase(rawStateSource, liveSt);
+          if ((node.kind === "ticket" || node.kind === "session") && node.archived && node.phase === "idle") {
+            node.phase = "done";
+          }
+          if (node.syntheticPhase === "waiting" && node.phase === "idle") {
+            node.phase = "waiting";
+          } else if (node.syntheticPhase === "error" && (node.phase === "idle" || node.phase === "done") && !liveSt) {
+            node.phase = "error";
+          } else if (node.reportCount > 0 && node.phase === "idle") {
+            node.phase = "done";
+          }
+        } else if (node.archived && (node.kind === "ticket" || node.kind === "session")) {
+          node.phase = node.syntheticPhase === "error" ? "error" : "done";
+        } else {
+          node.phase = node.syntheticPhase || (node.reportCount > 0 ? "done" : "idle");
+        }
+        const awaitingFollowUp = Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0);
+        if (awaitingFollowUp && node.reportCount && ["idle", "done"].includes(node.phase)) {
+          node.phase = "running";
+        }
+        if (liveTool && liveTool.inFlight) {
+          node.liveToolHuman = liveTool.human;
+          if (node.phase === "idle" || node.phase === "done") node.phase = "running";
+        } else if (histAct?.latestTool && node.phase === "running") {
+          node.liveToolHuman = histAct.latestTool.human;
+        }
+        if (histAct) {
+          if (!node.latestOutputRaw && histAct.latestAssistant) node.latestOutputRaw = histAct.latestAssistant;
+          if (!node.errorText && histAct.latestError) node.errorText = histAct.latestError;
+          for (const dp of histAct.docPaths || []) {
+            if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+          }
+          node.rawLogs = (histAct.rawLogs || []).slice(-6);
+        }
+        if (liveTrail && liveTrail.length > 0) {
+          const recentTrail = liveTrail.slice(-4).map((t) => ({
+            timestamp: new Date(t.tsMs || Date.now()).toISOString(),
+            kind: t.error ? "error" : "tool",
+            label: t.label || "step",
+            text: t.human?.detail || "",
+            raw: t.raw || ""
+          }));
+          node.rawLogs = [...node.rawLogs, ...recentTrail].slice(-8);
+        }
+        node.relatedDocPath = node.docPaths[0] || null;
+        node.shortStatus = buildNodeShortStatus(node, locale);
+        node.cardSummary = buildNodeCardSummary(node, locale);
+        node.humanSummary = buildNodeHumanSummary(node, locale);
+        node.reworkSummary = node.reworkReasonRaw ? sanitizeHumanText(node.reworkReasonRaw, 88) : "";
+        const histRounds = node.isCanonicalCompanion ? 0 : roundsBySession.get(node.sessionId) ?? histAct?.userTurnCount ?? 0;
+        const roundCount = Math.max(1, node.dispatchCount || 0, histRounds);
+        const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs });
+        const isUnarchivedIndependent = !node.archived && (node.kind === "ticket" || node.kind === "session" && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion);
+        const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp && !node.queuedCount && node.phase === "done" && !["blocked", "needs_fix"].includes(node.lastReportStatus);
+        const hasReportSummary = Boolean(node.latestOutputRaw && node.latestOutputRaw.trim().length >= 8);
+        if (wrappedUp) {
+          wrappedWorkers.push({
+            id: node.id,
+            sessionId: node.sessionId,
+            rawSessionId: node.rawSessionId,
+            kind: node.kind,
+            role: node.role,
+            phase: node.phase,
+            archived: Boolean(node.archived),
+            roundCount,
+            cardSummary: node.cardSummary,
+            relatedDocPath: node.relatedDocPath,
+            sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
+            lastActivityAt: node.lastActivityAt,
+            wrappedUp: true
+          });
+          continue;
+        }
+        const rawModel = dg?.current_route?.model || dg?.currentRoute?.model || dg?.model || idxMeta?.model || (node.rawSessionId ? knownMetaBySid.get(node.rawSessionId)?.model : "") || "";
+        const modelDisplay = formatModelDisplay(rawModel);
+        workers.push({
+          id: node.id,
+          sessionId: node.sessionId,
+          rawSessionId: node.rawSessionId,
+          kind: node.kind,
+          stage: node.stage,
+          role: node.role,
+          label: node.label,
+          phase: node.phase,
+          modelDisplay,
+          archived: Boolean(node.archived),
+          isCurrentSession: Boolean(node.isCurrentSession),
+          needsWrapUp,
+          hasReportSummary,
+          wrappedUp: false,
+          roundCount,
+          reworkCount: node.reworkCount,
+          dispatchCount: node.dispatchCount,
+          reportCount: node.reportCount,
+          queuedCount: node.queuedCount,
+          shortStatus: node.shortStatus,
+          cardSummary: node.cardSummary,
+          humanSummary: node.humanSummary,
+          reworkSummary: node.reworkSummary,
+          relatedDocPath: node.relatedDocPath,
+          docPaths: node.docPaths.slice(0, 4),
+          sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
+          rawLogs: node.rawLogs,
+          startedAt: node.startedAt || node.lastActivityAt || 0,
+          lastActivityAt: node.lastActivityAt
+        });
+      }
+      wrappedWorkers.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+      const runningWorkers = workers.filter((w) => w.phase === "running").length;
+      const waitingWorkers = workers.filter((w) => w.phase === "waiting").length;
+      const needsWrapCount = workers.filter((w) => w.needsWrapUp).length;
+      const doneWorkers = workers.filter((w) => w.phase === "done" || w.phase === "idle" && Number(w.reportCount || 0) > 0).length;
+      const activeWorkers = runningWorkers + waitingWorkers;
+      const reworkTotal = workers.reduce((sum, w) => sum + Number(w.reworkCount || 0), 0);
+      leadNode.workerCount = workers.length;
+      leadNode.activeWorkerCount = activeWorkers;
+      leadNode.runningWorkerCount = runningWorkers;
+      leadNode.waitingWorkerCount = waitingWorkers;
+      leadNode.doneWorkerCount = doneWorkers;
+      leadNode.shortStatus = buildNodeShortStatus(leadNode, locale);
+      leadNode.cardSummary = leadNode.shortStatus;
+      leadNode.humanSummary = buildNodeHumanSummary(leadNode, locale);
+      return {
+        lead: {
+          id: leadNode.id,
+          sessionId: leadNode.sessionId,
+          kind: "lead",
+          roundCount: Math.max(1, messages.filter(isRealHumanUserMessage).length),
+          stage: 0,
+          role: leadNode.role,
+          title: leadNode.title,
+          phase: leadNode.phase,
+          modelDisplay: leadNode.modelDisplay || null,
+          shortStatus: leadNode.shortStatus,
+          cardSummary: leadNode.cardSummary,
+          humanSummary: leadNode.humanSummary,
+          sessionUrl: leadNode.sessionUrl,
+          workerCount: workers.length,
+          activeWorkerCount: activeWorkers,
+          runningWorkerCount: runningWorkers,
+          waitingWorkerCount: waitingWorkers,
+          doneWorkerCount: doneWorkers,
+          wrappedCount: wrappedWorkers.length
+        },
+        workers,
+        wrappedWorkers,
+        roleLinks,
+        _allDownstreamIds: allDownstreamIds,
+        stats: {
+          workerCount: workers.length,
+          wrappedCount: wrappedWorkers.length,
+          needsWrapCount,
+          activeWorkers,
+          runningWorkers,
+          waitingWorkers,
+          doneWorkers,
+          reworkTotal
+        }
+      };
+    }
+    function handleHostEvent(msg) {
+      if (!msg) return;
+      if (msg.dropped && msg.dropped > 0) {
+        openingBySession.clear();
+        droppedAt = ++serial;
+        feedRevisionBySession.clear();
+        digestCache.clear();
+        workerActCache.clear();
+        roundsBySession.clear();
+        liveTaskState.clear();
+        liveWorkerTrail.clear();
+        invalidateIndex();
+        liveToolActivity.clear();
+        for (const c of sessionCaches.values()) {
+          c.dirty = true;
+          c.revision = ++serial;
+        }
+        for (const sidKey of feedCacheBySession.keys()) {
+          bumpFeedRevision(parseScopedSessionId(sidKey).rawSessionId);
+        }
+      }
+      const data = msg.data || {};
+      const eventSid = [
+        data.sessionId,
+        data.session_id,
+        data.companionSessionId,
+        data.companion_session_id,
+        data.taskId,
+        data.task_id,
+        data.id
+      ].find((v) => typeof v === "string" && v.trim())?.trim() || "";
+      if (msg.name === "did-session-switched") {
+        const nextSid = eventSid;
+        const nextDir = String(data.workdir || data.workingDir || data.working_dir || "").trim();
+        if (nextSid && !data.deviceId) updateForegroundSession(nextSid, nextDir);
+        return;
+      }
+      if (msg.name === "did-session-updated") {
+        const updSid = eventSid;
+        const updDir = String(data.workdir || data.workingDir || data.working_dir || "").trim();
+        if (updSid && !data.deviceId && updSid === foregroundSession.sessionId) {
+          updateForegroundSession(updSid, updDir);
+        }
+        if (updSid) {
+          const rawUpd = parseScopedSessionId(updSid).rawSessionId;
+          openingBySession.delete(updSid);
+          digestCache.delete(updSid);
+          invalidateIndex();
+          bumpFeedRevision(rawUpd);
+          bumpRelatedLeads(rawUpd, false);
+        }
+        return;
+      }
+      const sid = parseScopedSessionId(data.sessionId || data.session_id || "").rawSessionId;
+      if (!sid) return;
+      if (msg.name === "did-tool-execution") {
+        const eventType = data.eventType || "";
+        const payload = data.payload || {};
+        const rawName = payload.mcpToolName || payload.toolName || payload.name || "";
+        const toolKey = shortToolKey(rawName);
+        const now = getNow();
+        if (eventType === "tool_use" && rawName) {
+          const human = humanizeToolAction(rawName, payload.input);
+          liveToolActivity.set(sid, { toolName: toolKey, human, inFlight: true, updatedAt: now });
+          const trail = liveWorkerTrail.get(sid) || [];
+          trail.push({ label: toolKey, human, raw: rawName, tsMs: now, error: false });
+          if (trail.length > 8) trail.splice(0, trail.length - 8);
+          liveWorkerTrail.set(sid, trail);
+        } else if (eventType === "tool_result" || eventType === "tool_result_full" || eventType === "error") {
+          const prev = liveToolActivity.get(sid);
+          if (prev) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: now });
+        }
+        const wrappedName = typeof payload?.input?.name === "string" ? payload.input.name.trim() : "";
+        const isCollabTool = ORCA_ACTIONS.has(toolKey) || SUBAGENT_ACTIONS.has(toolKey) || toolKey === "send_to_session" || toolKey === "run_workflow" || toolKey === "swarm" || wrappedName === "send_to_session" || ORCA_ACTIONS.has(wrappedName) || /cindy_orca|subagent|send_to_session|run_workflow/i.test(rawName);
+        bumpFeedRevision(sid);
+        if (isCollabTool && eventType !== "tool_use") invalidateIndex();
+        bumpRelatedLeads(sid, isCollabTool);
+        return;
+      }
+      if (msg.name === "did-session-archived") {
+        digestCache.delete(sid);
+        invalidateIndex();
+        bumpFeedRevision(sid);
+        bumpRelatedLeads(sid, false);
+        return;
+      }
+      if (msg.name === "did-task-state-changed") {
+        if (data.state && typeof data.state === "object" && ("archived" in data.state || "status" in data.state || "deleted" in data.state)) invalidateIndex();
+        liveTaskState.set(sid, { state: data.state || null, updatedAt: getNow() });
+        digestCache.delete(sid);
+        const ph = normalizePhase("", { state: data.state });
+        if (ph !== "running") {
+          const prev = liveToolActivity.get(sid);
+          if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: getNow() });
+        }
+        bumpFeedRevision(sid);
+        bumpRelatedLeads(sid, ph === "done" || ph === "error");
+        return;
+      }
+      if (msg.name === "did-message-created") {
+        digestCache.delete(sid);
+        workerActCache.delete(sid);
+        if (!data.role || data.role === "user") roundsBySession.delete(sid);
+        bumpFeedRevision(sid);
+        bumpRelatedLeads(sid, true);
+      }
+    }
+    async function countTurns(sid, activity, force) {
+      if (!force && !parseScopedSessionId(sid).isRemote && roundsBySession.has(sid)) return;
+      const rev = revisionFor(sid);
+      if (activity?.complete) {
+        roundsBySession.set(sid, activity.userTurnCount);
+        return;
+      }
+      const seen = /* @__PURE__ */ new Set();
+      let count = 0, cursor;
+      try {
+        do {
+          const r = await hostCall("cindy_helper", "get_chat_history", {
+            session_ids: [sid],
+            roles: ["user"],
+            order: "desc",
+            limit: 200,
+            include_rewound: false,
+            include_full_history: false,
+            ...cursor ? { cursor } : {}
+          });
+          if (!r.ok || !Array.isArray(r.data?.messages) || rev !== revisionFor(sid)) return;
+          count += r.data.messages.filter(isDispatchTurn).length;
+          cursor = r.data.hasMore === false ? null : r.data.nextCursor;
+          if (cursor && seen.has(cursor)) return;
+          seen.add(cursor);
+        } while (cursor);
+        roundsBySession.set(sid, Math.max(count, activity?.userTurnCount || 0));
+      } catch {
+      }
+    }
+    async function handleFlowSnapshot(args = {}) {
+      if (typeof args.knownForegroundSeq === "number" && foregroundSession.sessionId && args.knownForegroundSeq < foregroundSession.seq && args.sessionId !== foregroundSession.sessionId) {
+        return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
+      }
+      let requestedSessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+      if (!requestedSessionId && foregroundSession.sessionId) {
+        requestedSessionId = foregroundSession.sessionId;
+      }
+      if (!requestedSessionId) {
+        const idxMap = await fetchSessionIndexMap(false);
+        for (const item of idxMap.values()) {
+          if (!item.archived && item.source !== "scheduler" && item.source !== "plugin-page" && !isOrcaMember(item)) {
+            requestedSessionId = item.id;
+            break;
+          }
+        }
+      }
+      if (!requestedSessionId) {
+        return { ok: true, payload: { changed: true, revision: 0, sessionId: "", foregroundSession: getForegroundSession(), lead: null, workers: [], wrappedWorkers: [], roleLinks: [], stats: { workerCount: 0, wrappedCount: 0, activeWorkers: 0, waitingWorkers: 0, reworkTotal: 0 } } };
+      }
+      const scope = parseScopedSessionId(requestedSessionId);
+      const cache = getOrCreateCache(scope.scopedId);
+      const knownRevision = typeof args.knownRevision === "number" ? args.knownRevision : -1;
+      const forceRefresh = Boolean(args.forceRefresh);
+      const noParentHop = Boolean(args._noParentHop);
+      const viewerSessionId = typeof args._viewerSessionId === "string" ? args._viewerSessionId : "";
+      const workingDir = typeof args.workingDir === "string" ? args.workingDir : "";
+      const locale = typeof args.locale === "string" ? args.locale : "zh-CN";
+      const now = getNow();
+      const variant = JSON.stringify([workingDir, locale, viewerSessionId]);
+      const needsLivePoll = scope.isRemote && now - cache.lastLiveRefreshAt >= REMOTE_LIVE_POLL_BYPASS_MS;
+      const parent = !noParentHop && cache.parentView && sessionCaches.get(cache.parentView);
+      const source = parent || cache;
+      if (!forceRefresh && !cache.dirty && !source.dirty && cache.hasInitialLoad && !needsLivePoll && cache.variant === variant && cache.lastSnapshot && cache.renderedRevision === cache.revision && (!cache.parentView || parent && parent.revision === cache.lastSnapshot.revision)) {
+        if (source.recompute && now >= source.nextExpiry) {
+          const refreshed = source.recompute();
+          delete refreshed._allDownstreamIds;
+          source.revision = ++serial;
+          source.renderedRevision = source.revision;
+          source.lastSnapshot = { ...source.lastSnapshot, ...refreshed, revision: source.revision };
+          if (parent) cache.lastSnapshot = { ...cache.lastSnapshot, ...refreshed, revision: source.revision };
+        }
+        const revision = cache.lastSnapshot.revision;
+        return { ok: true, payload: {
+          ...knownRevision === revision ? { changed: false, revision } : cache.lastSnapshot,
+          foregroundSession: getForegroundSession(),
+          generatedAt: now
+        } };
+      }
+      if (!forceRefresh && cache.retryAt > now) {
+        return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
+      }
+      const requestId = cache.requestId = ++serial;
+      if (cache.variant !== variant) cache.revision = ++serial;
+      const shouldSyncHist = forceRefresh || cache.dirty || !cache.hasInitialLoad || scope.isRemote && needsLivePoll;
+      const indexAtStart = indexGeneration;
+      const [, sessionIndexMap] = await Promise.all([
+        shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
+        fetchSessionIndexMap(forceRefresh)
+      ]);
+      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      if (!shouldSyncHist && needsLivePoll) {
+        cache.revision = ++serial;
+      }
+      const renderedRevision = cache.revision;
+      if (!scope.isRemote && indexAtStart !== indexGeneration) cache.revision = ++serial;
+      const orderedMessages = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(a.createdAt) - parseTimestampMs(b.createdAt) || String(a.id).localeCompare(String(b.id)));
+      const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
+      const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
+      let upstream = detectUpstreamParent(
+        orderedMessages,
+        selfDigest,
+        selfIndexMeta,
+        cache.historyHasMore,
+        scope,
+        sessionIndexMap
+      );
+      if (!upstream && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
+        const first = await openingMessage(scope.scopedId);
+        if (first) upstream = detectUpstreamParent([first], selfDigest, selfIndexMeta, false, scope, sessionIndexMap);
+      }
+      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      if (upstream) {
+        childToParentMap.set(scope.scopedId, upstream.parentScopedId);
+        if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, upstream.parentScopedId);
+      }
+      const prelimFromHistory = buildFlowSnapshotModel(
+        scope.scopedId,
+        orderedMessages,
+        /* @__PURE__ */ new Map(),
+        /* @__PURE__ */ new Map(),
+        workingDir,
+        locale,
+        sessionIndexMap,
+        viewerSessionId,
+        [],
+        upstream
+      );
+      for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
+        const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
+        const childMeta = sessionIndexMap.get(scopedChild);
+        if (isCompanionRoot(childMeta) || childMeta?.orcaRole === "lead") continue;
+        childToParentMap.set(scopedChild, scope.scopedId);
+        if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
+      }
+      const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, sessionIndexMap);
+      if (noParentHop && viewerSessionId && args._viewerChild?.id === viewerSessionId && !injectedChildren.some((ch) => ch.id === viewerSessionId) && !prelimFromHistory._allDownstreamIds.has(args._viewerChild.rawId)) {
+        injectedChildren.push(args._viewerChild);
+      }
+      const hasNewInjected = injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
+      const prelim = hasNewInjected ? buildFlowSnapshotModel(
+        scope.scopedId,
+        orderedMessages,
+        /* @__PURE__ */ new Map(),
+        /* @__PURE__ */ new Map(),
+        workingDir,
+        locale,
+        sessionIndexMap,
+        viewerSessionId,
+        injectedChildren,
+        upstream
+      ) : prelimFromHistory;
+      const hasAnyOwnDownstream = prelim.workers.length > 0 || prelim.wrappedWorkers.length > 0;
+      if (!noParentHop && !hasAnyOwnDownstream && upstream) {
+        const parentRes = await handleFlowSnapshot({
+          sessionId: upstream.parentScopedId,
+          workingDir,
+          locale,
+          forceRefresh,
+          knownRevision: -1,
+          _noParentHop: true,
+          _viewerSessionId: scope.scopedId,
+          _parentTitle: upstream.title,
+          _viewerChild: {
+            id: scope.scopedId,
+            rawId: scope.rawSessionId,
+            title: selfDigest?.title || selfIndexMeta?.title || "",
+            phase: selfDigest?.phase || selfIndexMeta?.phase || "",
+            kind: isOrcaMember(selfIndexMeta) || isOrcaMember(selfDigest) ? "worker" : "ticket"
+          }
+        });
+        if (parentRes?.ok && parentRes.payload && Array.isArray(parentRes.payload.workers) && parentRes.payload.workers.some((w) => w.isCurrentSession)) {
+          const pData = parentRes.payload;
+          const upstreamSession2 = {
+            id: upstream.parentScopedId,
+            title: pData.lead?.title || upstream.title || "\u4E3B\u4F1A\u8BDD",
+            sessionUrl: pData.lead?.sessionUrl || buildSessionUrl(upstream.parentScopedId, scope.deviceId),
+            mode: "parent-view"
+          };
+          const enrichedPayload = {
+            ...pData,
+            viewedFromSessionId: scope.scopedId,
+            parentSessionId: upstream.parentScopedId,
+            upstreamSession: upstreamSession2
+          };
+          if (cache.requestId === requestId) Object.assign(cache, {
+            lastSnapshot: enrichedPayload,
+            renderedRevision,
+            variant,
+            parentView: upstream.parentScopedId,
+            lastLiveRefreshAt: getNow()
+          });
+          return { ok: true, payload: enrichedPayload };
+        }
+      } else if (!upstream && hasAnyOwnDownstream) {
+        childToParentMap.delete(scope.scopedId);
+      }
+      const digestTargets = [];
+      const canvasWorkersToEnrich = [];
+      for (const w of prelim.workers) {
+        if (w.sessionId) {
+          if (!scope.isRemote) linkWorkerToLead(parseScopedSessionId(w.sessionId).rawSessionId, scope.scopedId);
+          if (canvasWorkersToEnrich.length < MAX_ACTIVE_ENRICH_CONCURRENCY) {
+            canvasWorkersToEnrich.push(w);
+            const needsDigest = w.phase === "running" || w.phase === "waiting" || !w.hasReportSummary || !sessionIndexMap.has(w.rawSessionId);
+            if (needsDigest) digestTargets.push(w.sessionId);
+          }
+        }
+      }
+      const digestEntries = await Promise.all(
+        digestTargets.map(async (sid) => [sid, await fetchDigest(sid, forceRefresh)])
+      );
+      const displayDigest = args._parentTitle && !selfDigest?.title && !selfIndexMeta?.title ? { ...selfDigest, title: args._parentTitle } : selfDigest;
+      const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
+      const actTargets = canvasWorkersToEnrich.filter((w) => {
+        const dg = digestsBySession.get(w.sessionId);
+        const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
+        return ph === "running" || ph === "waiting" || !w.hasReportSummary;
+      });
+      const actEntries = await Promise.all(actTargets.map(async (w) => {
+        const dg = digestsBySession.get(w.sessionId);
+        const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
+        const act = await fetchWorkerActivity(w.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir);
+        return [w.sessionId, act];
+      }));
+      const workerActBySession = new Map(actEntries);
+      const residents = injectedChildren.filter((ch) => !prelimFromHistory._allDownstreamIds.has(ch.rawId) || cache.historyHasMore && workerActBySession.has(ch.id));
+      await mapLimited(residents, (ch) => countTurns(ch.id, workerActBySession.get(ch.id), forceRefresh));
+      const recompute = () => {
+        const result = buildFlowSnapshotModel(
+          scope.scopedId,
+          orderedMessages,
+          digestsBySession,
+          workerActBySession,
+          workingDir,
+          locale,
+          sessionIndexMap,
+          viewerSessionId,
+          injectedChildren,
+          upstream
+        );
+        const t = getNow();
+        const expiries = result.workers.flatMap((w) => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS].map((delay) => w.lastActivityAt + delay + 1));
+        if (cache.requestId === requestId) cache.nextExpiry = Math.min(Infinity, ...expiries.filter((x) => x > t));
+        return result;
+      };
+      const model = recompute();
+      delete model._allDownstreamIds;
+      let upstreamSession = null;
+      if (upstream) {
+        const pIdx = sessionIndexMap.get(upstream.parentScopedId) || null;
+        const pDg = upstream.title || pIdx?.title ? null : await fetchDigest(upstream.parentScopedId, false);
+        upstreamSession = {
+          id: upstream.parentScopedId,
+          title: upstream.title || pIdx?.title || pDg?.title || "\u4E3B\u4F1A\u8BDD",
+          sessionUrl: buildSessionUrl(upstream.parentScopedId, scope.deviceId, pIdx?.sessionUrl, pDg?.sessionUrl),
+          mode: "middle-tier"
+        };
+        if (model.lead) model.lead.upstreamSession = upstreamSession;
+      }
+      cache.lastLiveRefreshAt = getNow();
+      const payload = {
+        changed: true,
+        revision: renderedRevision,
+        sessionId: scope.scopedId,
+        foregroundSession: getForegroundSession(),
+        isRemote: scope.isRemote,
+        deviceId: scope.deviceId || "local",
+        generatedAt: getNow(),
+        ...upstreamSession ? { upstreamSession } : {},
+        ...model
+      };
+      if (cache.requestId === requestId) Object.assign(cache, {
+        lastSnapshot: payload,
+        renderedRevision,
+        variant,
+        recompute,
+        parentView: null
+      });
+      return { ok: true, payload };
+    }
+    async function handleFlowWorkerDetail(args = {}) {
+      const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+      if (!sessionId) return { ok: false, message: "Missing worker sessionId" };
+      const workingDir = typeof args.workingDir === "string" ? args.workingDir : "";
+      const locale = typeof args.locale === "string" ? args.locale : "zh-CN";
+      const scope = parseScopedSessionId(sessionId);
+      const [digest, act] = await Promise.all([
+        fetchDigest(scope.scopedId, false),
+        fetchWorkerActivity(scope.scopedId, true, false, workingDir)
+      ]);
+      const localRaw = !scope.isRemote ? scope.rawSessionId : null;
+      const liveSt = localRaw ? liveTaskState.get(localRaw) : null;
+      const liveTool = localRaw ? liveToolActivity.get(localRaw) : null;
+      const phase = normalizePhase(digest?.phase, liveSt);
+      const pseudoNode = {
+        kind: "worker",
+        phase,
+        liveToolHuman: liveTool?.inFlight ? liveTool.human : act?.latestTool?.human || null,
+        latestOutputRaw: act?.latestAssistant || "",
+        errorText: act?.latestError || (typeof digest?.error === "string" ? digest.error : "")
+      };
+      return {
+        ok: true,
+        payload: {
+          sessionId: scope.scopedId,
+          phase,
+          modelDisplay: formatModelDisplay(digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || ""),
+          shortStatus: buildNodeShortStatus(pseudoNode, locale),
+          humanSummary: buildNodeHumanSummary(pseudoNode, locale),
+          relatedDocPath: act?.docPaths?.[0] || null,
+          docPaths: act?.docPaths || [],
+          rawLogs: act?.rawLogs || [],
+          sessionUrl: buildSessionUrl(scope.scopedId, scope.deviceId, digest?.sessionUrl, sessionIndexCache.map.get(scope.scopedId)?.sessionUrl),
+          generatedAt: Date.now()
+        }
+      };
+    }
+    function cleanFeedUserText(raw) {
+      if (typeof raw !== "string") return "";
+      return raw.replace(/<cindy-(?:library-native-read|directory-grants-update|extra-writable-directories)>[\s\S]*?<\/cindy-(?:library-native-read|directory-grants-update|extra-writable-directories)>/gi, "").replace(/^\s*\[(?:From Orca Lead|From Orca Worker[^\]]*|Auto-bridged[^\]]*)\]\s*/gim, "").replace(/^\s*〔来自伙伴「[^」]+」〕\s*/gm, "").replace(/\n---\n\(Bridge note:[\s\S]*$/i, "").replace(/\n---\n\(Steer note:[\s\S]*$/i, "").replace(/^\s*Full access is enabled\.[^\n]*\n(?:[^\n]*Never write the plugin library root\.\s*)?/gim, "").replace(/\n{3,}/g, "\n\n").trim();
+    }
+    function cleanFeedAssistantText(raw) {
+      if (typeof raw !== "string") return "";
+      return raw.replace(/```cindy-ui[\s\S]*?```/gi, "").replace(/\n{3,}/g, "\n\n").trim();
+    }
+    async function handleFlowOpenSession(args = {}) {
+      const c = getCindy();
+      const en = String(args.locale || "").toLowerCase().startsWith("en");
+      const result = (fields) => ({ ok: true, payload: { ok: true, opened: false, ...fields } });
+      const feed = (reason, zh, english) => result({ reason, fallback: "feed", message: en ? english : zh });
+      const normalize = (sid, device) => {
+        const parsed = parseScopedSessionId(sid);
+        const id = parsed.rawSessionId;
+        const dev = (parsed.deviceId || device || "").trim();
+        if (!SESSION_SEGMENT.test(id) || dev && !SESSION_SEGMENT.test(dev)) return null;
+        const deviceId = dev && dev !== "local" && dev !== localDeviceId ? dev : "";
+        return { id, deviceId, scoped: scopeSessionId(deviceId, id) };
+      };
+      const requestedDevice = parseScopedSessionId(args.sessionId).deviceId || args.deviceId?.trim();
+      if (!localDeviceId && requestedDevice && requestedDevice !== "local" && c?.host?.call) {
+        try {
+          const devices = await hostCall("cindy_helper", "list_history_devices", {});
+          localDeviceId = devices.data?.devices?.find((d) => d.local && d.deviceId !== "local")?.deviceId || "";
+        } catch {
+        }
+      }
+      const target = normalize(args.sessionId, args.deviceId);
+      if (!target) return { ok: false, message: en ? "Invalid session." : "\u4F1A\u8BDD\u5730\u5740\u65E0\u6548\u3002" };
+      const idx = sessionIndexCache.map.get(target.scoped);
+      const digest = digestCache.get(target.scoped)?.data;
+      const worker = args.kind === "worker" || isOrcaMember(idx) || isOrcaMember(digest);
+      let dest = target;
+      if (worker) {
+        const parentId = idx?.parentSessionId || digest?.leadSessionId || childToParentMap.get(target.scoped) || args.leadSessionId;
+        dest = normalize(parentId, target.deviceId);
+        if (!dest || dest.scoped === target.scoped || dest.scoped === normalize(foregroundSession.sessionId)?.scoped) {
+          return feed(
+            dest ? "orca_worker_same_lead" : "orca_worker",
+            dest ? "\u5E38\u9A7B\u534F\u540C\u6210\u5458\u6302\u5728\u5F53\u524D\u4E3B\u4F1A\u8BDD\u4E0B\uFF0C\u5DF2\u4E3A\u4F60\u6253\u5F00\u5B9E\u65F6\u8FDB\u5C55\u7A97\u53E3" : "\u5DF2\u4E3A\u4F60\u6253\u5F00\u534F\u540C\u6210\u5458\u7684\u5B9E\u65F6\u8FDB\u5C55\u7A97\u53E3",
+            "This team member is available in the live progress window."
+          );
+        }
+      }
+      const openLink = () => result({
+        reason: "fallback_openlink",
+        fallback: "openLink",
+        redirectedToLead: worker,
+        sessionUrl: buildSessionUrl(dest.id, dest.deviceId, worker ? "" : args.sessionUrl)
+      });
+      const unavailable = () => feed(
+        "unavailable",
+        "\u8BE5\u4F1A\u8BDD\u6682\u4E0D\u53EF\u76F4\u63A5\u5207\u5165\u4E3B\u7A97\u53E3\uFF0C\u5DF2\u4E3A\u4F60\u6253\u5F00\u5B8C\u6574\u5BF9\u8BDD\u8BB0\u5F55",
+        "This chat cannot open in the main window. Showing conversation history."
+      );
+      let status = "";
+      if (!worker && !dest.deviceId && /^[a-z0-9-]{1,64}$/i.test(dest.id) && typeof c?.sessionStates === "function") {
+        try {
+          const states = await c.sessionStates({ sessionIds: [dest.id] });
+          if (states?.ok) status = states.sessions?.find((s) => s.sessionId === dest.id)?.status || "";
+        } catch {
+        }
+      }
+      if (typeof c?.observe?.openSession !== "function") return openLink();
+      let failure;
+      try {
+        const receipt = await c.observe.openSession({ sessionId: dest.id, ...dest.deviceId ? { deviceId: dest.deviceId } : {} });
+        if (receipt?.opened === true) {
+          return result({
+            opened: true,
+            method: "observe.openSession",
+            redirectedToLead: worker,
+            message: worker ? en ? "Opened the team\u2019s main chat." : "\u5DF2\u5207\u6362\u81F3\u8BE5\u534F\u540C\u6210\u5458\u6240\u5C5E\u4E3B\u4F1A\u8BDD" : en ? "Opened conversation." : "\u5DF2\u5207\u6362\u81F3\u76EE\u6807\u4F1A\u8BDD"
+          });
+        }
+        failure = receipt;
+      } catch (err) {
+        failure = err;
+      }
+      const code = String(failure?.code || failure?.errorCode || failure?.message || failure || "");
+      if (/\b(PERMISSION_DENIED|UNSUPPORTED_CAPABILITY)\b/.test(code)) return openLink();
+      if (/\bREMOTE_UNAVAILABLE\b/.test(code)) {
+        return feed(
+          "remote_unavailable",
+          "\u76EE\u6807\u7535\u8111\u6682\u672A\u5728\u7EBF\uFF0C\u5DF2\u4E3A\u4F60\u6253\u5F00\u5DF2\u540C\u6B65\u7684\u5BF9\u8BDD\u8BB0\u5F55",
+          "The remote computer is offline. Showing synced history."
+        );
+      }
+      if (!/\bTARGET_UNAVAILABLE\b/.test(code)) return unavailable();
+      if (!worker && status === "deleted") {
+        return feed("deleted", "\u8BE5\u4F1A\u8BDD\u5DF2\u5220\u9664\uFF0C\u6B63\u5728\u67E5\u770B\u53EF\u7528\u7684\u5BF9\u8BDD\u8BB0\u5F55\u3002", "This chat was deleted. Checking available history.");
+      }
+      if (!worker && (status === "archived" || status !== "active" && (idx?.archived || args.archived))) {
+        return feed(
+          "archived",
+          "\u8BE5\u5B50\u5DE5\u5355\u5DF2\u5F52\u6863\uFF0C\u4E3B\u7A97\u53E3\u65E0\u6CD5\u76F4\u63A5\u8DF3\u5165\uFF0C\u5DF2\u4E3A\u4F60\u6253\u5F00\u5B8C\u6574\u5BF9\u8BDD\u8BB0\u5F55",
+          "This ticket is archived. Showing conversation history."
+        );
+      }
+      return unavailable();
+    }
+    async function handleFlowNodeFeed(args = {}) {
+      const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+      if (!sessionId) return { ok: false, message: "Missing sessionId" };
+      const workingDir = typeof args.workingDir === "string" ? args.workingDir : "";
+      const locale = typeof args.locale === "string" ? args.locale : "zh-CN";
+      const isEn = String(locale || "").toLowerCase().startsWith("en");
+      const limit = Math.min(Math.max(Number(args.limit || 16), 5), 40);
+      const knownFeedRevision = typeof args.knownFeedRevision === "number" ? args.knownFeedRevision : -1;
+      const force = Boolean(args.force);
+      const scope = parseScopedSessionId(sessionId);
+      const now = getNow();
+      const currentRev = revisionFor(scope.scopedId);
+      const cursor = typeof args.cursor === "string" ? args.cursor : "";
+      const variant = JSON.stringify([workingDir, locale, limit]);
+      const cached = feedCacheBySession.get(scope.scopedId) || null;
+      const isFreshEnough = Boolean(
+        cached && cached.variant === variant && cached.feedRevision === currentRev && (!scope.isRemote || now - cached.fetchedAt < FEED_IDLE_CACHE_TTL_MS)
+      );
+      if (!cursor && !force && isFreshEnough) {
+        if (knownFeedRevision >= 0 && knownFeedRevision === currentRev) {
+          return {
+            ok: true,
+            payload: {
+              changed: false,
+              feedRevision: currentRev,
+              sessionId: scope.scopedId
+            }
+          };
+        }
+        return {
+          ok: true,
+          payload: {
+            ...cached.payload,
+            changed: true,
+            feedRevision: currentRev
+          }
+        };
+      }
+      const histRes = await hostCall("cindy_helper", "get_chat_history", {
+        session_ids: [scope.scopedId],
+        roles: ["user", "assistant", "tool_use", "error"],
+        order: "desc",
+        ...cursor ? { cursor } : {},
+        limit,
+        include_rewound: false,
+        include_full_history: false
+      }).catch(() => ({ ok: false, data: null }));
+      if (!histRes.ok || !Array.isArray(histRes.data?.messages)) {
+        if (scope.isRemote && !cursor && cached?.variant === variant) {
+          return { ok: true, payload: { ...cached.payload, offline: true } };
+        }
+        return {
+          ok: false,
+          message: isEn ? "Unable to sync conversation right now. Please retry." : "\u6682\u65F6\u672A\u80FD\u540C\u6B65\u8BE5\u8282\u70B9\u5BF9\u8BDD\uFF0C\u8BF7\u70B9\u51FB\u91CD\u8BD5\u3002"
+        };
+      }
+      const idxMeta = sessionIndexCache.map.get(scope.scopedId) || null;
+      const digest = digestCache.get(scope.scopedId)?.data || null;
+      const localRaw = !scope.isRemote ? scope.rawSessionId : null;
+      const liveSt = localRaw ? liveTaskState.get(localRaw) || null : null;
+      const liveTool = localRaw ? liveToolActivity.get(localRaw) || null : null;
+      let phase = normalizePhase(digest?.phase || idxMeta?.phase, liveSt);
+      if (liveTool?.inFlight && (phase === "idle" || phase === "done")) phase = "running";
+      const rawTitle = digest?.title || idxMeta?.title || "";
+      const parsedT = parseWorkerTitle(rawTitle);
+      const kind = digest?.orcaRole === "lead" || idxMeta?.orcaRole === "lead" ? "lead" : isOrcaMember(digest) || isOrcaMember(idxMeta) ? "worker" : "ticket";
+      const role = rawTitle ? clipChars(sanitizeHumanText(parsedT.role || rawTitle, 24) || parsedT.role || rawTitle, 20) : "";
+      const modelDisplay = formatModelDisplay(
+        digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || idxMeta?.model || ""
+      );
+      const sessionUrl = buildSessionUrl(scope.scopedId, scope.deviceId, digest?.sessionUrl, idxMeta?.sessionUrl);
+      const rawMsgs = Array.isArray(histRes.data?.messages) ? histRes.data.messages.slice().reverse() : [];
+      const items = [];
+      const docPaths = [];
+      const docSeen = /* @__PURE__ */ new Set();
+      const pushDoc = (dp) => {
+        if (dp && !docSeen.has(dp) && docPaths.length < 6) {
+          docSeen.add(dp);
+          docPaths.push(dp);
+        }
+      };
+      let earliestTs = 0;
+      let latestUserTs = 0;
+      let userRoundCount = 0;
+      for (let i = 0; i < rawMsgs.length; i++) {
+        const m = rawMsgs[i];
+        if (!m) continue;
+        const tsMs = parseTimestampMs(m.createdAt);
+        if (tsMs > 0 && (!earliestTs || tsMs < earliestTs)) earliestTs = tsMs;
+        const mid = String(m.id || `m-${i}`);
+        if (m.role === "user") {
+          if (isDispatchTurn(m)) userRoundCount += 1;
+          const rawTxt = typeof m.content === "string" ? m.content : typeof m.content?.content === "string" ? m.content.content : typeof m.content?.text === "string" ? m.content.text : "";
+          const cleaned = cleanFeedUserText(rawTxt);
+          if (!cleaned) continue;
+          if (tsMs > latestUserTs) latestUserTs = tsMs;
+          const fullText = cleaned;
+          const truncated = fullText.length > 260;
+          const preview = truncated ? `${fullText.slice(0, 260).trim()}\u2026` : fullText;
+          items.push({ id: mid, kind: "user", preview, fullText, truncated, tsMs });
+        } else if (m.role === "assistant") {
+          const rawTxt = typeof m.content === "string" ? m.content : typeof m.content?.text === "string" ? m.content.text : "";
+          const cleaned = cleanFeedAssistantText(rawTxt);
+          if (!cleaned) continue;
+          const msgDocs = extractDocPathsFromText(cleaned, workingDir);
+          for (const dp of msgDocs) pushDoc(dp);
+          items.push({ id: mid, kind: "assistant", text: cleaned, docPaths: msgDocs.slice(0, 3), tsMs });
+        } else if (m.role === "tool_use") {
+          const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || "tool";
+          const inp = m.content?.input && typeof m.content.input === "object" ? m.content.input : {};
+          const human = humanizeToolAction(rawName, inp, locale);
+          const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || "";
+          for (const dp of extractDocPathsFromText(String(pCand), workingDir)) pushDoc(dp);
+          const step = { label: human.short, detail: human.detail, tsMs };
+          const prev = items[items.length - 1];
+          if (prev && prev.kind === "tools") {
+            prev.steps.push(step);
+            prev.count = prev.steps.length;
+            prev.latestShort = step.label;
+            prev.latestDetail = step.detail;
+            prev.tsMs = tsMs || prev.tsMs;
+          } else {
+            items.push({
+              id: `tools-${mid}`,
+              kind: "tools",
+              count: 1,
+              latestShort: step.label,
+              latestDetail: step.detail,
+              steps: [step],
+              tsMs
+            });
+          }
+        } else if (m.role === "error") {
+          const errStr = typeof m.content === "string" ? m.content : m.content?.message || "";
+          const cleanErr = sanitizeHumanText(errStr, 260) || (isEn ? "Execution encountered an issue." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u67E5\u770B\u3002");
+          items.push({ id: mid, kind: "error", text: cleanErr, tsMs });
+        }
+      }
+      const startedAt = latestUserTs || earliestTs || parseTimestampMs(digest?.lastActivityAt || idxMeta?.lastActivityAt || "") || 0;
+      const liveAction = phase === "running" ? liveTool?.inFlight ? liveTool.human.detail : isEn ? "Generating response\u2026" : "\u6B63\u5728\u751F\u6210\u56DE\u590D\u2026" : "";
+      let contentStamp = 0;
+      for (const ch of JSON.stringify(items)) contentStamp = contentStamp * 31 + ch.charCodeAt(0) | 0;
+      const feedSignature = [
+        role,
+        modelDisplay?.name,
+        userRoundCount,
+        sessionUrl,
+        phase,
+        liveAction,
+        items.length,
+        contentStamp,
+        docPaths.join("|")
+      ].join("::");
+      const payload = {
+        changed: true,
+        feedRevision: currentRev,
+        sessionId: scope.scopedId,
+        nextCursor: histRes.data.hasMore !== false && typeof histRes.data.nextCursor === "string" ? histRes.data.nextCursor : "",
+        archived: Boolean(idxMeta?.archived || digest?.status === "archived"),
+        title: rawTitle || role,
+        role,
+        kind: digest || idxMeta ? kind : "",
+        phase: liveSt || liveTool?.inFlight || digest || idxMeta ? phase : "",
+        roundCount: Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount),
+        modelDisplay,
+        startedAt,
+        liveAction,
+        sessionUrl,
+        docPaths,
+        items,
+        feedSignature,
+        updatedAt: now
+      };
+      if (!cursor && currentRev === revisionFor(scope.scopedId)) feedCacheBySession.set(scope.scopedId, { payload, variant, feedRevision: currentRev, fetchedAt: now });
+      if (feedCacheBySession.size > 24) {
+        const oldest = feedCacheBySession.keys().next().value;
+        feedCacheBySession.delete(oldest);
+      }
+      return { ok: true, payload };
+    }
+    async function handleFlowSessions(args = {}) {
+      const limit = Math.min(Math.max(Number(args.limit || 40), 5), 80);
+      const currentSessionId = typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : typeof args.currentSessionId === "string" ? args.currentSessionId.trim() : "";
+      const currentScope = parseScopedSessionId(currentSessionId);
+      let devices = [{ deviceId: "local", deviceName: "\u672C\u673A", local: true, available: true }];
+      try {
+        const dRes = await hostCall("cindy_helper", "list_history_devices", {});
+        if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
+          const local = dRes.data.devices.find((d) => d.local && d.deviceId && d.deviceId !== "local");
+          if (local) localDeviceId = local.deviceId;
+          devices = dRes.data.devices.map((d) => ({
+            deviceId: d.deviceId,
+            deviceName: d.deviceName || d.deviceId,
+            local: Boolean(d.local),
+            available: d.available !== false
+          }));
+        }
+      } catch {
+      }
+      const probeIndex = /* @__PURE__ */ new Map();
+      const rootCandidates = [];
+      const secondaryCandidates = [];
+      const seen = /* @__PURE__ */ new Set();
+      try {
+        const sRes = await hostCall("cindy_helper", "list_sessions", {
+          device: "all",
+          time_field: "activity",
+          order: "desc",
+          include_deleted: false,
+          limit: Math.max(limit, 40)
+        });
+        if (sRes.ok && sRes.data) {
+          const groups = Array.isArray(sRes.data.groups) ? sRes.data.groups : Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: "local", deviceName: "\u672C\u673A", local: true, sessions: sRes.data.sessions }] : [];
+          for (const grp of groups) {
+            if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+            const isLocal = Boolean(grp.local);
+            if (isLocal && grp.deviceId && grp.deviceId !== "local") localDeviceId = grp.deviceId;
+            const devName = grp.deviceName || (isLocal ? "\u672C\u673A" : grp.deviceId);
+            const devIdForScope = isLocal ? null : grp.deviceId || null;
+            for (const s of grp.sessions) {
+              if (!s || !s.id) continue;
+              const scopedId = scopeSessionId(devIdForScope || parseScopedSessionId(s.id).deviceId, s.id);
+              if (seen.has(scopedId)) continue;
+              seen.add(scopedId);
+              probeIndex.set(scopedId, { ...s, id: scopedId, deviceId: devIdForScope });
+              const status = String(s.status || "").toLowerCase();
+              const source = String(s.source || "").toLowerCase();
+              const titleStr = String(s.title || "").trim();
+              if (source === "scheduler" || source === "plugin-page" || status === "archived" || status === "deleted" || s.archived === true || /^\[Schedule\]/i.test(titleStr)) {
+                continue;
+              }
+              const parsed = parseScopedSessionId(s.id);
+              const rawId = parsed.rawSessionId;
+              const explicitParentRaw = s.parentSessionId || s.parent_session_id || s.leadSessionId || "";
+              const explicitParent = explicitParentRaw ? scopeSessionId(parsed.deviceId || devIdForScope, explicitParentRaw) : "";
+              if (explicitParent) {
+                childToParentMap.set(scopedId, explicitParent);
+                if (isLocal) linkWorkerToLead(rawId, explicitParent);
+              }
+              const isKnownChild = Boolean(
+                explicitParent || isLocal && workerToLeads.has(rawId) || childToParentMap.has(scopedId)
+              );
+              const isCanonicalCompanion = isCompanionRoot(s);
+              const isOrcaLead = s.orcaRole === "lead";
+              const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
+              if (isOrcaMember(s) || !isOrcaLead && !isCanonicalCompanion && (isKnownChild || !hasUserSend)) {
+                secondaryCandidates.push({
+                  id: s.id,
+                  scopedId,
+                  rawId,
+                  deviceIdForScope: parsed.deviceId || devIdForScope,
+                  isLocal,
+                  explicitParent
+                });
+                continue;
+              }
+              rootCandidates.push({
+                id: scopedId,
+                scopedId,
+                rawId,
+                title: s.title || s.id,
+                isOrcaLead,
+                isLocal,
+                deviceId: grp.deviceId || "local",
+                deviceName: devName,
+                workingDir: s.workingDir || "",
+                lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ""),
+                sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl)
+              });
+            }
+          }
+        }
+      } catch {
+      }
+      const toProbe = [];
+      for (const sec of secondaryCandidates) {
+        const hasCached = Boolean(
+          sec.explicitParent || childToParentMap.has(sec.scopedId) || sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0
+        );
+        if (!hasCached) {
+          toProbe.push(sec);
+        }
+      }
+      await mapLimited(toProbe, (sec) => probeChildParent(sec.scopedId, probeIndex));
+      const activeChildrenByParent = /* @__PURE__ */ new Map();
+      const recordParentChild = (parentId, childId) => {
+        if (!parentId || !childId) return;
+        const pParsed = parseScopedSessionId(parentId);
+        for (const key of [pParsed.scopedId]) {
+          if (!key) continue;
+          let set = activeChildrenByParent.get(key);
+          if (!set) {
+            set = /* @__PURE__ */ new Set();
+            activeChildrenByParent.set(key, set);
+          }
+          set.add(childId);
+        }
+      };
+      for (const sec of secondaryCandidates) {
+        let parentId = sec.explicitParent || childToParentMap.get(sec.scopedId) || "";
+        if (!parentId) {
+          const leads = sec.isLocal && workerToLeads.get(sec.rawId);
+          if (leads && leads.size > 0) parentId = [...leads][0];
+        }
+        if (parentId) recordParentChild(parentId, sec.scopedId);
+      }
+      let effectiveCurrentRootId = "";
+      if (currentScope.scopedId) {
+        const mappedParent = childToParentMap.get(currentScope.scopedId) || (!currentScope.isRemote && workerToLeads.get(currentScope.rawSessionId)?.size > 0 ? [...workerToLeads.get(currentScope.rawSessionId)][0] : "");
+        if (mappedParent && !rootCandidates.some((r) => r.scopedId === currentScope.scopedId)) {
+          const visited = /* @__PURE__ */ new Set([currentScope.scopedId]);
+          let candidate = mappedParent;
+          while (candidate && !visited.has(candidate)) {
+            if (rootCandidates.some((r) => r.scopedId === candidate)) {
+              effectiveCurrentRootId = candidate;
+              break;
+            }
+            visited.add(candidate);
+            candidate = childToParentMap.get(candidate);
+          }
+        } else if (rootCandidates.some((r) => r.scopedId === currentScope.scopedId)) {
+          effectiveCurrentRootId = currentScope.scopedId;
+        }
+      }
+      const sessions = [];
+      for (const r of rootCandidates) {
+        const activeChildCount = activeChildrenByParent.get(r.scopedId)?.size || 0;
+        const cachedSnap = sessionCaches.get(r.scopedId)?.lastSnapshot || null;
+        const hasCachedActive = Boolean(cachedSnap && Array.isArray(cachedSnap.workers) && cachedSnap.workers.length > 0);
+        const hasCollab = Boolean(r.isOrcaLead || activeChildCount > 0 || hasCachedActive);
+        const isCurrentRoot = Boolean(effectiveCurrentRootId && r.scopedId === effectiveCurrentRootId);
+        if (!hasCollab && !isCurrentRoot) continue;
+        sessions.push({
+          id: r.id,
+          title: r.title,
+          isOrcaLead: r.isOrcaLead,
+          activeChildCount,
+          hasCollab,
+          isLocal: r.isLocal,
+          deviceId: r.deviceId,
+          deviceName: r.deviceName,
+          workingDir: r.workingDir,
+          lastActivityMs: r.lastActivityMs,
+          sessionUrl: r.sessionUrl
+        });
+      }
+      sessions.sort(
+        (a, b) => Number(b.isOrcaLead || b.activeChildCount > 0) - Number(a.isOrcaLead || a.activeChildCount > 0) || Number(b.hasCollab) - Number(a.hasCollab) || b.lastActivityMs - a.lastActivityMs
+      );
+      return {
+        ok: true,
+        payload: {
+          devices,
+          sessions: sessions.slice(0, 30),
+          activeRootSessionId: effectiveCurrentRootId,
+          generatedAt: getNow()
+        }
+      };
+    }
+    async function readKv(strict = false) {
+      const f = getFetch();
+      if (!f) return {};
+      try {
+        const res = await f("/kv");
+        if (!res?.ok) throw new Error("KV read failed");
+        const parsed = await res.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid KV response");
+        return parsed;
+      } catch (err) {
+        if (strict) throw err;
+        return {};
+      }
+    }
+    async function patchKv(updater) {
+      const f = getFetch();
+      if (!f) return false;
+      kvWriteChain = kvWriteChain.then(async () => {
+        const kv = await readKv(true);
+        const nextPatch = typeof updater === "function" ? updater(kv) : updater;
+        const merged = { ...kv, ...nextPatch };
+        const res = await f("/kv", { method: "PUT", body: JSON.stringify(merged) });
+        return Boolean(res?.ok);
+      }).catch(() => false);
+      return kvWriteChain;
+    }
+    async function handleFlowTeamOptions(args = {}) {
+      const kv = await readKv();
+      const savedPresets = Array.isArray(kv[FLOW_PRESETS_KV_KEY]) ? kv[FLOW_PRESETS_KV_KEY].map((p, i) => normalizeTeamPreset(p, i)).filter(Boolean) : [];
+      const presets = savedPresets.length > 0 ? savedPresets : DEFAULT_FLOW_PRESETS;
+      const personalRoles = Array.isArray(kv[FLOW_ROLES_KV_KEY]) ? kv[FLOW_ROLES_KV_KEY].map((r, i) => normalizeTeamRole(r, i)).filter(Boolean) : [];
+      const c = getCindy();
+      const canPickModel = typeof c?.pickModel === "function";
+      const canLaunchExisting = typeof c?.targets?.send === "function" && typeof c?.targets?.resolve === "function";
+      const canLaunchNew = typeof c?.tasks?.create === "function" && typeof c?.tasks?.send === "function";
+      return {
+        ok: true,
+        payload: {
+          presets,
+          personalRoles,
+          canPickModel,
+          canLaunchExisting,
+          canLaunchNew,
+          sessionId: typeof args.sessionId === "string" ? args.sessionId : ""
+        }
+      };
+    }
+    async function handleFlowSavePresets(args = {}) {
+      if (args.saveRole || args.removeRoleId) {
+        const role = args.saveRole ? normalizeTeamRole(args.saveRole, 0) : null;
+        if (args.saveRole && !role) return { ok: false, message: "\u89D2\u8272\u540D\u79F0\u4E0D\u80FD\u4E3A\u7A7A" };
+        let nextRoles = [];
+        const ok2 = await patchKv((kv) => {
+          const cur = Array.isArray(kv[FLOW_ROLES_KV_KEY]) ? kv[FLOW_ROLES_KV_KEY].map((r, i) => normalizeTeamRole(r, i)).filter(Boolean) : [];
+          nextRoles = cur.filter((r) => r.id !== (role ? role.id : args.removeRoleId));
+          if (role) nextRoles.unshift(role);
+          nextRoles = nextRoles.slice(0, 40);
+          return { [FLOW_ROLES_KV_KEY]: nextRoles };
+        });
+        return ok2 ? { ok: true, payload: { personalRoles: nextRoles } } : { ok: false, message: "\u4FDD\u5B58\u89D2\u8272\u5E93\u5931\u8D25" };
+      }
+      if (args.resetDefault) {
+        const ok2 = await patchKv({ [FLOW_PRESETS_KV_KEY]: DEFAULT_FLOW_PRESETS });
+        if (!ok2) return { ok: false, message: "\u4FDD\u5B58\u6A21\u677F\u5931\u8D25" };
+        return { ok: true, payload: { presets: DEFAULT_FLOW_PRESETS } };
+      }
+      const presets = Array.isArray(args.presets) ? args.presets.map((p, i) => normalizeTeamPreset(p, i)).filter(Boolean).slice(0, 16) : [];
+      if (presets.length === 0) return { ok: false, message: "\u81F3\u5C11\u9700\u8981\u4E00\u4E2A\u6709\u6548\u6A21\u677F" };
+      const ok = await patchKv({ [FLOW_PRESETS_KV_KEY]: presets });
+      return ok ? { ok: true, payload: { presets } } : { ok: false, message: "\u4FDD\u5B58\u6A21\u677F\u5931\u8D25" };
+    }
+    async function handleFlowLaunchTeam(args = {}) {
+      const c = getCindy();
+      const roles = (Array.isArray(args.roles) ? args.roles : []).map((r, i) => normalizeTeamRole(r, i)).filter((r) => r && r.enabled !== false).slice(0, 12);
+      if (roles.length === 0) return { ok: false, message: "\u8BF7\u81F3\u5C11\u6307\u5B9A 1 \u4F4D\u534F\u540C\u89D2\u8272" };
+      const presetName = typeof args.presetName === "string" && args.presetName.trim() ? args.presetName.trim().slice(0, 60) : "\u534F\u540C\u6210\u5458";
+      const taskPrompt = typeof args.taskPrompt === "string" ? args.taskPrompt.trim().slice(0, 8e3) : "";
+      const sourceSessionId = typeof args.sourceSessionId === "string" ? args.sourceSessionId.trim() : "";
+      const requestKey = typeof args.requestKey === "string" && args.requestKey.trim() ? args.requestKey.trim().slice(0, 100) : `studio-flow-${Date.now()}`;
+      const roleLines = roles.map((r, i) => {
+        const modelNote = r.modelRoute?.model ? `\uFF08\u6A21\u578B\u504F\u597D\uFF1A${r.modelRoute.model}\uFF09` : r.modelHint ? `\uFF08\u6A21\u578B\u504F\u597D\uFF1A${r.modelHint}\uFF09` : "";
+        return `${i + 1}. **${r.role}**${modelNote}\uFF1A${r.prompt || "\u6309\u4E3B\u63A7\u6307\u6D3E\u76EE\u6807\u63A8\u8FDB\u5E76\u56DE\u62A5\u7ED3\u8BBA"}`;
+      });
+      const text = [
+        taskPrompt || `\u8BF7\u5728\u5F53\u524D\u4EFB\u52A1\u6309\u300C${presetName}\u300D\u6DFB\u52A0 ${roles.length} \u4F4D\u534F\u540C\u6210\u5458\u5E76\u7ACB\u5373\u63A8\u8FDB\u3002`,
+        "",
+        "\u6210\u5458\u6E05\u5355\uFF08\u8BF7\u5148\u7528 list_workers \u6838\u5BF9\u5DF2\u6709\u56E2\u961F\uFF0C\u82E5\u672A\u5F00\u542F\u56E2\u961F\u5148 start_team\uFF0C\u518D\u4EC5\u521B\u5EFA\u7F3A\u5931\u89D2\u8272\uFF09\uFF1A",
+        ...roleLines,
+        "",
+        "\u6253\u56DE\u8FD4\u4FEE\u65F6\u8BF7\u5728\u6D3E\u5355\u5F00\u5934\u6807\u6CE8 `[flow <\u6A21\u5757\u540D> return <\u8F6E\u6B21>]`\uFF0C\u4FBF\u4E8E\u5DE5\u4F5C\u6D41\u753B\u5E03\u81EA\u52A8\u7ED8\u5236\u8FD4\u4FEE\u56DE\u73AF\u3002"
+      ].join("\n");
+      if (sourceSessionId && typeof c?.targets?.send === "function" && typeof c?.targets?.resolve === "function") {
+        const scope = parseScopedSessionId(sourceSessionId);
+        if (!scope.isRemote && scope.rawSessionId) {
+          const resolved = await c.targets.resolve({ session: scope.rawSessionId }).catch(() => null);
+          if (resolved && resolved.kind === "task" && resolved.id === scope.rawSessionId) {
+            const sent = await c.targets.send({
+              target: { kind: "task", id: resolved.id },
+              requestKey: `${requestKey}:send`,
+              text,
+              delivery: "queue"
+            });
+            if (!sent?.taskId || sent.accepted !== true) {
+              return { ok: false, message: sent?.message || "\u672A\u80FD\u5411\u5F53\u524D\u4F1A\u8BDD\u63D0\u4EA4\u534F\u540C\u8BF7\u6C42" };
+            }
+            bumpRelatedLeads(scope.rawSessionId, true);
+            return {
+              ok: true,
+              payload: {
+                taskId: sent.taskId,
+                sessionUrl: buildSessionUrl(sent.taskId),
+                roleCount: roles.length,
+                targetMode: "existing"
+              }
+            };
+          }
+        }
+      }
+      if (typeof c?.tasks?.create === "function" && typeof c?.tasks?.send === "function") {
+        const created = await c.tasks.create({
+          requestKey: `${requestKey}:create`,
+          title: clipChars(taskPrompt || `\u534F\u540C \xB7 ${presetName}`, 64)
+        });
+        if (!created?.taskId) return { ok: false, message: created?.message || "\u65B0\u5EFA\u534F\u540C\u4EFB\u52A1\u5931\u8D25" };
+        if (typeof c.tasks.startTeam === "function") {
+          try {
+            await c.tasks.startTeam({ taskId: created.taskId });
+          } catch {
+          }
+        }
+        await c.tasks.send({
+          taskId: created.taskId,
+          requestKey: `${requestKey}:send`,
+          text
+        });
+        return {
+          ok: true,
+          payload: {
+            taskId: created.taskId,
+            sessionUrl: buildSessionUrl(created.taskId),
+            roleCount: roles.length,
+            targetMode: "new"
+          }
+        };
+      }
+      return { ok: false, message: "\u5F53\u524D Cindy \u5BBF\u4E3B\u4E0D\u652F\u6301\u76F4\u63A5\u6295\u9012\u534F\u540C\u914D\u7F6E" };
+    }
+    async function handleFlowPickModel(args = {}) {
+      const c = getCindy();
+      if (typeof c?.pickModel !== "function") {
+        return { ok: false, message: "\u5F53\u524D Cindy \u7248\u672C\u6682\u4E0D\u652F\u6301\u539F\u751F\u6A21\u578B\u9009\u62E9\u5668" };
+      }
+      const res = await c.pickModel({
+        ...args.initial ? { initial: args.initial } : {},
+        allowRemote: Boolean(args.allowRemote)
+      });
+      return {
+        ok: true,
+        payload: {
+          ok: Boolean(res?.ok),
+          cleared: Boolean(res?.cleared),
+          route: res?.route || null
+        }
+      };
+    }
+    return {
+      handleHostEvent,
+      patchKv,
+      updateForegroundSession,
+      getForegroundSession,
+      handleFlowSnapshot,
+      handleFlowWorkerDetail,
+      handleFlowNodeFeed,
+      handleFlowOpenSession,
+      handleFlowSessions,
+      handleFlowTeamOptions,
+      handleFlowSavePresets,
+      handleFlowLaunchTeam,
+      handleFlowPickModel,
+      buildFlowSnapshotModel
+    };
+  }
 
-function buildCompactKvPayload() {
-  const ordered = [...sessionStateStore.entries()]
-    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
-    .slice(0, 10);
-
-  const cloneWithLimits = (sessions, opts) => {
-    const out = {};
-    for (const [key, snap] of sessions) {
-      const docsOut = {};
-      const docEntries = Object.entries(snap.docs || {})
-        .sort((a, b) => {
+  // src/main/studioMain.js
+  var flowEngine = createFlowEngine({ foregroundSeqBase: Date.now() });
+  function replyOk(callId, structuredContent, textSummary = "OK", extra = {}) {
+    return cindy.send({
+      type: "tool-result",
+      callId,
+      ok: true,
+      result: {
+        content: [{ type: "text", text: textSummary }],
+        structuredContent,
+        ...extra
+      }
+    });
+  }
+  function replyErr(callId, message) {
+    return cindy.send({
+      type: "tool-result",
+      callId,
+      ok: true,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: String(message || "Operation failed.") }]
+      }
+    });
+  }
+  async function callWorker(method, params, timeoutMs = 45e3) {
+    const res = await cindy.node.request({ method, params, timeoutMs });
+    if (!res || !res.ok) {
+      throw new Error(res?.message || `Worker request failed: ${method}`);
+    }
+    return res.result;
+  }
+  function parseMcpJson(result) {
+    if (!result || result.isError) {
+      const errText = result?.content?.find((b) => b.type === "text")?.text || "Host tool failed";
+      throw new Error(errText);
+    }
+    if (result.structuredContent && typeof result.structuredContent === "object") {
+      return result.structuredContent;
+    }
+    const text = result.content?.find((b) => b.type === "text")?.text;
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { rawText: text };
+    }
+  }
+  var MAX_STORED_SESSIONS = 16;
+  var MAX_DOCS_PER_SESSION = 12;
+  var MAX_KV_STATE_BYTES = 44e3;
+  var sessionStateStore = /* @__PURE__ */ new Map();
+  var pickedDirsByScope = /* @__PURE__ */ new Map();
+  var autoDirsByScope = /* @__PURE__ */ new Map();
+  var autoFilesByScope = /* @__PURE__ */ new Map();
+  var dismissedDirsByScope = /* @__PURE__ */ new Map();
+  var uiHeartbeatByScope = /* @__PURE__ */ new Map();
+  var activeConsumerSessions = /* @__PURE__ */ new Set();
+  var lastActiveUiScopeKey = "";
+  var pendingOpenFileRequest = null;
+  var kvHydratePromise = null;
+  var kvPersistTimer = null;
+  var UI_HEARTBEAT_TTL_MS = 6500;
+  function touchUiHeartbeat(scopeKey) {
+    if (!scopeKey) return;
+    const now = Date.now();
+    uiHeartbeatByScope.set(scopeKey, now);
+    if (uiHeartbeatByScope.size > 128) uiHeartbeatByScope.delete(uiHeartbeatByScope.keys().next().value);
+    lastActiveUiScopeKey = scopeKey;
+  }
+  function hasActiveUiClient() {
+    const now = Date.now();
+    for (const [k, ts] of uiHeartbeatByScope.entries()) {
+      if (now - ts <= UI_HEARTBEAT_TTL_MS) return true;
+      uiHeartbeatByScope.delete(k);
+    }
+    return false;
+  }
+  function consumePendingOpenFile(scopeKey, openedPath = null) {
+    const req = pendingOpenFileRequest;
+    if (!req) return null;
+    if (Date.now() - req.createdAt > 15e3) {
+      pendingOpenFileRequest = null;
+      try {
+        req.resolve(false);
+      } catch {
+      }
+      return null;
+    }
+    if (openedPath && openedPath !== req.path) {
+      return null;
+    }
+    if (scopeKey) {
+      getOrCreateSet(autoFilesByScope, scopeKey).add(req.path);
+    }
+    pendingOpenFileRequest = null;
+    try {
+      req.resolve(true);
+    } catch {
+    }
+    return { id: req.id, path: req.path };
+  }
+  function normalizeSessionId(id) {
+    if (typeof id !== "string") return "";
+    const trimmed = id.trim();
+    if (!trimmed) return "";
+    const parts = trimmed.split("::");
+    return parts[parts.length - 1].trim() || trimmed;
+  }
+  function resolveScopeKey(sessionId, workingDir) {
+    const sid = normalizeSessionId(sessionId);
+    if (sid) return `s:${sid}`;
+    const dir = normalizeDirPath(workingDir);
+    if (dir) return `d:${dir}`;
+    return "__global__";
+  }
+  function getOrCreateSet(map, scopeKey) {
+    const k = scopeKey || "__global__";
+    let s = map.get(k);
+    if (!s) {
+      s = /* @__PURE__ */ new Set();
+      map.set(k, s);
+      if (map !== pickedDirsByScope && map.size > 128) map.delete(map.keys().next().value);
+    }
+    return s;
+  }
+  function isCindyInternalHostPath(p) {
+    const norm = String(p || "").replace(/\\/g, "/");
+    return norm.includes("/Library/Application Support/Cindy/") || norm.includes("/Library/Application Support/CindyGlobal/") || norm.includes("/.agents/") || norm.includes("/.claude/") || norm.includes("/.codex/") || norm.includes("/.gemini/") || norm.includes("/.config/magpie/");
+  }
+  var sessionCorpusCache = /* @__PURE__ */ new Map();
+  var dirtyCorpus = /* @__PURE__ */ new Set();
+  function getAuthPayload(sessionId, workingDir) {
+    const k = resolveScopeKey(sessionId, workingDir);
+    const picked = pickedDirsByScope.get(k);
+    const autoD = autoDirsByScope.get(k);
+    const autoF = autoFilesByScope.get(k);
+    const dismissed = dismissedDirsByScope.get(k);
+    const manualRoots = /* @__PURE__ */ new Set();
+    if (picked) {
+      for (const d of picked) manualRoots.add(d);
+    }
+    const autoRoots = /* @__PURE__ */ new Set();
+    if (autoD) {
+      for (const d of autoD) {
+        if (isCindyInternalHostPath(d)) continue;
+        if (!dismissed?.has(d) && !manualRoots.has(d)) autoRoots.add(d);
+      }
+    }
+    const files = /* @__PURE__ */ new Set();
+    if (autoF) {
+      for (const f of autoF) {
+        if (isCindyInternalHostPath(f)) continue;
+        files.add(f);
+      }
+    }
+    return {
+      extraRoots: [...manualRoots],
+      autoRoots: [...autoRoots],
+      extraFiles: [...files]
+    };
+  }
+  function hasBoundedMatch(haystack, needle) {
+    if (!haystack || !needle) return false;
+    const startsAscii = /^[A-Za-z0-9_]/.test(needle);
+    let from = 0;
+    while (true) {
+      const idx = haystack.indexOf(needle, from);
+      if (idx < 0) return false;
+      const before = idx > 0 ? haystack[idx - 1] : "";
+      const after = idx + needle.length < haystack.length ? haystack[idx + needle.length] : "";
+      const beforeOk = !before || !(startsAscii && /[A-Za-z0-9_-]/.test(before));
+      const afterOk = !after || !/[A-Za-z0-9_.-]/.test(after);
+      if (beforeOk && afterOk) return true;
+      from = idx + 1;
+    }
+  }
+  function collectTextLeaves(value, out, depth = 0) {
+    if (value === null || value === void 0 || depth > 8 || out.length >= 2e3) return;
+    if (typeof value === "string") {
+      if (value) out.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collectTextLeaves(item, out, depth + 1);
+      return;
+    }
+    if (typeof value === "object") {
+      for (const val of Object.values(value)) {
+        collectTextLeaves(val, out, depth + 1);
+      }
+    }
+  }
+  function extractMessageCorpusText(messages) {
+    const parts = [];
+    for (const m of Array.isArray(messages) ? messages : []) {
+      if (!m) continue;
+      const content = m.content !== void 0 ? m.content : m;
+      collectTextLeaves(content, parts, 0);
+    }
+    return parts.join("\n");
+  }
+  var DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)$/i;
+  function extractCandidatePathsFromCorpus(corpus) {
+    if (!corpus || typeof corpus !== "string") return [];
+    const docCandidates = /* @__PURE__ */ new Set();
+    const otherCandidates = /* @__PURE__ */ new Set();
+    const MAX_TOTAL = 400;
+    const pushCandidate = (rawVal) => {
+      if (docCandidates.size + otherCandidates.size >= MAX_TOTAL) return;
+      let val = String(rawVal || "").trim();
+      val = val.replace(/\\+$/, "").trim();
+      if (!val || val.length < 4) return;
+      if (DOC_EXT_TAIL_RE.test(val)) {
+        docCandidates.add(val);
+      } else {
+        otherCandidates.add(val);
+      }
+    };
+    const patterns = [
+      // 1. Angle-bracketed paths (standard Markdown links for paths with spaces: [name](</Users/...>))
+      /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,420})>/gi,
+      // 2. Markdown link targets without angle brackets (supports one level of balanced ASCII parens & CJK parens)
+      /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,420})\)/gi,
+      // 3. Backtick-quoted paths
+      /`((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^`\r\n]{3,420})`/gi,
+      // 4. Single/double-quoted paths (supports spaces & parens inside shell/Python commands)
+      /["']((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'\r\n]{3,420})["']/gi,
+      // 5. Bare file:// URLs
+      /file:\/\/[^\s"'<>|`\r\n,;，；。！？]+/gi,
+      // 6. Bare paths with spaces ending in a known document extension
+      /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
+      // 7. Generic bare path fallback (allows CJK parens inside folder/file names)
+      /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()\[\]【】]{3,320}/g
+    ];
+    for (const re of patterns) {
+      let m;
+      while ((m = re.exec(corpus)) !== null) {
+        pushCandidate(m[1] || m[0] || "");
+        if (docCandidates.size + otherCandidates.size >= MAX_TOTAL) break;
+      }
+    }
+    return [...docCandidates, ...otherCandidates];
+  }
+  function normalizeDirPath(dir) {
+    if (typeof dir !== "string") return "";
+    const trimmed = dir.trim();
+    if (!trimmed) return "";
+    return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") : trimmed;
+  }
+  function utf8ByteLength(str) {
+    try {
+      return new TextEncoder().encode(str).length;
+    } catch {
+      return str.length * 2;
+    }
+  }
+  var ALLOWED_VIEW_MODES = /* @__PURE__ */ new Set(["word", "md", "txt", "srt", "html", "pdf"]);
+  var ALLOWED_SUB_MODES = /* @__PURE__ */ new Set(["read", "source", "preview"]);
+  function sanitizeDocState(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const viewMode = ALLOWED_VIEW_MODES.has(raw.viewMode) ? raw.viewMode : "word";
+    const mdSub = ALLOWED_SUB_MODES.has(raw.mdSub) ? raw.mdSub : "read";
+    const scrollTop = Number.isFinite(Number(raw.scrollTop)) ? Math.max(0, Math.round(Number(raw.scrollTop))) : 0;
+    const baseMtimeMs = Number.isFinite(Number(raw.baseMtimeMs)) ? Number(raw.baseMtimeMs) : null;
+    const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
+    const docxParagraphEdits = Array.isArray(raw.docxParagraphEdits) ? raw.docxParagraphEdits.filter((e) => e && Number.isInteger(Number(e.pIndex)) && typeof e.text === "string").slice(0, 300).map((e) => ({ pIndex: Number(e.pIndex), text: e.text })) : [];
+    const docxTableEdits = Array.isArray(raw.docxTableEdits) ? raw.docxTableEdits.filter((e) => e && typeof e.key === "string" && typeof e.text === "string").slice(0, 300).map((e) => ({
+      key: e.key,
+      tIndex: Number(e.tIndex) || 0,
+      rowIndex: Number(e.rowIndex) || 0,
+      colIndex: Number(e.colIndex) || 0,
+      text: e.text
+    })) : [];
+    const mdDirty = Boolean(raw.mdDirty);
+    const mdUndoStack = Array.isArray(raw.mdUndoStack) ? raw.mdUndoStack.filter((s) => typeof s === "string").slice(-20) : [];
+    const mdDraft = (mdDirty || mdUndoStack.length > 0) && typeof raw.mdDraft === "string" ? raw.mdDraft : null;
+    const stash = Array.isArray(raw.stash) ? raw.stash.filter((s) => s && typeof s.text === "string" && s.text.length > 0).slice(0, 60).map((s) => ({
+      id: typeof s.id === "string" ? s.id : `stash-${Date.now()}`,
+      text: s.text,
+      location: typeof s.location === "string" ? s.location : "",
+      context: typeof s.context === "string" ? s.context.slice(0, 800) : "",
+      target: s.target && typeof s.target === "object" ? s.target : { kind: "md-read" },
+      note: typeof s.note === "string" ? s.note : "",
+      charOffset: Number.isInteger(Number(s.charOffset)) ? Number(s.charOffset) : -1
+    })) : [];
+    const stashGlobalNote = typeof raw.stashGlobalNote === "string" ? raw.stashGlobalNote.slice(0, 2e3) : "";
+    return {
+      updatedAt,
+      viewMode,
+      mdSub,
+      scrollTop,
+      baseMtimeMs,
+      docxParagraphEdits,
+      docxTableEdits,
+      mdDraft,
+      mdDirty,
+      mdUndoStack,
+      stash,
+      stashGlobalNote
+    };
+  }
+  function sanitizeSessionSnapshot(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const workingDir = normalizeDirPath(raw.workingDir);
+    const activeDocPath = typeof raw.activeDocPath === "string" && raw.activeDocPath.trim() ? raw.activeDocPath.trim() : null;
+    const consumedInputPath = typeof raw.consumedInputPath === "string" && raw.consumedInputPath.trim() ? raw.consumedInputPath.trim() : null;
+    const sessionPaths = Array.isArray(raw.sessionPaths) ? [...new Set(raw.sessionPaths.filter((p) => typeof p === "string" && p.trim()).map((p) => p.trim()))].slice(0, 40) : [];
+    const rawFilter = typeof raw.docFilter === "string" ? raw.docFilter.trim() : "all";
+    const docFilter = rawFilter && rawFilter !== "session" ? rawFilter : "all";
+    const showRepoDocs = Boolean(raw.showRepoDocs);
+    const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
+    const manualEdits = {};
+    if (raw.manualEdits && typeof raw.manualEdits === "object") {
+      const mEntries = Object.entries(raw.manualEdits).filter(([k, v]) => typeof k === "string" && k.trim() && Number.isFinite(Number(v))).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 60);
+      for (const [k, v] of mEntries) {
+        manualEdits[k.trim()] = Number(v);
+      }
+    }
+    const docs = {};
+    if (raw.docs && typeof raw.docs === "object") {
+      const entries = Object.entries(raw.docs).filter(([k, v]) => typeof k === "string" && k.trim() && v && typeof v === "object").map(([k, v]) => [k.trim(), sanitizeDocState(v)]).filter(([, v]) => Boolean(v)).sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0)).slice(0, MAX_DOCS_PER_SESSION);
+      for (const [k, v] of entries) {
+        docs[k] = v;
+      }
+    }
+    return {
+      updatedAt,
+      workingDir,
+      activeDocPath,
+      consumedInputPath,
+      sessionPaths,
+      docFilter,
+      showRepoDocs,
+      manualEdits,
+      docs
+    };
+  }
+  function pruneSessionStore() {
+    if (sessionStateStore.size <= MAX_STORED_SESSIONS) return;
+    const ordered = [...sessionStateStore.entries()].sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+    sessionStateStore.clear();
+    for (const [k, v] of ordered.slice(0, MAX_STORED_SESSIONS)) {
+      sessionStateStore.set(k, v);
+    }
+  }
+  async function hydrateSessionStoreFromKv() {
+    if (kvHydratePromise) return kvHydratePromise;
+    kvHydratePromise = (async () => {
+      try {
+        if (typeof fetch !== "function") return;
+        const res = await fetch("/kv");
+        if (!res || !res.ok) return;
+        const kv = await res.json();
+        const saved = kv && typeof kv === "object" ? kv.studioSessionStates : null;
+        if (saved && typeof saved === "object") {
+          for (const [key, raw] of Object.entries(saved)) {
+            if (!key || typeof key !== "string") continue;
+            const clean = sanitizeSessionSnapshot(raw);
+            if (!clean) continue;
+            const existing = sessionStateStore.get(key);
+            if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
+              sessionStateStore.set(key, clean);
+            }
+          }
+          pruneSessionStore();
+        }
+        const savedDirs = kv && typeof kv === "object" ? kv.studioSessionPickedDirs : null;
+        if (savedDirs && typeof savedDirs === "object") {
+          for (const [scopeKey, list] of Object.entries(savedDirs)) {
+            if (!scopeKey || !Array.isArray(list)) continue;
+            const set = getOrCreateSet(pickedDirsByScope, scopeKey);
+            for (const d of list) {
+              if (typeof d === "string" && d.trim()) set.add(normalizeDirPath(d));
+            }
+          }
+        }
+      } catch {
+      }
+    })();
+    return kvHydratePromise;
+  }
+  function buildCompactKvPayload() {
+    const ordered = [...sessionStateStore.entries()].sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0)).slice(0, 10);
+    const cloneWithLimits = (sessions, opts) => {
+      const out = {};
+      for (const [key, snap] of sessions) {
+        const docsOut = {};
+        const docEntries = Object.entries(snap.docs || {}).sort((a, b) => {
           if (a[0] === snap.activeDocPath) return -1;
           if (b[0] === snap.activeDocPath) return 1;
           return (b[1].updatedAt || 0) - (a[1].updatedAt || 0);
-        })
-        .slice(0, opts.maxDocs);
-
-      for (const [docPath, d] of docEntries) {
-        const keepDraft = opts.maxDraftLen > 0 && typeof d.mdDraft === 'string' && d.mdDraft.length <= opts.maxDraftLen;
-        const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack)
-          ? d.mdUndoStack.slice(-opts.maxUndo).filter((s) => s.length <= opts.maxDraftLen)
-          : [];
-        docsOut[docPath] = {
-          updatedAt: d.updatedAt,
-          viewMode: d.viewMode,
-          mdSub: d.mdSub,
-          scrollTop: d.scrollTop,
-          baseMtimeMs: d.baseMtimeMs,
-          docxParagraphEdits: opts.keepEdits ? d.docxParagraphEdits : [],
-          docxTableEdits: opts.keepEdits ? d.docxTableEdits : [],
-          mdDraft: keepDraft ? d.mdDraft : null,
-          mdDirty: keepDraft ? d.mdDirty : false,
-          mdUndoStack: keepUndo,
-          stash: d.stash,
-          stashGlobalNote: d.stashGlobalNote,
+        }).slice(0, opts.maxDocs);
+        for (const [docPath, d] of docEntries) {
+          const keepDraft = opts.maxDraftLen > 0 && typeof d.mdDraft === "string" && d.mdDraft.length <= opts.maxDraftLen;
+          const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack) ? d.mdUndoStack.slice(-opts.maxUndo).filter((s) => s.length <= opts.maxDraftLen) : [];
+          docsOut[docPath] = {
+            updatedAt: d.updatedAt,
+            viewMode: d.viewMode,
+            mdSub: d.mdSub,
+            scrollTop: d.scrollTop,
+            baseMtimeMs: d.baseMtimeMs,
+            docxParagraphEdits: opts.keepEdits ? d.docxParagraphEdits : [],
+            docxTableEdits: opts.keepEdits ? d.docxTableEdits : [],
+            mdDraft: keepDraft ? d.mdDraft : null,
+            mdDirty: keepDraft ? d.mdDirty : false,
+            mdUndoStack: keepUndo,
+            stash: d.stash,
+            stashGlobalNote: d.stashGlobalNote
+          };
+        }
+        out[key] = {
+          updatedAt: snap.updatedAt,
+          workingDir: snap.workingDir,
+          activeDocPath: snap.activeDocPath,
+          consumedInputPath: snap.consumedInputPath || null,
+          sessionPaths: snap.sessionPaths.slice(0, 20),
+          docFilter: snap.docFilter,
+          showRepoDocs: snap.showRepoDocs,
+          manualEdits: snap.manualEdits || {},
+          docs: docsOut
         };
       }
-      out[key] = {
+      return out;
+    };
+    const tiers = [
+      { limit: 10, maxDocs: 6, maxDraftLen: 16e3, maxUndo: 3, keepEdits: true },
+      { limit: 8, maxDocs: 4, maxDraftLen: 1e4, maxUndo: 0, keepEdits: true },
+      { limit: 5, maxDocs: 3, maxDraftLen: 4e3, maxUndo: 0, keepEdits: true },
+      { limit: 3, maxDocs: 2, maxDraftLen: 0, maxUndo: 0, keepEdits: true },
+      { limit: 1, maxDocs: 1, maxDraftLen: 0, maxUndo: 0, keepEdits: false }
+    ];
+    for (const tier of tiers) {
+      const candidate = cloneWithLimits(ordered.slice(0, tier.limit), tier);
+      if (utf8ByteLength(JSON.stringify(candidate)) <= MAX_KV_STATE_BYTES) {
+        return candidate;
+      }
+    }
+    const minimal = {};
+    for (const [key, snap] of ordered.slice(0, 4)) {
+      minimal[key] = {
         updatedAt: snap.updatedAt,
         workingDir: snap.workingDir,
         activeDocPath: snap.activeDocPath,
         consumedInputPath: snap.consumedInputPath || null,
-        sessionPaths: snap.sessionPaths.slice(0, 20),
+        sessionPaths: snap.sessionPaths.slice(0, 10),
         docFilter: snap.docFilter,
         showRepoDocs: snap.showRepoDocs,
-        manualEdits: snap.manualEdits || {},
-        docs: docsOut,
+        docs: {}
       };
     }
-    return out;
-  };
-
-  const tiers = [
-    { limit: 10, maxDocs: 6, maxDraftLen: 16000, maxUndo: 3, keepEdits: true },
-    { limit: 8, maxDocs: 4, maxDraftLen: 10000, maxUndo: 0, keepEdits: true },
-    { limit: 5, maxDocs: 3, maxDraftLen: 4000, maxUndo: 0, keepEdits: true },
-    { limit: 3, maxDocs: 2, maxDraftLen: 0, maxUndo: 0, keepEdits: true },
-    { limit: 1, maxDocs: 1, maxDraftLen: 0, maxUndo: 0, keepEdits: false },
-  ];
-
-  for (const tier of tiers) {
-    const candidate = cloneWithLimits(ordered.slice(0, tier.limit), tier);
-    if (utf8ByteLength(JSON.stringify(candidate)) <= MAX_KV_STATE_BYTES) {
-      return candidate;
-    }
+    return minimal;
   }
-  // Minimal fallback: active doc pointer only for the most recent session
-  const minimal = {};
-  for (const [key, snap] of ordered.slice(0, 4)) {
-    minimal[key] = {
-      updatedAt: snap.updatedAt,
-      workingDir: snap.workingDir,
-      activeDocPath: snap.activeDocPath,
-      consumedInputPath: snap.consumedInputPath || null,
-      sessionPaths: snap.sessionPaths.slice(0, 10),
-      docFilter: snap.docFilter,
-      showRepoDocs: snap.showRepoDocs,
-      docs: {},
-    };
-  }
-  return minimal;
-}
-
-function scheduleKvPersist() {
-  if (typeof fetch !== 'function') return;
-  clearTimeout(kvPersistTimer);
-  kvPersistTimer = setTimeout(async () => {
-    kvPersistTimer = null;
-    try {
-      await hydrateSessionStoreFromKv();
-      let kv = {};
+  function scheduleKvPersist() {
+    if (typeof fetch !== "function") return;
+    clearTimeout(kvPersistTimer);
+    kvPersistTimer = setTimeout(async () => {
+      kvPersistTimer = null;
       try {
-        const res = await fetch('/kv');
-        if (res && res.ok) {
-          const parsed = await res.json();
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            kv = parsed;
-          }
-        }
-      } catch {}
-      kv.studioSessionStates = buildCompactKvPayload();
-      const pickedObj = {};
-      for (const [scopeKey, set] of pickedDirsByScope.entries()) {
-        if (set.size > 0) pickedObj[scopeKey] = [...set].slice(0, 12);
-      }
-      kv.studioSessionPickedDirs = pickedObj;
-      await fetch('/kv', { method: 'PUT', body: JSON.stringify(kv) });
-    } catch {
-      // Non-fatal: in-memory persistence remains intact
-    }
-  }, 300);
-}
-
-cindy.onHostMessage(async (msg) => {
-  if (msg.type !== 'tool-call') return;
-  const { callId, tool, args = {} } = msg;
-
-  try {
-    if (tool === 'open_studio') {
-      await hydrateSessionStoreFromKv();
-      const ctx = args.session_context || null;
-      const workingDir = ctx?.workdir_is_local ? ctx.workdir : null;
-      const sessionId = ctx?.session_id || null;
-      const scopeKey = resolveScopeKey(sessionId, workingDir);
-      const initialPath = typeof args.path === 'string' ? args.path.trim() : null;
-      if (workingDir && initialPath && (initialPath.startsWith('/') || initialPath.startsWith('~/'))) {
-        try {
-          const disc = await callWorker('fs/discoverExternal', {
-            workingDir,
-            candidates: [initialPath],
-          });
-          const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
-          const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
-          for (const d of disc?.dirs || []) dSet.add(d);
-          for (const f of disc?.files || []) fSet.add(f);
-        } catch {}
-      }
-      const payload = {
-        workingDir,
-        sessionId,
-        readOnly: Boolean(ctx?.workdir_is_read_only),
-        initialPath: initialPath || null,
-        initialTab: args.tab === 'trajectory' ? 'trajectory' : 'files',
-      };
-      const label = payload.initialPath
-        ? `Sidecar Studio opened for ${payload.initialPath}.`
-        : 'Sidecar Studio opened.';
-      await replyOk(callId, { opened: true, initialPath: payload.initialPath, initialTab: payload.initialTab }, label, {
-        _meta: { studioInit: payload },
-      });
-      return;
-    }
-
-    if (tool === 'patch_document') {
-      const ctx = args.session_context || null;
-      if (!ctx?.workdir_is_local || !ctx.workdir) {
-        await replyErr(callId, '当前任务没有可访问的本地工作目录，无法执行局部修改。');
-        return;
-      }
-      if (ctx.workdir_is_read_only) {
-        await replyErr(callId, '当前任务目录为只读模式，无法写入修改。');
-        return;
-      }
-      const relPath = typeof args.path === 'string' ? args.path.trim() : '';
-      const patches = Array.isArray(args.patches) ? args.patches : [];
-      if (!relPath || patches.length === 0) {
-        await replyErr(callId, '缺少文档路径或 patches 替换列表。');
-        return;
-      }
-      const lowerPath = relPath.toLowerCase();
-      const workerMethod = lowerPath.endsWith('.docx')
-        ? 'fs/patchDocx'
-        : (lowerPath.endsWith('.html') || lowerPath.endsWith('.htm'))
-          ? 'fs/patchHtml'
-          : lowerPath.endsWith('.srt')
-            ? 'fs/patchSrt'
-            : 'fs/patchText';
-      const data = await callWorker(workerMethod, {
-        workingDir: ctx.workdir,
-        path: relPath,
-        patches,
-        ...getAuthPayload(ctx.session_id || '', ctx.workdir),
-      });
-      if (!data?.ok) {
-        await replyErr(callId, data?.message || '未能在文档中匹配到需要替换的原文。');
-        return;
-      }
-      await replyOk(
-        callId,
-        data,
-        `已局部替换 ${relPath} 中的 ${data.appliedCount} 处内容（已保留原排版并记录撤销快照）。`
-      );
-      return;
-    }
-
-    if (tool === 'studio_read') {
-      const op = args.op;
-      const p = args.payload || {};
-
-      if (op === 'resolveSession') {
-        const targetId = typeof p.sessionId === 'string' ? p.sessionId : '';
-        if (!cindy.host || typeof cindy.host.call !== 'function') {
-          await replyOk(callId, { workingDir: null, title: null }, 'Host history unavailable.');
-          return;
-        }
-        let cursor;
-        let found = null;
-        for (let pageIdx = 0; pageIdx < 3 && !found; pageIdx++) {
-          const listArgs = { limit: 100 };
-          if (cursor) listArgs.cursor = cursor;
-          const raw = await cindy.host.call('cindy_helper', 'list_sessions', listArgs);
-          const data = parseMcpJson(raw);
-          const sessions = Array.isArray(data.sessions) ? data.sessions : [];
-          if (targetId) {
-            found = sessions.find((s) => s.id === targetId || String(s.id).endsWith(`::${targetId}`)) || null;
-          } else {
-            found = sessions.find((s) => s.status === 'active' && s.workingDir) || sessions.find((s) => s.workingDir) || null;
-          }
-          if (!data.hasMore || !data.nextCursor) break;
-          cursor = data.nextCursor;
-        }
-        await replyOk(callId, {
-          sessionId: found?.id || targetId || null,
-          workingDir: found?.workingDir || null,
-          title: found?.title || null,
-        }, found?.workingDir ? `Resolved workspace: ${found.workingDir}` : 'Workspace not found.');
-        return;
-      }
-
-      if (op === 'listDocs') {
         await hydrateSessionStoreFromKv();
-        const sessionId =
-          (typeof p.sessionId === 'string' && p.sessionId.trim()) ||
-          (typeof args.session_context?.session_id === 'string' && args.session_context.session_id.trim()) ||
-          '';
-        const scopeKey = resolveScopeKey(sessionId, p.workingDir);
-        touchUiHeartbeat(scopeKey);
-        const clientSessionPaths = new Set(
-          Array.isArray(p.sessionPaths)
-            ? p.sessionPaths.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim())
-            : []
-        );
-        const savedSnap = sessionStateStore.get(scopeKey);
-        if (savedSnap) {
-          if (savedSnap.activeDocPath) clientSessionPaths.add(savedSnap.activeDocPath);
-          if (Array.isArray(savedSnap.sessionPaths)) {
-            for (const sp of savedSnap.sessionPaths) {
-              if (typeof sp === 'string' && sp.trim()) clientSessionPaths.add(sp.trim());
-            }
-          }
+        const pickedObj = {};
+        for (const [scopeKey, set] of pickedDirsByScope.entries()) {
+          if (set.size > 0) pickedObj[scopeKey] = [...set].slice(0, 12);
         }
-
-        let decodedCorpus = '';
-        // Auto-discover documents and external target folders created/copied/mentioned in the current conversation
-        if (sessionId && cindy.host && typeof cindy.host.call === 'function') {
-          const cachedCorpus = sessionCorpusCache.get(sessionId);
-          const nowMs = Date.now();
-          if (cachedCorpus && !p.forceHistory && nowMs - cachedCorpus.fetchedAt < SESSION_CORPUS_TTL_MS) {
-            decodedCorpus = cachedCorpus.corpus;
-          } else {
-            try {
-              const [rawConv, rawTools] = await Promise.all([
-                cindy.host.call('cindy_helper', 'get_chat_history', {
-                  session_ids: [sessionId],
-                  roles: ['user', 'assistant'],
-                  order: 'desc',
-                  limit: 80,
-                  include_rewound: false,
-                  include_full_history: false,
-                }),
-                cindy.host.call('cindy_helper', 'get_chat_history', {
-                  session_ids: [sessionId],
-                  roles: ['tool_use'],
-                  order: 'desc',
-                  limit: 60,
-                  include_rewound: false,
-                  include_full_history: false,
-                }),
-              ]);
-              const convParsed = parseMcpJson(rawConv);
-              const toolParsed = parseMcpJson(rawTools);
-              const convMsgs = Array.isArray(convParsed?.messages) ? convParsed.messages : [];
-              const toolMsgs = Array.isArray(toolParsed?.messages) ? toolParsed.messages : [];
-              const rawCorpus = extractMessageCorpusText([...convMsgs, ...toolMsgs]);
-
-              decodedCorpus = rawCorpus;
-              if (rawCorpus.includes('%')) {
-                decodedCorpus = rawCorpus.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seg) => {
-                  try { return decodeURIComponent(seg); } catch { return seg; }
-                });
-              }
-              sessionCorpusCache.set(sessionId, { corpus: decodedCorpus, fetchedAt: nowMs });
-              if (sessionCorpusCache.size > 20) {
-                const oldestSid = sessionCorpusCache.keys().next().value;
-                sessionCorpusCache.delete(oldestSid);
-              }
-
-              const candidates = extractCandidatePathsFromCorpus(decodedCorpus);
-              if (candidates.length > 0 && p.workingDir) {
-                const disc = await callWorker('fs/discoverExternal', {
-                  workingDir: p.workingDir,
-                  candidates,
-                  allowBareDirs: false,
-                });
-                const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
-                const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
-                for (const d of disc?.dirs || []) dSet.add(d);
-                for (const f of disc?.files || []) fSet.add(f);
-              }
-            } catch {
-              if (cachedCorpus) decodedCorpus = cachedCorpus.corpus;
-            }
-          }
-        }
-
-        const auth = getAuthPayload(sessionId, p.workingDir);
-        const data = await callWorker('fs/listDocs', {
-          workingDir: p.workingDir,
-          maxDepth: p.maxDepth || 4,
-          limit: p.limit || 200,
-          ...auth,
+        await flowEngine.patchKv({
+          studioSessionStates: buildCompactKvPayload(),
+          studioSessionPickedDirs: pickedObj
         });
-
-        let docs = Array.isArray(data.docs) ? data.docs : [];
-        let simEdges = Array.isArray(data.simEdges) ? data.simEdges : [];
-
-        // Strictly scope documents to THIS conversation:
-        // 1) docs in external folders tracked/copied in this session or manually added to this session
-        // 2) docs explicitly dragged in, opened, or saved in this session
-        // 3) workspace docs mentioned/created/edited in this conversation's chat/tool history
-        // 4) sibling docs inside the same non-root workspace subfolder as (2) or (3)
-        if (sessionId) {
-          const directHitPaths = new Set();
-          const activeWorkspaceFolders = new Set();
-
-          for (const doc of docs) {
-            const isDirect =
-              Boolean(doc.isExternal) ||
-              clientSessionPaths.has(doc.path) ||
-              (decodedCorpus && (
-                hasBoundedMatch(decodedCorpus, doc.path) ||
-                (!doc.isRepoDoc && doc.name.length >= 4 && hasBoundedMatch(decodedCorpus, doc.name))
-              ));
-            if (isDirect) {
-              directHitPaths.add(doc.path);
-              if (!doc.isExternal && doc.folder && !doc.isRepoDoc) {
-                activeWorkspaceFolders.add(doc.folder);
-              }
-            }
+      } catch {
+      }
+    }, 300);
+  }
+  cindy.onHostMessage(async (msg) => {
+    if (msg.type !== "tool-call") return;
+    const { callId, tool, args = {} } = msg;
+    try {
+      if (tool === "open_studio") {
+        await hydrateSessionStoreFromKv();
+        const ctx = args.session_context || null;
+        const workingDir = ctx?.workdir_is_local ? ctx.workdir : null;
+        const sessionId = ctx?.session_id || null;
+        if (sessionId) flowEngine.updateForegroundSession(sessionId, workingDir || "");
+        const scopeKey = resolveScopeKey(sessionId, workingDir);
+        const initialPath = typeof args.path === "string" ? args.path.trim() : null;
+        if (workingDir && initialPath && (initialPath.startsWith("/") || initialPath.startsWith("~/"))) {
+          try {
+            const disc = await callWorker("fs/discoverExternal", {
+              workingDir,
+              candidates: [initialPath]
+            });
+            const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
+            const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+            for (const d of disc?.dirs || []) dSet.add(d);
+            for (const f of disc?.files || []) fSet.add(f);
+          } catch {
           }
-
-          docs = docs.filter((doc) => {
-            if (directHitPaths.has(doc.path)) return true;
-            if (!doc.isExternal && !doc.isRepoDoc && doc.folder && activeWorkspaceFolders.has(doc.folder)) {
-              return true;
-            }
-            return false;
-          });
-
-          const keptPaths = new Set(docs.map((d) => d.path));
-          simEdges = simEdges.filter((e) => e && keptPaths.has(e.a) && keptPaths.has(e.b));
         }
-
-        const pickedSet = pickedDirsByScope.get(scopeKey) || new Set();
-        const enrichedRoots = (Array.isArray(data.externalRoots) ? data.externalRoots : []).map((r) => ({
-          ...r,
-          source: pickedSet.has(normalizeDirPath(r.path)) ? 'manual' : 'auto',
-        }));
-
-        await replyOk(
-          callId,
-          { ...data, docs, simEdges, externalRoots: enrichedRoots },
-          `Found ${docs.length} session documents.`
-        );
-        return;
-      }
-
-      if (op === 'tree') {
-        const data = await callWorker('fs/tree', {
-          workingDir: p.workingDir,
-          query: p.query || '',
-          showHidden: Boolean(p.showHidden),
-          maxDepth: p.maxDepth || 5,
-        });
-        await replyOk(callId, data, `Loaded ${data.totalEntries} workspace entries.`);
-        return;
-      }
-
-      if (op === 'open') {
-        await hydrateSessionStoreFromKv();
-        const sid = p.sessionId || args.session_context?.session_id || '';
-        const scopeKey = resolveScopeKey(sid, p.workingDir);
-        touchUiHeartbeat(scopeKey);
-        if (pendingOpenFileRequest && p.path === pendingOpenFileRequest.path) {
-          consumePendingOpenFile(scopeKey, p.path);
-        }
-        const data = await callWorker('fs/open', {
-          workingDir: p.workingDir,
-          path: p.path,
-          sheetName: p.sheetName || null,
-          rowOffset: p.rowOffset || 0,
-          ...getAuthPayload(sid, p.workingDir),
-        }, 60000);
-        await replyOk(callId, data, `Opened ${data.path}`);
-        return;
-      }
-
-      if (op === 'openLocal') {
-        await hydrateSessionStoreFromKv();
-        const sid = p.sessionId || args.session_context?.session_id || '';
-        const data = await callWorker('fs/openLocal', {
-          workingDir: p.workingDir,
-          path: p.path,
-          mode: p.mode === 'reveal' ? 'reveal' : 'open',
-          ...getAuthPayload(sid, p.workingDir),
-        }, 15000);
-        await replyOk(
-          callId,
-          data,
-          data.mode === 'reveal' ? `Revealed ${data.path} in file manager.` : `Opened ${data.path} with local app.`
-        );
-        return;
-      }
-
-      if (op === 'stat') {
-        await hydrateSessionStoreFromKv();
-        const sid = p.sessionId || args.session_context?.session_id || '';
-        const scopeKey = resolveScopeKey(sid, p.workingDir);
-        touchUiHeartbeat(scopeKey);
-        const pendingOpen = consumePendingOpenFile(scopeKey);
-        const data = await callWorker('fs/stat', {
-          workingDir: p.workingDir,
-          path: p.path,
-          ...getAuthPayload(sid, p.workingDir),
-        }, 10000);
-        await replyOk(
-          callId,
-          pendingOpen ? { ...data, pendingOpenFile: pendingOpen } : data,
-          `Stat ${data.path}`
-        );
-        return;
-      }
-
-      if (op === 'pollOpenFile') {
-        await hydrateSessionStoreFromKv();
-        const sid = p.sessionId || args.session_context?.session_id || '';
-        const scopeKey = resolveScopeKey(sid, p.workingDir);
-        touchUiHeartbeat(scopeKey);
-        const pendingOpen = consumePendingOpenFile(scopeKey);
-        await replyOk(callId, { pendingOpenFile: pendingOpen }, pendingOpen ? 'File open request ready.' : 'Idle.');
-        return;
-      }
-
-      if (op === 'getSessionState') {
-        await hydrateSessionStoreFromKv();
-        const key = typeof p.sessionKey === 'string' ? p.sessionKey.trim() : '';
-        const reqDir = normalizeDirPath(p.workingDir);
-        const stored = key ? sessionStateStore.get(key) || null : null;
-        if (stored && (!reqDir || !stored.workingDir || stored.workingDir === reqDir)) {
-          await replyOk(callId, { found: true, state: stored }, 'Loaded saved session state.');
-          return;
-        }
-        await replyOk(callId, { found: false, state: null }, 'No saved session state.');
-        return;
-      }
-
-      if (op === 'docxMedia') {
-        await hydrateSessionStoreFromKv();
-        const sid = p.sessionId || args.session_context?.session_id || '';
-        const data = await callWorker('fs/readDocxMediaChunk', {
-          workingDir: p.workingDir,
-          path: p.path,
-          zipPath: p.zipPath,
-          offset: p.offset || 0,
-          length: p.length || 360000,
-          ...getAuthPayload(sid, p.workingDir),
-        }, 30000);
-        await replyOk(callId, data, `Read docx media chunk at offset ${data.offset}`);
-        return;
-      }
-
-      if (op === 'readChunk' || op === 'chunk') {
-        await hydrateSessionStoreFromKv();
-        const sid = p.sessionId || args.session_context?.session_id || '';
-        const data = await callWorker('fs/readChunk', {
-          workingDir: p.workingDir,
-          path: p.path,
-          offset: p.offset || 0,
-          length: p.length || 360000,
-          ...getAuthPayload(sid, p.workingDir),
-        }, 30000);
-        await replyOk(callId, data, `Read chunk at offset ${data.offset}`);
-        return;
-      }
-
-      if (op === 'trajectory') {
-        if (!cindy.host || typeof cindy.host.call !== 'function') {
-          throw new Error('Host history capability is unavailable in this Cindy version.');
-        }
-        const queryArgs = {
-          session_ids: [p.sessionId],
-          roles: ['user', 'assistant', 'thinking', 'tool_use', 'tool_result', 'error'],
-          order: 'asc',
-          limit: Math.min(200, Math.max(1, Number(p.limit) || 120)),
+        const payload = {
+          workingDir,
+          sessionId,
+          readOnly: Boolean(ctx?.workdir_is_read_only),
+          initialPath: initialPath || null,
+          initialTab: initialPath ? "doc" : args.tab === "doc" || args.tab === "files" ? "doc" : "flow"
         };
-        if (p.cursor) queryArgs.cursor = p.cursor;
-        const raw = await cindy.host.call('cindy_helper', 'get_chat_history', queryArgs);
-        const page = parseMcpJson(raw);
-        await replyOk(callId, {
-          messages: Array.isArray(page.messages) ? page.messages : [],
-          hasMore: Boolean(page.hasMore),
-          nextCursor: page.nextCursor || null,
-        }, 'Loaded trajectory page.');
-        return;
-      }
-
-      throw new Error(`Unknown read op: ${op}`);
-    }
-
-    if (tool === 'studio_write') {
-      const op = args.op;
-      const p = args.payload || {};
-
-      const sid = p.sessionId || args.session_context?.session_id || '';
-      const scopeKey = resolveScopeKey(sid, p.workingDir);
-
-      if (op === 'saveText') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/saveText', {
-          workingDir: p.workingDir,
-          path: p.path,
-          content: p.content,
-          ...getAuthPayload(sid, p.workingDir),
+        const label = payload.initialPath ? `Sidecar Studio opened for ${payload.initialPath}.` : "Sidecar Studio opened.";
+        await replyOk(callId, { opened: true, initialPath: payload.initialPath, initialTab: payload.initialTab }, label, {
+          _meta: { studioInit: payload }
         });
-        await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
         return;
       }
-
-      if (op === 'saveDocx') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/saveDocx', {
-          workingDir: p.workingDir,
-          path: p.path,
-          paragraphEdits: p.paragraphEdits || [],
-          tableEdits: p.tableEdits || [],
-          appendParagraphs: p.appendParagraphs || [],
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
-        return;
-      }
-
-      if (op === 'patchDocx') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/patchDocx', {
-          workingDir: p.workingDir,
-          path: p.path,
-          patches: p.patches || [],
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
-        return;
-      }
-
-      if (op === 'undoDocx') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/undoDocx', {
-          workingDir: p.workingDir,
-          path: p.path,
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, `Restored previous version of ${data.path}.`);
-        return;
-      }
-
-      if (op === 'patchText') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/patchText', {
-          workingDir: p.workingDir,
-          path: p.path,
-          patches: p.patches || [],
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
-        return;
-      }
-
-      if (op === 'patchHtml') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/patchHtml', {
-          workingDir: p.workingDir,
-          path: p.path,
-          patches: p.patches || [],
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : (data.message || 'HTML patch skipped.'));
-        return;
-      }
-
-      if (op === 'patchSrt') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/patchSrt', {
-          workingDir: p.workingDir,
-          path: p.path,
-          patches: p.patches || [],
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : (data.message || 'SRT patch skipped.'));
-        return;
-      }
-
-      if (op === 'undoText') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/undoText', {
-          workingDir: p.workingDir,
-          path: p.path,
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, `Restored previous version of ${data.path}.`);
-        return;
-      }
-
-      if (op === 'pickFolder') {
-        await hydrateSessionStoreFromKv();
-        if (!cindy || typeof cindy.pick !== 'function') {
-          await replyErr(callId, '当前 Cindy 版本暂不支持系统目录选择器');
+      if (tool === "patch_document") {
+        const ctx = args.session_context || null;
+        if (!ctx?.workdir_is_local || !ctx.workdir) {
+          await replyErr(callId, "\u5F53\u524D\u4EFB\u52A1\u6CA1\u6709\u53EF\u8BBF\u95EE\u7684\u672C\u5730\u5DE5\u4F5C\u76EE\u5F55\uFF0C\u65E0\u6CD5\u6267\u884C\u5C40\u90E8\u4FEE\u6539\u3002");
           return;
         }
-        const picked = await cindy.pick({
-          mode: 'directory',
-          title: '选择当前对话要关联的文档文件夹',
-          callId,
-        });
-        if (!picked || !picked.ok || !picked.path) {
-          await replyOk(callId, { ok: false, cancelled: true }, 'Cancelled folder picker.');
+        if (ctx.workdir_is_read_only) {
+          await replyErr(callId, "\u5F53\u524D\u4EFB\u52A1\u76EE\u5F55\u4E3A\u53EA\u8BFB\u6A21\u5F0F\uFF0C\u65E0\u6CD5\u5199\u5165\u4FEE\u6539\u3002");
           return;
         }
-        const normPath = normalizeDirPath(picked.path);
-        const set = getOrCreateSet(pickedDirsByScope, scopeKey);
-        set.add(normPath);
-        const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
-        dismissed.delete(normPath);
-        scheduleKvPersist();
-        await replyOk(
-          callId,
-          { ok: true, path: normPath, name: picked.name || normPath },
-          `Added folder: ${picked.name || normPath}`
-        );
-        return;
-      }
-
-      if (op === 'removeFolder') {
-        await hydrateSessionStoreFromKv();
-        const targetDir = normalizeDirPath(p.folderPath || '');
-        if (targetDir) {
-          pickedDirsByScope.get(scopeKey)?.delete(targetDir);
-          autoDirsByScope.get(scopeKey)?.delete(targetDir);
-          getOrCreateSet(dismissedDirsByScope, scopeKey).add(targetDir);
-          scheduleKvPersist();
+        const relPath = typeof args.path === "string" ? args.path.trim() : "";
+        const patches = Array.isArray(args.patches) ? args.patches : [];
+        if (!relPath || patches.length === 0) {
+          await replyErr(callId, "\u7F3A\u5C11\u6587\u6863\u8DEF\u5F84\u6216 patches \u66FF\u6362\u5217\u8868\u3002");
+          return;
         }
-        await replyOk(callId, { ok: true, removed: targetDir }, 'Removed folder.');
-        return;
-      }
-
-      if (op === 'registerExternal') {
-        await hydrateSessionStoreFromKv();
-        const rawPaths = Array.isArray(p.paths) ? p.paths : (p.path ? [p.path] : []);
-        const disc = await callWorker('fs/discoverExternal', {
-          workingDir: p.workingDir,
-          candidates: rawPaths,
-          allowBareDirs: true,
+        const lowerPath = relPath.toLowerCase();
+        const workerMethod = lowerPath.endsWith(".docx") ? "fs/patchDocx" : lowerPath.endsWith(".html") || lowerPath.endsWith(".htm") ? "fs/patchHtml" : lowerPath.endsWith(".srt") ? "fs/patchSrt" : "fs/patchText";
+        const data = await callWorker(workerMethod, {
+          workingDir: ctx.workdir,
+          path: relPath,
+          patches,
+          ...getAuthPayload(ctx.session_id || "", ctx.workdir)
         });
-        const pSet = getOrCreateSet(pickedDirsByScope, scopeKey);
-        const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
-        const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
-        for (const d of disc?.dirs || []) {
-          pSet.add(d);
-          dismissed.delete(d);
-        }
-        for (const f of disc?.files || []) fSet.add(f);
-        if ((disc?.dirs || []).length > 0) scheduleKvPersist();
-        await replyOk(callId, { ok: true, dirs: disc?.dirs || [], files: disc?.files || [] }, 'Registered external paths.');
-        return;
-      }
-
-      if (op === 'importFile') {
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/importFile', {
-          workingDir: p.workingDir,
-          fileName: p.fileName,
-          base64: p.base64,
-          lastModified: Number(p.lastModified) || 0,
-          targetDir: p.targetDir || '',
-          targetSubdir: p.targetSubdir || '',
-          ...getAuthPayload(sid, p.workingDir),
-        }, 30000);
-        if (data?.boundOriginal && data.isExternal && data.dir) {
-          const pSet = getOrCreateSet(pickedDirsByScope, scopeKey);
-          const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
-          const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
-          pSet.add(data.dir);
-          dismissed.delete(data.dir);
-          if (data.path) fSet.add(data.path);
-          scheduleKvPersist();
+        if (!data?.ok) {
+          await replyErr(callId, data?.message || "\u672A\u80FD\u5728\u6587\u6863\u4E2D\u5339\u914D\u5230\u9700\u8981\u66FF\u6362\u7684\u539F\u6587\u3002");
+          return;
         }
         await replyOk(
           callId,
           data,
-          data?.boundOriginal ? `Bound original ${data.path}` : `Imported ${data.path}`
+          `\u5DF2\u5C40\u90E8\u66FF\u6362 ${relPath} \u4E2D\u7684 ${data.appliedCount} \u5904\u5185\u5BB9\uFF08\u5DF2\u4FDD\u7559\u539F\u6392\u7248\u5E76\u8BB0\u5F55\u64A4\u9500\u5FEB\u7167\uFF09\u3002`
         );
         return;
       }
-
-      if (op === 'saveXlsx') {
-        const data = await callWorker('fs/saveXlsx', {
-          workingDir: p.workingDir,
-          path: p.path,
-          sheetName: p.sheetName,
-          edits: p.edits || [],
-          appendRows: p.appendRows || 0,
-        });
-        await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
-        return;
-      }
-
-      if (op === 'savePptx') {
-        const data = await callWorker('fs/savePptx', {
-          workingDir: p.workingDir,
-          path: p.path,
-          slidePath: p.slidePath,
-          shapeEdits: p.shapeEdits || [],
-          notesPath: p.notesPath ?? null,
-          notesText: p.notesText ?? null,
-        });
-        await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
-        return;
-      }
-
-      if (op === 'writeBinary') {
-        if (p.op === 'begin') {
-          const data = await callWorker('fs/writeBinaryBegin', { workingDir: p.workingDir, path: p.path });
-          await replyOk(callId, data, 'Upload started');
+      if (tool === "studio_read") {
+        const op = args.op;
+        const p = args.payload || {};
+        if (op === "resolveSession") {
+          const fg = flowEngine.getForegroundSession();
+          const targetId = typeof p.sessionId === "string" && p.sessionId.trim() ? p.sessionId.trim() : fg.sessionId || "";
+          if (!cindy.host || typeof cindy.host.call !== "function") {
+            await replyOk(callId, {
+              sessionId: targetId || null,
+              workingDir: targetId && targetId === fg.sessionId && fg.workingDir ? fg.workingDir : null,
+              title: null,
+              foregroundSession: fg,
+              foregroundSeq: fg.seq
+            }, "Host history unavailable.");
+            return;
+          }
+          if (targetId && targetId === fg.sessionId && fg.workingDir) {
+            await replyOk(callId, {
+              sessionId: fg.sessionId,
+              workingDir: fg.workingDir,
+              title: null,
+              foregroundSession: fg,
+              foregroundSeq: fg.seq
+            }, `Resolved workspace: ${fg.workingDir}`);
+            return;
+          }
+          let cursor;
+          let found = null;
+          for (let pageIdx = 0; pageIdx < 3 && !found; pageIdx++) {
+            const listArgs = { limit: 100 };
+            if (cursor) listArgs.cursor = cursor;
+            const raw = await cindy.host.call("cindy_helper", "list_sessions", listArgs);
+            const data = parseMcpJson(raw);
+            const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+            if (targetId) {
+              found = sessions.find((s) => s.id === targetId || String(s.id).endsWith(`::${targetId}`)) || null;
+            } else {
+              found = sessions.find((s) => s.status === "active" && s.workingDir) || sessions.find((s) => s.workingDir) || null;
+            }
+            if (!data.hasMore || !data.nextCursor) break;
+            cursor = data.nextCursor;
+          }
+          await replyOk(callId, {
+            sessionId: found?.id || targetId || null,
+            workingDir: found?.workingDir || null,
+            title: found?.title || null,
+            foregroundSession: fg,
+            foregroundSeq: fg.seq
+          }, found?.workingDir ? `Resolved workspace: ${found.workingDir}` : "Workspace not found.");
           return;
         }
-        if (p.op === 'chunk') {
-          const data = await callWorker('fs/writeBinaryChunk', { uploadId: p.uploadId, base64: p.base64 });
-          await replyOk(callId, data, 'Chunk received');
+        if (op === "listDocs") {
+          await hydrateSessionStoreFromKv();
+          const sessionId = typeof p.sessionId === "string" && p.sessionId.trim() || typeof args.session_context?.session_id === "string" && args.session_context.session_id.trim() || "";
+          const scopeKey = resolveScopeKey(sessionId, p.workingDir);
+          touchUiHeartbeat(scopeKey);
+          const clientSessionPaths = new Set(
+            Array.isArray(p.sessionPaths) ? p.sessionPaths.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()) : []
+          );
+          const savedSnap = sessionStateStore.get(scopeKey);
+          if (savedSnap) {
+            if (savedSnap.activeDocPath) clientSessionPaths.add(savedSnap.activeDocPath);
+            if (Array.isArray(savedSnap.sessionPaths)) {
+              for (const sp of savedSnap.sessionPaths) {
+                if (typeof sp === "string" && sp.trim()) clientSessionPaths.add(sp.trim());
+              }
+            }
+          }
+          let decodedCorpus = "";
+          if (sessionId && cindy.host && typeof cindy.host.call === "function") {
+            const cachedCorpus = sessionCorpusCache.get(sessionId);
+            const nowMs = Date.now();
+            if (cachedCorpus && !p.forceHistory && !dirtyCorpus.has(sessionId)) {
+              decodedCorpus = cachedCorpus.corpus;
+            } else {
+              try {
+                dirtyCorpus.delete(sessionId);
+                const [rawConv, rawTools] = await Promise.all([
+                  cindy.host.call("cindy_helper", "get_chat_history", {
+                    session_ids: [sessionId],
+                    roles: ["user", "assistant"],
+                    order: "desc",
+                    limit: 80,
+                    include_rewound: false,
+                    include_full_history: false
+                  }),
+                  cindy.host.call("cindy_helper", "get_chat_history", {
+                    session_ids: [sessionId],
+                    roles: ["tool_use"],
+                    order: "desc",
+                    limit: 60,
+                    include_rewound: false,
+                    include_full_history: false
+                  })
+                ]);
+                if (rawConv?.isError || rawTools?.isError) throw new Error("History unavailable");
+                const convParsed = parseMcpJson(rawConv);
+                const toolParsed = parseMcpJson(rawTools);
+                const convMsgs = Array.isArray(convParsed?.messages) ? convParsed.messages : [];
+                const toolMsgs = Array.isArray(toolParsed?.messages) ? toolParsed.messages : [];
+                const rawCorpus = extractMessageCorpusText([...convMsgs, ...toolMsgs]);
+                decodedCorpus = rawCorpus;
+                if (rawCorpus.includes("%")) {
+                  decodedCorpus = rawCorpus.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seg) => {
+                    try {
+                      return decodeURIComponent(seg);
+                    } catch {
+                      return seg;
+                    }
+                  });
+                }
+                sessionCorpusCache.set(sessionId, { corpus: decodedCorpus, fetchedAt: nowMs });
+                if (sessionCorpusCache.size > 20) {
+                  const oldestSid = sessionCorpusCache.keys().next().value;
+                  sessionCorpusCache.delete(oldestSid);
+                }
+                const candidates = extractCandidatePathsFromCorpus(decodedCorpus);
+                if (candidates.length > 0 && p.workingDir) {
+                  const disc = await callWorker("fs/discoverExternal", {
+                    workingDir: p.workingDir,
+                    candidates,
+                    allowBareDirs: false
+                  });
+                  const dSet = getOrCreateSet(autoDirsByScope, scopeKey);
+                  const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+                  for (const d of disc?.dirs || []) dSet.add(d);
+                  for (const f of disc?.files || []) fSet.add(f);
+                }
+              } catch {
+                if (cachedCorpus) decodedCorpus = cachedCorpus.corpus;
+                else {
+                  sessionCorpusCache.set(sessionId, { corpus: "", fetchedAt: nowMs });
+                  if (sessionCorpusCache.size > 20) sessionCorpusCache.delete(sessionCorpusCache.keys().next().value);
+                }
+              }
+            }
+          }
+          const auth = getAuthPayload(sessionId, p.workingDir);
+          const data = await callWorker("fs/listDocs", {
+            workingDir: p.workingDir,
+            maxDepth: p.maxDepth || 4,
+            limit: p.limit || 200,
+            ...auth
+          });
+          let docs = Array.isArray(data.docs) ? data.docs : [];
+          let simEdges = Array.isArray(data.simEdges) ? data.simEdges : [];
+          if (sessionId) {
+            const directHitPaths = /* @__PURE__ */ new Set();
+            const activeWorkspaceFolders = /* @__PURE__ */ new Set();
+            for (const doc of docs) {
+              const isDirect = Boolean(doc.isExternal) || clientSessionPaths.has(doc.path) || decodedCorpus && (hasBoundedMatch(decodedCorpus, doc.path) || !doc.isRepoDoc && doc.name.length >= 4 && hasBoundedMatch(decodedCorpus, doc.name));
+              if (isDirect) {
+                directHitPaths.add(doc.path);
+                if (!doc.isExternal && doc.folder && !doc.isRepoDoc) {
+                  activeWorkspaceFolders.add(doc.folder);
+                }
+              }
+            }
+            docs = docs.filter((doc) => {
+              if (directHitPaths.has(doc.path)) return true;
+              if (!doc.isExternal && !doc.isRepoDoc && doc.folder && activeWorkspaceFolders.has(doc.folder)) {
+                return true;
+              }
+              return false;
+            });
+            const keptPaths = new Set(docs.map((d) => d.path));
+            simEdges = simEdges.filter((e) => e && keptPaths.has(e.a) && keptPaths.has(e.b));
+          }
+          const pickedSet = pickedDirsByScope.get(scopeKey) || /* @__PURE__ */ new Set();
+          const enrichedRoots = (Array.isArray(data.externalRoots) ? data.externalRoots : []).map((r) => ({
+            ...r,
+            source: pickedSet.has(normalizeDirPath(r.path)) ? "manual" : "auto"
+          }));
+          await replyOk(
+            callId,
+            { ...data, docs, simEdges, externalRoots: enrichedRoots },
+            `Found ${docs.length} session documents.`
+          );
           return;
         }
-        if (p.op === 'commit') {
-          const data = await callWorker('fs/writeBinaryCommit', { uploadId: p.uploadId });
+        if (op === "tree") {
+          const data = await callWorker("fs/tree", {
+            workingDir: p.workingDir,
+            query: p.query || "",
+            showHidden: Boolean(p.showHidden),
+            maxDepth: p.maxDepth || 5
+          });
+          await replyOk(callId, data, `Loaded ${data.totalEntries} workspace entries.`);
+          return;
+        }
+        if (op === "open") {
+          await hydrateSessionStoreFromKv();
+          const sid = p.sessionId || args.session_context?.session_id || "";
+          const scopeKey = resolveScopeKey(sid, p.workingDir);
+          touchUiHeartbeat(scopeKey);
+          if (pendingOpenFileRequest && p.path === pendingOpenFileRequest.path) {
+            consumePendingOpenFile(scopeKey, p.path);
+          }
+          const data = await callWorker("fs/open", {
+            workingDir: p.workingDir,
+            path: p.path,
+            sheetName: p.sheetName || null,
+            rowOffset: p.rowOffset || 0,
+            ...getAuthPayload(sid, p.workingDir)
+          }, 6e4);
+          await replyOk(callId, data, `Opened ${data.path}`);
+          return;
+        }
+        if (op === "openLocal") {
+          await hydrateSessionStoreFromKv();
+          const sid = p.sessionId || args.session_context?.session_id || "";
+          const data = await callWorker("fs/openLocal", {
+            workingDir: p.workingDir,
+            path: p.path,
+            mode: p.mode === "reveal" ? "reveal" : "open",
+            ...getAuthPayload(sid, p.workingDir)
+          }, 15e3);
+          await replyOk(
+            callId,
+            data,
+            data.mode === "reveal" ? `Revealed ${data.path} in file manager.` : `Opened ${data.path} with local app.`
+          );
+          return;
+        }
+        if (op === "stat") {
+          await hydrateSessionStoreFromKv();
+          const sid = p.sessionId || args.session_context?.session_id || "";
+          const scopeKey = resolveScopeKey(sid, p.workingDir);
+          touchUiHeartbeat(scopeKey);
+          const pendingOpen = consumePendingOpenFile(scopeKey);
+          const fg = flowEngine.getForegroundSession();
+          const data = await callWorker("fs/stat", {
+            workingDir: p.workingDir,
+            path: p.path,
+            ...getAuthPayload(sid, p.workingDir)
+          }, 1e4);
+          await replyOk(
+            callId,
+            {
+              ...data,
+              ...pendingOpen ? { pendingOpenFile: pendingOpen } : {},
+              foregroundSession: fg,
+              foregroundSeq: fg.seq
+            },
+            `Stat ${data.path}`
+          );
+          return;
+        }
+        if (op === "pollOpenFile") {
+          if (p.foregroundOnly) {
+            const fg2 = flowEngine.getForegroundSession();
+            await replyOk(callId, {
+              foregroundSession: fg2,
+              foregroundSeq: fg2.seq,
+              hasLocalConsumer: activeConsumerSessions.has(fg2.sessionId)
+            }, "Foreground.");
+            return;
+          }
+          await hydrateSessionStoreFromKv();
+          const sid = p.sessionId || args.session_context?.session_id || "";
+          const scopeKey = resolveScopeKey(sid, p.workingDir);
+          touchUiHeartbeat(scopeKey);
+          const pendingOpen = consumePendingOpenFile(scopeKey);
+          const fg = flowEngine.getForegroundSession();
+          await replyOk(
+            callId,
+            { pendingOpenFile: pendingOpen, foregroundSession: fg, foregroundSeq: fg.seq },
+            pendingOpen ? "File open request ready." : "Idle."
+          );
+          return;
+        }
+        if (op === "getSessionState") {
+          await hydrateSessionStoreFromKv();
+          const key = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+          const reqDir = normalizeDirPath(p.workingDir);
+          const stored = key ? sessionStateStore.get(key) || null : null;
+          if (stored && (!reqDir || !stored.workingDir || stored.workingDir === reqDir)) {
+            await replyOk(callId, { found: true, state: stored }, "Loaded saved session state.");
+            return;
+          }
+          await replyOk(callId, { found: false, state: null }, "No saved session state.");
+          return;
+        }
+        if (op === "docxMedia") {
+          await hydrateSessionStoreFromKv();
+          const sid = p.sessionId || args.session_context?.session_id || "";
+          const data = await callWorker("fs/readDocxMediaChunk", {
+            workingDir: p.workingDir,
+            path: p.path,
+            zipPath: p.zipPath,
+            offset: p.offset || 0,
+            length: p.length || 36e4,
+            ...getAuthPayload(sid, p.workingDir)
+          }, 3e4);
+          await replyOk(callId, data, `Read docx media chunk at offset ${data.offset}`);
+          return;
+        }
+        if (op === "readChunk" || op === "chunk") {
+          await hydrateSessionStoreFromKv();
+          const sid = p.sessionId || args.session_context?.session_id || "";
+          const data = await callWorker("fs/readChunk", {
+            workingDir: p.workingDir,
+            path: p.path,
+            offset: p.offset || 0,
+            length: p.length || 36e4,
+            ...getAuthPayload(sid, p.workingDir)
+          }, 3e4);
+          await replyOk(callId, data, `Read chunk at offset ${data.offset}`);
+          return;
+        }
+        if (op === "trajectory") {
+          if (!cindy.host || typeof cindy.host.call !== "function") {
+            throw new Error("Host history capability is unavailable in this Cindy version.");
+          }
+          const queryArgs = {
+            session_ids: [p.sessionId],
+            roles: ["user", "assistant", "thinking", "tool_use", "tool_result", "error"],
+            order: "asc",
+            limit: Math.min(200, Math.max(1, Number(p.limit) || 120))
+          };
+          if (p.cursor) queryArgs.cursor = p.cursor;
+          const raw = await cindy.host.call("cindy_helper", "get_chat_history", queryArgs);
+          const page = parseMcpJson(raw);
+          await replyOk(callId, {
+            messages: Array.isArray(page.messages) ? page.messages : [],
+            hasMore: Boolean(page.hasMore),
+            nextCursor: page.nextCursor || null
+          }, "Loaded trajectory page.");
+          return;
+        }
+        throw new Error(`Unknown read op: ${op}`);
+      }
+      if (tool === "studio_write") {
+        const op = args.op;
+        if (args.session_context?.workdir_is_read_only && /^(?:saveText|saveDocx|patch|undo|importFile)/.test(op)) {
+          await replyErr(callId, "\u5F53\u524D\u4EFB\u52A1\u76EE\u5F55\u4E3A\u53EA\u8BFB\u6A21\u5F0F\uFF0C\u65E0\u6CD5\u5199\u5165\u4FEE\u6539\u3002");
+          return;
+        }
+        const p = args.payload || {};
+        const sid = p.sessionId || args.session_context?.session_id || "";
+        const scopeKey = resolveScopeKey(sid, p.workingDir);
+        if (op === "saveText") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/saveText", {
+            workingDir: p.workingDir,
+            path: p.path,
+            content: p.content,
+            ...getAuthPayload(sid, p.workingDir)
+          });
           await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
           return;
         }
-        throw new Error('Unsupported binary write op');
-      }
-
-      if (op === 'createFile') {
-        const data = await callWorker('fs/createFile', {
-          workingDir: p.workingDir,
-          path: p.path,
-          content: p.content || '',
-        });
-        await replyOk(callId, data, `Created ${data.path}`);
-        return;
-      }
-
-      if (op === 'saveSessionState') {
-        await hydrateSessionStoreFromKv();
-        const key = typeof p.sessionKey === 'string' ? p.sessionKey.trim() : '';
-        if (!key) {
-          await replyOk(callId, { ok: false }, 'Missing sessionKey.');
-          return;
-        }
-        const clean = sanitizeSessionSnapshot({
-          ...(p.state && typeof p.state === 'object' ? p.state : {}),
-          workingDir: p.workingDir || p.state?.workingDir || '',
-          updatedAt: Number.isFinite(Number(p.state?.updatedAt)) ? Number(p.state.updatedAt) : Date.now(),
-        });
-        if (!clean) {
-          await replyOk(callId, { ok: false }, 'Invalid session state.');
-          return;
-        }
-        const prev = sessionStateStore.get(key);
-        if (!prev || clean.updatedAt >= (prev.updatedAt || 0)) {
-          sessionStateStore.set(key, clean);
-          pruneSessionStore();
-          scheduleKvPersist();
-        }
-        await replyOk(callId, { ok: true, updatedAt: clean.updatedAt }, 'Saved session state.');
-        return;
-      }
-
-      throw new Error(`Unknown write op: ${op}`);
-    }
-
-    if (tool === 'studio_ai_edit') {
-      const items = Array.isArray(args.items) ? args.items.filter((it) => it && typeof it.selectedText === 'string' && it.selectedText.length > 0) : [];
-      if (items.length === 0) {
-        await replyErr(callId, '没有需要修改的选中文字');
-        return;
-      }
-      const globalInstruction = typeof args.globalInstruction === 'string' ? args.globalInstruction.trim() : '';
-      const includeSessionContext = Boolean(args.includeSessionContext);
-      const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
-
-      let chatContextBlock = '';
-      if (includeSessionContext && sessionId && cindy.host && typeof cindy.host.call === 'function') {
-        try {
-          const rawHist = await cindy.host.call('cindy_helper', 'get_chat_history', {
-            session_ids: [sessionId],
-            roles: ['user', 'assistant'],
-            order: 'desc',
-            limit: 12,
-            include_rewound: false,
-            include_full_history: false,
+        if (op === "saveDocx") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/saveDocx", {
+            workingDir: p.workingDir,
+            path: p.path,
+            paragraphEdits: p.paragraphEdits || [],
+            tableEdits: p.tableEdits || [],
+            appendParagraphs: p.appendParagraphs || [],
+            ...getAuthPayload(sid, p.workingDir)
           });
-          const hist = parseMcpJson(rawHist);
-          const msgs = Array.isArray(hist?.messages) ? hist.messages.slice().reverse() : [];
-          const snippets = [];
-          let charBudget = 4500;
-          for (const m of msgs) {
-            const roleLabel = m.role === 'user' ? '用户' : '助手';
-            const text = typeof m.content === 'string'
-              ? m.content
-              : Array.isArray(m.content)
-                ? m.content.map((b) => (typeof b === 'string' ? b : b?.text || '')).join('\n')
-                : String(m.text || '');
-            const clean = text.replace(/\s+/g, ' ').trim();
-            if (!clean) continue;
-            const clipped = clean.slice(0, 600);
-            if (charBudget - clipped.length < 0) break;
-            charBudget -= clipped.length;
-            snippets.push(`${roleLabel}：${clipped}`);
+          await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+          return;
+        }
+        if (op === "patchDocx") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/patchDocx", {
+            workingDir: p.workingDir,
+            path: p.path,
+            patches: p.patches || [],
+            ...getAuthPayload(sid, p.workingDir)
+          });
+          await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+          return;
+        }
+        if (op === "undoDocx") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/undoDocx", {
+            workingDir: p.workingDir,
+            path: p.path,
+            ...getAuthPayload(sid, p.workingDir)
+          });
+          await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+          return;
+        }
+        if (op === "patchText") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/patchText", {
+            workingDir: p.workingDir,
+            path: p.path,
+            patches: p.patches || [],
+            ...getAuthPayload(sid, p.workingDir)
+          });
+          await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+          return;
+        }
+        if (op === "patchHtml") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/patchHtml", {
+            workingDir: p.workingDir,
+            path: p.path,
+            patches: p.patches || [],
+            ...getAuthPayload(sid, p.workingDir)
+          });
+          await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : data.message || "HTML patch skipped.");
+          return;
+        }
+        if (op === "patchSrt") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/patchSrt", {
+            workingDir: p.workingDir,
+            path: p.path,
+            patches: p.patches || [],
+            ...getAuthPayload(sid, p.workingDir)
+          });
+          await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : data.message || "SRT patch skipped.");
+          return;
+        }
+        if (op === "undoText") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/undoText", {
+            workingDir: p.workingDir,
+            path: p.path,
+            ...getAuthPayload(sid, p.workingDir)
+          });
+          await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+          return;
+        }
+        if (op === "pickFolder") {
+          await hydrateSessionStoreFromKv();
+          if (!cindy || typeof cindy.pick !== "function") {
+            await replyErr(callId, "\u5F53\u524D Cindy \u7248\u672C\u6682\u4E0D\u652F\u6301\u7CFB\u7EDF\u76EE\u5F55\u9009\u62E9\u5668");
+            return;
           }
-          if (snippets.length > 0) {
-            chatContextBlock = `\n当前对话近期上下文（仅用于保持术语、语气和背景一致，绝对不要把对话内容直接照搬进替换结果）：\n${snippets.join('\n')}`;
+          const picked = await cindy.pick({
+            mode: "directory",
+            title: "\u9009\u62E9\u5F53\u524D\u5BF9\u8BDD\u8981\u5173\u8054\u7684\u6587\u6863\u6587\u4EF6\u5939",
+            callId
+          });
+          if (!picked || !picked.ok || !picked.path) {
+            await replyOk(callId, { ok: false, cancelled: true }, "Cancelled folder picker.");
+            return;
           }
+          const normPath = normalizeDirPath(picked.path);
+          const set = getOrCreateSet(pickedDirsByScope, scopeKey);
+          set.add(normPath);
+          const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
+          dismissed.delete(normPath);
+          scheduleKvPersist();
+          await replyOk(
+            callId,
+            { ok: true, path: normPath, name: picked.name || normPath },
+            `Added folder: ${picked.name || normPath}`
+          );
+          return;
+        }
+        if (op === "removeFolder") {
+          await hydrateSessionStoreFromKv();
+          const targetDir = normalizeDirPath(p.folderPath || "");
+          if (targetDir) {
+            pickedDirsByScope.get(scopeKey)?.delete(targetDir);
+            autoDirsByScope.get(scopeKey)?.delete(targetDir);
+            getOrCreateSet(dismissedDirsByScope, scopeKey).add(targetDir);
+            scheduleKvPersist();
+          }
+          await replyOk(callId, { ok: true, removed: targetDir }, "Removed folder.");
+          return;
+        }
+        if (op === "registerExternal") {
+          await hydrateSessionStoreFromKv();
+          const rawPaths = Array.isArray(p.paths) ? p.paths : p.path ? [p.path] : [];
+          const disc = await callWorker("fs/discoverExternal", {
+            workingDir: p.workingDir,
+            candidates: rawPaths,
+            allowBareDirs: !p.fileOnly
+          });
+          const pSet = getOrCreateSet(pickedDirsByScope, scopeKey);
+          const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+          const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
+          for (const d of p.fileOnly ? [] : disc?.dirs || []) {
+            pSet.add(d);
+            dismissed.delete(d);
+          }
+          for (const f of disc?.files || []) fSet.add(f);
+          if (!p.fileOnly && disc?.dirs?.length) scheduleKvPersist();
+          await replyOk(callId, { ok: true, dirs: p.fileOnly ? [] : disc?.dirs || [], files: disc?.files || [] }, "Registered external paths.");
+          return;
+        }
+        if (op === "importFile") {
+          await hydrateSessionStoreFromKv();
+          const data = await callWorker("fs/importFile", {
+            workingDir: p.workingDir,
+            fileName: p.fileName,
+            base64: p.base64,
+            lastModified: Number(p.lastModified) || 0,
+            targetDir: p.targetDir || "",
+            targetSubdir: p.targetSubdir || "",
+            ...getAuthPayload(sid, p.workingDir)
+          }, 3e4);
+          if (data?.boundOriginal && data.isExternal && data.dir) {
+            const pSet = getOrCreateSet(pickedDirsByScope, scopeKey);
+            const fSet = getOrCreateSet(autoFilesByScope, scopeKey);
+            const dismissed = getOrCreateSet(dismissedDirsByScope, scopeKey);
+            pSet.add(data.dir);
+            dismissed.delete(data.dir);
+            if (data.path) fSet.add(data.path);
+            scheduleKvPersist();
+          }
+          await replyOk(
+            callId,
+            data,
+            data?.boundOriginal ? `Bound original ${data.path}` : `Imported ${data.path}`
+          );
+          return;
+        }
+        if (op === "saveXlsx") {
+          const data = await callWorker("fs/saveXlsx", {
+            workingDir: p.workingDir,
+            path: p.path,
+            sheetName: p.sheetName,
+            edits: p.edits || [],
+            appendRows: p.appendRows || 0
+          });
+          await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+          return;
+        }
+        if (op === "savePptx") {
+          const data = await callWorker("fs/savePptx", {
+            workingDir: p.workingDir,
+            path: p.path,
+            slidePath: p.slidePath,
+            shapeEdits: p.shapeEdits || [],
+            notesPath: p.notesPath ?? null,
+            notesText: p.notesText ?? null
+          });
+          await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+          return;
+        }
+        if (op === "writeBinary") {
+          if (p.op === "begin") {
+            const data = await callWorker("fs/writeBinaryBegin", { workingDir: p.workingDir, path: p.path });
+            await replyOk(callId, data, "Upload started");
+            return;
+          }
+          if (p.op === "chunk") {
+            const data = await callWorker("fs/writeBinaryChunk", { uploadId: p.uploadId, base64: p.base64 });
+            await replyOk(callId, data, "Chunk received");
+            return;
+          }
+          if (p.op === "commit") {
+            const data = await callWorker("fs/writeBinaryCommit", { uploadId: p.uploadId });
+            await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+            return;
+          }
+          throw new Error("Unsupported binary write op");
+        }
+        if (op === "createFile") {
+          const data = await callWorker("fs/createFile", {
+            workingDir: p.workingDir,
+            path: p.path,
+            content: p.content || ""
+          });
+          await replyOk(callId, data, `Created ${data.path}`);
+          return;
+        }
+        if (op === "saveSessionState") {
+          await hydrateSessionStoreFromKv();
+          const key = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+          if (!key) {
+            await replyOk(callId, { ok: false }, "Missing sessionKey.");
+            return;
+          }
+          const clean = sanitizeSessionSnapshot({
+            ...p.state && typeof p.state === "object" ? p.state : {},
+            workingDir: p.workingDir || p.state?.workingDir || "",
+            updatedAt: Number.isFinite(Number(p.state?.updatedAt)) ? Number(p.state.updatedAt) : Date.now()
+          });
+          if (!clean) {
+            await replyOk(callId, { ok: false }, "Invalid session state.");
+            return;
+          }
+          const prev = sessionStateStore.get(key);
+          if (!prev || clean.updatedAt >= (prev.updatedAt || 0)) {
+            sessionStateStore.set(key, clean);
+            pruneSessionStore();
+            scheduleKvPersist();
+          }
+          await replyOk(callId, { ok: true, updatedAt: clean.updatedAt }, "Saved session state.");
+          return;
+        }
+        throw new Error(`Unknown write op: ${op}`);
+      }
+      if (tool === "studio_ai_edit") {
+        const items = Array.isArray(args.items) ? args.items.filter((it) => it && typeof it.selectedText === "string" && it.selectedText.length > 0) : [];
+        if (items.length === 0) {
+          await replyErr(callId, "\u6CA1\u6709\u9700\u8981\u4FEE\u6539\u7684\u9009\u4E2D\u6587\u5B57");
+          return;
+        }
+        const globalInstruction = typeof args.globalInstruction === "string" ? args.globalInstruction.trim() : "";
+        const includeSessionContext = Boolean(args.includeSessionContext);
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
+        let chatContextBlock = "";
+        if (includeSessionContext && sessionId && cindy.host && typeof cindy.host.call === "function") {
+          try {
+            const rawHist = await cindy.host.call("cindy_helper", "get_chat_history", {
+              session_ids: [sessionId],
+              roles: ["user", "assistant"],
+              order: "desc",
+              limit: 12,
+              include_rewound: false,
+              include_full_history: false
+            });
+            const hist = parseMcpJson(rawHist);
+            const msgs = Array.isArray(hist?.messages) ? hist.messages.slice().reverse() : [];
+            const snippets = [];
+            let charBudget = 4500;
+            for (const m of msgs) {
+              const roleLabel = m.role === "user" ? "\u7528\u6237" : "\u52A9\u624B";
+              const text = typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((b) => typeof b === "string" ? b : b?.text || "").join("\n") : String(m.text || "");
+              const clean = text.replace(/\s+/g, " ").trim();
+              if (!clean) continue;
+              const clipped = clean.slice(0, 600);
+              if (charBudget - clipped.length < 0) break;
+              charBudget -= clipped.length;
+              snippets.push(`${roleLabel}\uFF1A${clipped}`);
+            }
+            if (snippets.length > 0) {
+              chatContextBlock = `
+\u5F53\u524D\u5BF9\u8BDD\u8FD1\u671F\u4E0A\u4E0B\u6587\uFF08\u4EC5\u7528\u4E8E\u4FDD\u6301\u672F\u8BED\u3001\u8BED\u6C14\u548C\u80CC\u666F\u4E00\u81F4\uFF0C\u7EDD\u5BF9\u4E0D\u8981\u628A\u5BF9\u8BDD\u5185\u5BB9\u76F4\u63A5\u7167\u642C\u8FDB\u66FF\u6362\u7ED3\u679C\uFF09\uFF1A
+${snippets.join("\n")}`;
+            }
+          } catch {
+          }
+        }
+        const payloadForPrompt = items.map((it) => ({
+          id: String(it.id),
+          selectedText: it.selectedText,
+          context: typeof it.context === "string" ? it.context.slice(0, 600) : "",
+          instruction: typeof it.instruction === "string" && it.instruction.trim() ? it.instruction.trim() : "\u6DA6\u8272\u4FEE\u6539\uFF0C\u4F7F\u8868\u8FBE\u66F4\u81EA\u7136\u51C6\u786E"
+        }));
+        const prompt = [
+          "\u4F60\u662F\u4E00\u4E2A\u7CBE\u51C6\u7684\u6587\u6863\u5C40\u90E8\u6821\u5BF9\u4E0E\u6DA6\u8272\u52A9\u624B\u3002\u8BF7\u4EC5\u9488\u5BF9\u6BCF\u4E00\u9879\u7684 selectedText \u751F\u6210\u5C40\u90E8\u66FF\u6362\u6587\u672C\uFF0C\u7EDD\u5BF9\u4E0D\u8981\u91CD\u5199\u6574\u6BB5\u6216\u590D\u8FF0\u4E0A\u4E0B\u6587\u3002",
+          "\u4E25\u683C\u9075\u5B88\u4EE5\u4E0B\u89C4\u5219\uFF1A",
+          "1. replacement \u53EA\u80FD\u5305\u542B\u66FF\u6362 selectedText \u7684\u5185\u5BB9\uFF0C\u4E0D\u80FD\u5305\u542B context \u4E2D\u4F4D\u4E8E selectedText \u524D\u540E\u7684\u672A\u9009\u4E2D\u6587\u5B57\u3002",
+          "2. \u66FF\u6362\u540E\u76F4\u63A5\u62FC\u56DE context \u65F6\uFF0C\u8BED\u6CD5\u3001\u6807\u70B9\u3001\u8BED\u6C14\u548C\u7A7A\u683C\u5E94\u81EA\u7136\u8854\u63A5\u3002",
+          "3. \u53EA\u8FD4\u56DE\u5408\u6CD5 JSON\uFF0C\u4E0D\u8981\u9644\u5E26\u4EFB\u4F55\u89E3\u91CA\u6216\u591A\u4F59\u6587\u5B57\uFF0C\u683C\u5F0F\u4E25\u683C\u4E3A\uFF1A",
+          '{"edits":[{"id":"\u539Fid","replacement":"\u66FF\u6362\u540E\u7684\u5C40\u90E8\u6587\u672C"}]}',
+          chatContextBlock,
+          globalInstruction ? `
+\u6574\u4F53\u8865\u5145\u8981\u6C42\uFF1A${globalInstruction}` : "",
+          `
+\u5F85\u5C40\u90E8\u4FEE\u6539\u6761\u76EE\uFF08JSON\uFF09\uFF1A
+${JSON.stringify(payloadForPrompt, null, 2)}`
+        ].filter(Boolean).join("\n");
+        const aiRes = await cindy.send({
+          type: "cindy-request",
+          kind: "oneshot_text",
+          prompt,
+          expectJson: true,
+          callId
+        });
+        if (!aiRes || !aiRes.ok) {
+          const code = aiRes?.errorCode || "";
+          if (code === "NO_CANDIDATE") {
+            await replyErr(callId, "\u5F53\u524D\u672A\u914D\u7F6E Cindy \u5FEB\u901F\u6587\u672C\u901A\u9053\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u91CC\u542F\u7528\u5FEB\u901F\u6A21\u578B\uFF0C\u6216\u70B9\u300C\u586B\u5165\u4E3B\u5BF9\u8BDD\u300D\u624B\u52A8\u53D1\u9001\u3002");
+            return;
+          }
+          if (code === "CANCELLED") {
+            await replyErr(callId, "\u5DF2\u53D6\u6D88\u672C\u6B21 AI \u4FEE\u6539");
+            return;
+          }
+          await replyErr(callId, aiRes?.message || "AI \u5C40\u90E8\u4FEE\u6539\u6682\u65F6\u4E0D\u53EF\u7528\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5");
+          return;
+        }
+        let rawText = String(aiRes.text || "").trim();
+        rawText = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+        let parsed;
+        try {
+          parsed = JSON.parse(rawText);
         } catch {
-          // Non-fatal: continue without chat history if unavailable
+          const m = rawText.match(/\{[\s\S]*\}/);
+          if (!m) {
+            await replyErr(callId, "AI \u8FD4\u56DE\u683C\u5F0F\u5F02\u5E38\uFF0C\u8BF7\u91CD\u8BD5");
+            return;
+          }
+          parsed = JSON.parse(m[0]);
         }
-      }
-
-      const payloadForPrompt = items.map((it) => ({
-        id: String(it.id),
-        selectedText: it.selectedText,
-        context: typeof it.context === 'string' ? it.context.slice(0, 600) : '',
-        instruction: (typeof it.instruction === 'string' && it.instruction.trim()) ? it.instruction.trim() : '润色修改，使表达更自然准确',
-      }));
-
-      const prompt = [
-        '你是一个精准的文档局部校对与润色助手。请仅针对每一项的 selectedText 生成局部替换文本，绝对不要重写整段或复述上下文。',
-        '严格遵守以下规则：',
-        '1. replacement 只能包含替换 selectedText 的内容，不能包含 context 中位于 selectedText 前后的未选中文字。',
-        '2. 替换后直接拼回 context 时，语法、标点、语气和空格应自然衔接。',
-        '3. 只返回合法 JSON，不要附带任何解释或多余文字，格式严格为：',
-        '{"edits":[{"id":"原id","replacement":"替换后的局部文本"}]}',
-        chatContextBlock,
-        globalInstruction ? `\n整体补充要求：${globalInstruction}` : '',
-        `\n待局部修改条目（JSON）：\n${JSON.stringify(payloadForPrompt, null, 2)}`,
-      ].filter(Boolean).join('\n');
-
-      const aiRes = await cindy.send({
-        type: 'cindy-request',
-        kind: 'oneshot_text',
-        prompt,
-        expectJson: true,
-        callId,
-      });
-
-      if (!aiRes || !aiRes.ok) {
-        const code = aiRes?.errorCode || '';
-        if (code === 'NO_CANDIDATE') {
-          await replyErr(callId, '当前未配置 Cindy 快速文本通道，请在设置里启用快速模型，或点「填入主对话」手动发送。');
-          return;
+        const rawEdits = Array.isArray(parsed?.edits) ? parsed.edits : [];
+        const editMap = /* @__PURE__ */ new Map();
+        for (const e of rawEdits) {
+          if (e && e.id !== void 0 && typeof e.replacement === "string") {
+            editMap.set(String(e.id), e.replacement);
+          }
         }
-        if (code === 'CANCELLED') {
-          await replyErr(callId, '已取消本次 AI 修改');
-          return;
-        }
-        await replyErr(callId, aiRes?.message || 'AI 局部修改暂时不可用，请稍后重试');
-        return;
-      }
-
-      let rawText = String(aiRes.text || '').trim();
-      rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-      let parsed;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        const m = rawText.match(/\{[\s\S]*\}/);
-        if (!m) {
-          await replyErr(callId, 'AI 返回格式异常，请重试');
-          return;
-        }
-        parsed = JSON.parse(m[0]);
-      }
-
-      const rawEdits = Array.isArray(parsed?.edits) ? parsed.edits : [];
-      const editMap = new Map();
-      for (const e of rawEdits) {
-        if (e && e.id !== undefined && typeof e.replacement === 'string') {
-          editMap.set(String(e.id), e.replacement);
-        }
-      }
-      const edits = items
-        .filter((it) => editMap.has(String(it.id)))
-        .map((it) => ({
+        const edits = items.filter((it) => editMap.has(String(it.id))).map((it) => ({
           id: String(it.id),
           original: it.selectedText,
-          replacement: editMap.get(String(it.id)),
+          replacement: editMap.get(String(it.id))
         }));
-
-      if (edits.length === 0) {
-        await replyErr(callId, '未解析到有效的局部修改结果，请重试');
+        if (edits.length === 0) {
+          await replyErr(callId, "\u672A\u89E3\u6790\u5230\u6709\u6548\u7684\u5C40\u90E8\u4FEE\u6539\u7ED3\u679C\uFF0C\u8BF7\u91CD\u8BD5");
+          return;
+        }
+        await replyOk(
+          callId,
+          { edits, model: aiRes.model || null, usedChatContext: Boolean(chatContextBlock) },
+          `Generated ${edits.length} inline edit(s).`
+        );
         return;
       }
-
-      await replyOk(
-        callId,
-        { edits, model: aiRes.model || null, usedChatContext: Boolean(chatContextBlock) },
-        `Generated ${edits.length} inline edit(s).`
-      );
-      return;
-    }
-
-    await replyErr(callId, `Unknown tool: ${tool}`);
-  } catch (err) {
-    await replyErr(callId, err instanceof Error ? err.message : String(err));
-  }
-});
-
-let titlebarConsumerRevision = 0;
-
-function syncTitlebarVisibility(consumers) {
-  if (!Array.isArray(consumers)) return;
-  activeConsumerSessions.clear();
-  for (const c of consumers) {
-    if (c?.id !== 'titlebar-editor') continue;
-    const rawSid = typeof c.sessionId === 'string'
-      ? c.sessionId
-      : (typeof c.session_id === 'string' ? c.session_id : null);
-    const hasSession = Boolean(rawSid && rawSid.trim().length > 0);
-    if (hasSession) activeConsumerSessions.add(rawSid.trim());
-    if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') continue;
-    const target = {
-      sessionId: hasSession ? rawSid : null,
-      ...(c.clientId ? { clientId: String(c.clientId) } : {}),
-    };
-    void cindy.ui.updateContribution(
-      'titlebar-editor',
-      () => ({ visible: hasSession }),
-      target
-    ).catch(() => {});
-  }
-}
-
-async function handleFileOpenerEvent(msg) {
-  const requestId = typeof msg?.requestId === 'string' ? msg.requestId : '';
-  const targetPath = typeof msg?.data?.path === 'string' ? msg.data.path.trim() : '';
-  const deadline = Number.isFinite(Number(msg?.deadline)) ? Number(msg.deadline) : (Date.now() + 14_000);
-  const sendResult = async (ok) => {
-    if (!requestId) return;
-    try {
-      await cindy.send({ type: 'file-open-result', requestId, ok: Boolean(ok) });
-    } catch {}
-  };
-
-  if (!requestId || !targetPath) {
-    await sendResult(false);
-    return;
-  }
-
-  // Never log or send targetPath over network; validate locally and hand off to Edit Mode only.
-  try {
-    await hydrateSessionStoreFromKv();
-    const checkTimeout = Math.max(1500, Math.min(4000, deadline - Date.now() - 1200));
-    if (checkTimeout <= 400) {
-      await sendResult(false);
-      return;
-    }
-    const checked = await callWorker('fs/checkFileOpenerTarget', { path: targetPath }, checkTimeout);
-    if (!checked?.ok || !checked.path) {
-      await sendResult(false);
-      return;
-    }
-
-    // Authorize target file for active sessions so Edit Mode can open it immediately.
-    const scopes = new Set();
-    if (lastActiveUiScopeKey) scopes.add(lastActiveUiScopeKey);
-    for (const sid of activeConsumerSessions) {
-      const sk = resolveScopeKey(sid, '');
-      if (sk) scopes.add(sk);
-    }
-    if (scopes.size === 0) scopes.add('__global__');
-    for (const sk of scopes) {
-      getOrCreateSet(autoFilesByScope, sk).add(checked.path);
-    }
-
-    // Only claim ok:true when an active Edit Mode sidebar view actually accepts and opens the file
-    // before the deadline; otherwise reply ok:false promptly so Cindy falls back to the OS default app.
-    if (!hasActiveUiClient()) {
-      await sendResult(false);
-      return;
-    }
-
-    const waitMs = Math.max(400, Math.min(3500, deadline - Date.now() - 800));
-    const opened = await new Promise((resolve) => {
-      if (pendingOpenFileRequest) {
-        try { pendingOpenFileRequest.resolve(false); } catch {}
-      }
-      const reqId = `open-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const timer = setTimeout(() => {
-        if (pendingOpenFileRequest && pendingOpenFileRequest.id === reqId) {
-          pendingOpenFileRequest = null;
+      if (tool === "flow_snapshot" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
+        let res;
+        if (tool === "flow_snapshot") res = await flowEngine.handleFlowSnapshot(args);
+        else if (tool === "flow_worker_detail") res = await flowEngine.handleFlowWorkerDetail(args);
+        else if (tool === "flow_open_session") res = await flowEngine.handleFlowOpenSession(args);
+        else if (tool === "flow_node_feed") res = await flowEngine.handleFlowNodeFeed(args);
+        else if (tool === "flow_sessions") res = await flowEngine.handleFlowSessions(args);
+        else if (tool === "flow_team_options") res = await flowEngine.handleFlowTeamOptions(args);
+        else if (tool === "flow_save_presets") res = await flowEngine.handleFlowSavePresets(args);
+        else if (tool === "flow_launch_team") res = await flowEngine.handleFlowLaunchTeam(args);
+        else res = await flowEngine.handleFlowPickModel(args);
+        if (!res?.ok) {
+          await replyErr(callId, res?.message || `Workflow tool ${tool} failed.`);
+          return;
         }
-        resolve(false);
-      }, waitMs);
-      pendingOpenFileRequest = {
-        id: reqId,
-        path: checked.path,
-        createdAt: Date.now(),
-        resolve: (accepted) => {
-          clearTimeout(timer);
-          resolve(Boolean(accepted));
-        },
-      };
-    });
-
-    await sendResult(opened);
-  } catch {
-    await sendResult(false);
-  }
-}
-
-cindy.onHostMessage((msg) => {
-  if (msg?.type === 'ui-consumers' && Array.isArray(msg.consumers)) {
-    titlebarConsumerRevision++;
-    syncTitlebarVisibility(msg.consumers);
-    return;
-  }
-  if (msg?.type === 'event' && msg?.name === 'open-file') {
-    void handleFileOpenerEvent(msg);
-  }
-});
-
-if (typeof cindy.ping === 'function') {
-  const rev = titlebarConsumerRevision;
-  void cindy.ping().then((res) => {
-    if (rev === titlebarConsumerRevision && res && Array.isArray(res.nativeUiConsumers)) {
-      syncTitlebarVisibility(res.nativeUiConsumers);
+        await replyOk(callId, res.payload || {}, "OK");
+        return;
+      }
+      await replyErr(callId, `Unknown tool: ${tool}`);
+    } catch (err) {
+      await replyErr(callId, err instanceof Error ? err.message : String(err));
     }
-  }).catch(() => {});
-}
+  });
+  var titlebarConsumerRevision = 0;
+  function syncTitlebarVisibility(consumers) {
+    if (!Array.isArray(consumers)) return;
+    const previous = new Set(activeConsumerSessions);
+    activeConsumerSessions.clear();
+    for (const c of consumers) {
+      if (c?.id !== "titlebar-editor") continue;
+      const sid = [c.sessionId, c.session_id, c.companionSessionId, c.taskId].find((value) => typeof value === "string" && value.trim())?.trim() || "";
+      if (!c.deviceId && sid) activeConsumerSessions.add(sid);
+      if (typeof cindy.ui?.updateContribution === "function") {
+        void cindy.ui.updateContribution("titlebar-editor", () => ({ visible: !!sid }), c).catch(() => {
+        });
+      }
+    }
+    const local = [...activeConsumerSessions];
+    const added = local.filter((sid) => !previous.has(sid));
+    const next = local.length === 1 ? local[0] : added.length === 1 ? added[0] : "";
+    if (next && next !== flowEngine.getForegroundSession().sessionId) {
+      flowEngine.updateForegroundSession(next, "");
+    }
+  }
+  async function handleFileOpenerEvent(msg) {
+    const requestId = typeof msg?.requestId === "string" ? msg.requestId : "";
+    const targetPath = typeof msg?.data?.path === "string" ? msg.data.path.trim() : "";
+    const deadline = Number.isFinite(Number(msg?.deadline)) ? Number(msg.deadline) : Date.now() + 14e3;
+    const sendResult = async (ok) => {
+      if (!requestId) return;
+      try {
+        await cindy.send({ type: "file-open-result", requestId, ok: Boolean(ok) });
+      } catch {
+      }
+    };
+    if (!requestId || !targetPath) {
+      await sendResult(false);
+      return;
+    }
+    try {
+      await hydrateSessionStoreFromKv();
+      const checkTimeout = Math.max(1500, Math.min(4e3, deadline - Date.now() - 1200));
+      if (checkTimeout <= 400) {
+        await sendResult(false);
+        return;
+      }
+      const checked = await callWorker("fs/checkFileOpenerTarget", { path: targetPath }, checkTimeout);
+      if (!checked?.ok || !checked.path) {
+        await sendResult(false);
+        return;
+      }
+      const scopes = /* @__PURE__ */ new Set();
+      if (lastActiveUiScopeKey) scopes.add(lastActiveUiScopeKey);
+      for (const sid of activeConsumerSessions) {
+        const sk = resolveScopeKey(sid, "");
+        if (sk) scopes.add(sk);
+      }
+      if (scopes.size === 0) scopes.add("__global__");
+      for (const sk of scopes) {
+        getOrCreateSet(autoFilesByScope, sk).add(checked.path);
+      }
+      if (!hasActiveUiClient()) {
+        await sendResult(false);
+        return;
+      }
+      const waitMs = Math.max(400, Math.min(3500, deadline - Date.now() - 800));
+      const opened = await new Promise((resolve) => {
+        if (pendingOpenFileRequest) {
+          try {
+            pendingOpenFileRequest.resolve(false);
+          } catch {
+          }
+        }
+        const reqId = `open-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const timer = setTimeout(() => {
+          if (pendingOpenFileRequest && pendingOpenFileRequest.id === reqId) {
+            pendingOpenFileRequest = null;
+          }
+          resolve(false);
+        }, waitMs);
+        pendingOpenFileRequest = {
+          id: reqId,
+          path: checked.path,
+          createdAt: Date.now(),
+          resolve: (accepted) => {
+            clearTimeout(timer);
+            resolve(Boolean(accepted));
+          }
+        };
+      });
+      await sendResult(opened);
+    } catch {
+      await sendResult(false);
+    }
+  }
+  cindy.onHostMessage((msg) => {
+    if (msg?.type === "ui-consumers" && Array.isArray(msg.consumers)) {
+      titlebarConsumerRevision++;
+      syncTitlebarVisibility(msg.consumers);
+      return;
+    }
+    if (msg?.type === "event" && msg?.name === "open-file") {
+      void handleFileOpenerEvent(msg);
+      return;
+    }
+    if (msg?.type === "event" && (msg.name === "did-session-switched" || msg.name === "did-session-updated" || msg.name === "did-session-archived" || msg.name === "did-tool-execution" || msg.name === "did-task-state-changed" || msg.name === "did-message-created")) {
+      if (msg.dropped) sessionCorpusCache.clear();
+      if (msg.name === "did-message-created" || msg.name === "did-tool-execution") {
+        const sid = msg.data?.sessionId || msg.data?.session_id;
+        if (sid) dirtyCorpus.add(sid);
+        if (dirtyCorpus.size > 128) dirtyCorpus.delete(dirtyCorpus.values().next().value);
+      }
+      flowEngine.handleHostEvent(msg);
+    }
+  });
+  if (typeof cindy.ping === "function") {
+    const rev = titlebarConsumerRevision;
+    void cindy.ping().then((res) => {
+      if (rev === titlebarConsumerRevision && res && Array.isArray(res.nativeUiConsumers)) {
+        syncTitlebarVisibility(res.nativeUiConsumers);
+      }
+    }).catch(() => {
+    });
+  }
+})();

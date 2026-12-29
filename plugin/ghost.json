@@ -1,14 +1,14 @@
 {
   "schemaVersion": 3,
-  "minCindyVersion": "0.1.157",
+  "minCindyVersion": "0.1.168",
   "id": "sidecar-studio",
   "name": "Edit Mode",
-  "description": "Clean native right-sidebar document editor for Word (.docx), Markdown (.md), TXT/SRT subtitles, HTML previews, and read-only PDF review with silent surgical AI edits and batch-stash revisions.",
-  "whenToUse": "Open Edit Mode in the right sidebar to read, format, edit Word, Markdown, TXT, SRT subtitles, HTML pages, or review PDFs with text selection, apply silent surgical AI edits, or batch-stash revisions.",
-  "version": "2.8.0",
+  "description": "Unified right-sidebar studio combining a vertical live workflow pipeline canvas (with flowing pipes, rework loops, and in-panel team launch) with multi-format document editing for Word (.docx), Markdown (.md), TXT/SRT subtitles, HTML previews, and read-only PDF review.",
+  "whenToUse": "Open Edit Mode in the right sidebar to monitor live multi-agent workflow stages or read, format, edit Word, Markdown, TXT, SRT subtitles, HTML pages, review PDFs with text selection, apply silent surgical AI edits, or batch-stash revisions.",
+  "version": "3.9.2",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "v2.8.0：新增 TXT/SRT 字幕剧本视图（锁定序号与时间码、超20字轻提示、一键复制纯台词与口播时长估算）、HTML 单页沙箱预览与安全文本节点划词改字、PDF 懒加载分片渲染与透明文字层划词审阅及提取存为 .md 草稿，以及 .docx/.md/.txt/.srt 的 Cindy fileOpener 接管。",
+  "releaseNotes": "本次从 v2.8.0 升级至 v3.9.2，将右侧边栏升级为「工作流 + 文档」全局常驻工作台：\n1. 新增右侧全局常驻工作台：单入口合体「工作流」与「文档」，切换任务或伙伴对话时自动跟随同步，不关闭面板。\n2. 新增竖向实时多智能体工作流画布：支持流光管道与返修回环展示、按状态分组、全状态常显「第 N 轮」、解锁拖拽换序、已收尾记录抽屉，以及画布内添加成员与一键套用团队模板。\n3. 支持双击任意节点原地弹出实时对话进展窗并加载更早对话，无需跳离主会话；保留单击详情抽屉与关联文档直达。\n4. 接入桌面端原生直达会话能力，已归档或常驻协同成员自动在弹窗内兜底查看，并准确识别子工单的上级主控方向（无下游派单的工单自动归入所属主会话并标出当前位置）。\n5. 升级「瓷白翡翠」品牌图标。\n升级提示：从 v2.8.0 升级至本版本时，Cindy 会请求一次权限确认，用于开启工作流状态监听、任务协作与查看/打开关联任务。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -24,10 +24,16 @@
     "en": "locales/en.json",
     "zh-CN": "locales/zh-CN.json"
   },
+  "subscribe": {
+    "topics": ["session", "tool-execution", "task-state", "message"]
+  },
   "cindy": {
     "text": ["oneshot"]
   },
   "agent": {
+    "observe": true,
+    "tasks": true,
+    "targets": true,
     "hostTools": ["history"]
   },
   "node": {
@@ -147,6 +153,137 @@
         "required": ["path", "patches"],
         "additionalProperties": false
       }
+    },
+    {
+      "name": "flow_snapshot",
+      "description": "App-only live Orca & subagent workflow snapshot for the right-sidebar pipeline canvas.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string", "maxLength": 256 },
+          "workingDir": { "type": "string", "maxLength": 1024 },
+          "knownRevision": { "type": "integer" },
+          "knownForegroundSeq": { "type": "integer" },
+          "forceRefresh": { "type": "boolean" },
+          "locale": { "type": "string", "maxLength": 24 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_worker_detail",
+      "description": "App-only detailed status, human summary, related document path, and raw logs for a selected workflow node.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string", "maxLength": 256 },
+          "workingDir": { "type": "string", "maxLength": 1024 },
+          "locale": { "type": "string", "maxLength": 24 }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_open_session",
+      "description": "App-only desktop navigation with an explicit receipt or a conversation fallback.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string", "maxLength": 260 },
+          "deviceId": { "type": "string", "maxLength": 128 },
+          "kind": { "type": "string", "maxLength": 32 },
+          "archived": { "type": "boolean" },
+          "leadSessionId": { "type": "string", "maxLength": 260 },
+          "sessionUrl": { "type": "string", "maxLength": 1024 },
+          "locale": { "type": "string", "maxLength": 24 }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_node_feed",
+      "description": "App-only live conversation progress feed for the in-panel node progress modal.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string", "maxLength": 256 },
+          "workingDir": { "type": "string", "maxLength": 1024 },
+          "locale": { "type": "string", "maxLength": 24 },
+          "limit": { "type": "integer", "minimum": 5, "maximum": 40 },
+          "cursor": { "type": "string", "maxLength": 4096 },
+          "knownFeedRevision": { "type": "integer", "minimum": -1 },
+          "force": { "type": "boolean" }
+        },
+        "required": ["sessionId"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_sessions",
+      "description": "App-only list of top-level root collaborative sessions across local and authorized online devices.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": { "type": "integer", "minimum": 5, "maximum": 80 },
+          "sessionId": { "type": "string", "maxLength": 256 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_team_options",
+      "description": "App-only load saved team templates, personal role library, and host launch capabilities.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string", "maxLength": 256 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_save_presets",
+      "description": "App-only save or update team templates and personal roles.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "presets": { "type": "array", "items": { "type": "object" } },
+          "saveRole": { "type": "object" },
+          "removeRoleId": { "type": "string", "maxLength": 80 },
+          "resetDefault": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_launch_team",
+      "description": "App-only launch or append workflow members into the current or a new Cindy session.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "requestKey": { "type": "string", "maxLength": 110 },
+          "sourceSessionId": { "type": "string", "maxLength": 256 },
+          "presetName": { "type": "string", "maxLength": 80 },
+          "taskPrompt": { "type": "string", "maxLength": 8000 },
+          "roles": { "type": "array", "items": { "type": "object" } }
+        },
+        "required": ["roles"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_pick_model",
+      "description": "App-only open Cindy native model picker for configuring a workflow role route.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "initial": { "type": "object" },
+          "allowRemote": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
     }
   ],
   "mcpApps": {
@@ -165,32 +302,41 @@
         "patch_document": { "visibility": ["model"] },
         "studio_read": { "visibility": ["app"] },
         "studio_write": { "visibility": ["app"] },
-        "studio_ai_edit": { "visibility": ["app"] }
+        "studio_ai_edit": { "visibility": ["app"] },
+        "flow_snapshot": { "visibility": ["app"] },
+        "flow_worker_detail": { "visibility": ["app"] },
+        "flow_open_session": { "visibility": ["app"] },
+        "flow_node_feed": { "visibility": ["app"] },
+        "flow_sessions": { "visibility": ["app"] },
+        "flow_team_options": { "visibility": ["app"] },
+        "flow_save_presets": { "visibility": ["app"] },
+        "flow_launch_team": { "visibility": ["app"] },
+        "flow_pick_model": { "visibility": ["app"] }
       }
     },
     "host": {
       "views": [
         {
           "id": "studio",
-          "title": "文档工作台",
+          "title": "工作台",
           "resourceUri": "ui://sidecar-studio/v1",
-          "scope": "task"
+          "scope": "global"
         }
       ],
       "contributions": [
         {
           "id": "titlebar-editor",
-          "title": "打开文档",
+          "title": "工作流与文档",
           "position": "window.titlebar",
           "view": "studio",
-          "icon": "chart-column",
+          "icon": "workflow",
           "visible": false
         }
       ],
       "commands": [
         {
           "id": "open-studio",
-          "title": "打开文档",
+          "title": "打开工作流与文档",
           "view": "studio",
           "shortcut": "Mod+Alt+Shift+E"
         }

@@ -1,10 +1,10 @@
 {
   "name": "Edit Mode",
-  "description": "Clean native right-sidebar multi-format document editor for Word (.docx), Markdown (.md), TXT/SRT subtitles, HTML sandboxed previews, and read-only PDF review with silent surgical AI edits, batch-stash revisions, and one-click undo.",
-  "whenToUse": "Open Edit Mode in the right sidebar to read, format, and edit Word, Markdown, TXT, SRT subtitles, HTML reports, or review PDFs with selectable text, silent surgical AI edits, and batch-stash revisions.",
+  "description": "Persistent global right-sidebar studio combining a vertical live workflow canvas (flowing pipes, rework loops, always-on round badges, double-click live progress modal, and in-panel team launch) with multi-format document editing for Word, Markdown, TXT, SRT, HTML, and PDF.",
+  "whenToUse": "Open Edit Mode in the right sidebar to monitor live multi-agent workflow stages, tickets, subtasks, and cross-session handoffs, jump straight to generated docs, or read, edit Word, Markdown, TXT, SRT subtitles, HTML reports, review PDFs, and run silent inline AI edits.",
   "tools": {
     "open_studio": {
-      "description": "Open Edit Mode for a Word (.docx), Markdown (.md), TXT, SRT, HTML, or PDF document in the workspace.",
+      "description": "Open Edit Mode in the right sidebar, optionally switching straight to the Document tab for a workspace Word, Markdown, TXT, SRT, HTML, or PDF file.",
       "parameters": {
         "/properties/path": {
           "description": "Optional relative file path inside the workspace to open immediately."

@@ -1,10 +1,10 @@
 {
   "name": "编辑模式",
-  "description": "极简右侧边栏多格式文档编辑模式：支持 Word（.docx）、Markdown（.md）、TXT/SRT 字幕剧本、HTML 沙箱预览改字与 PDF 只读划词审阅，划词原地静默智能修改、批量暂存改稿与一键撤销。",
-  "whenToUse": "需要在右侧边栏预览与编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告，或只读翻页划词审阅 PDF、提取全文草稿、划词原地静默智能修改与暂存批量改稿时找我。",
+  "description": "全局常驻右侧边栏「工作流 + 文档」一体工作台：竖向实时呈现多智能体协作画布（流光管道、返修回环、状态分组、常显轮次、双击弹窗看实时进展与更早记录、画布内一键组队），并无缝联动 Word、Markdown、TXT、SRT、HTML 与 PDF 多格式文档审改。",
+  "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地静默修改与暂存批量改稿时找我。",
   "tools": {
     "open_studio": {
-      "description": "打开文档编辑模式，可选直接定位并打开当前工作区内的 Word、Markdown、TXT、SRT、HTML 或 PDF 文档。",
+      "description": "打开右侧边栏工作台，可选直接定位并切入文档页签打开当前工作区内的 Word、Markdown、TXT、SRT、HTML 或 PDF 文档。",
       "parameters": {
         "/properties/path": {
           "description": "可选：工作区内要直接打开的相对文件路径。"

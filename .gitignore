@@ -4,3 +4,4 @@ node_modules/
 plugin/node/worker.cjs
 plugin/ui/studio.html
 plugin/ui/pdf-engine.mjs
+plugin/ui/md-engine.mjs

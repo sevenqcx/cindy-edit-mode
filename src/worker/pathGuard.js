@@ -352,7 +352,7 @@ export function isBroadSystemDir(absDir) {
     path.join(home, 'Library'),
   ]);
   if (blocked.has(clean)) return true;
-  // Also guard shallow user-level umbrella folders like ~/Seven7 or ~/Seven7/文件
+  // Also guard shallow user-level umbrella folders like ~/Projects or ~/Projects/Files
   if (clean.startsWith(home + path.sep)) {
     const depthUnderHome = clean.slice(home.length + 1).split(path.sep).filter(Boolean).length;
     if (depthUnderHome <= 1) return true;

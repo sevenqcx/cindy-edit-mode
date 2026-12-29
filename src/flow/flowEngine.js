@@ -1,0 +1,3211 @@
+// Real-time Orca & Subagent Workflow Backend Engine for Sidecar Studio v3.0.0.
+// Runs inside Cindy plugin sandbox main.js (and supports dependency injection for Node tests).
+
+import {
+  buildNodeCardSummary,
+  buildNodeHumanSummary,
+  buildNodeShortStatus,
+  classifyNodeStage,
+  clipChars,
+  extractDocPathsFromText,
+  formatModelDisplay,
+  humanizeToolAction,
+  sanitizeHumanText,
+  shortToolKey,
+} from './humanizer.js';
+
+const ORCA_ACTIONS = new Set([
+  'start_team', 'end_team', 'create_worker', 'create_workers',
+  'send_to_worker', 'interrupt_worker', 'list_workers', 'read_worker',
+  'worker_status', 'update_worker', 'set_worker_runtime', 'get_workspace_info',
+  'archive_worker', 'delete_worker', 'remove_worker',
+  'get_worker_queue_status', 'update_queued_message', 'cancel_queued_message', 'merge_queued_messages',
+]);
+
+const SUBAGENT_ACTIONS = new Set([
+  'invoke_subagent', 'send_message', 'spawn_agent', 'Agent', 'Task',
+]);
+
+const FLOW_PRESETS_KV_KEY = 'studioFlowTeamPresets';
+const FLOW_ROLES_KV_KEY = 'studioFlowPersonalRoles';
+
+const DIGEST_TTL_MS = 6000;
+const SESSION_INDEX_TTL_MS = 12000;
+const WORKER_ACT_ACTIVE_TTL_MS = 5000;
+const WORKER_ACT_IDLE_TTL_MS = 30000;
+const LIVE_POLL_BYPASS_MS = 12000;
+const REMOTE_LIVE_POLL_BYPASS_MS = 6000;
+const FEED_IDLE_CACHE_TTL_MS = 6000;
+const RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1000;
+const CROSS_SESSION_GRACE_MS = 15 * 60 * 1000;
+const MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
+
+export const DEFAULT_FLOW_PRESETS = [
+  {
+    id: 'agile-trio',
+    name: '研发协同三人组',
+    description: '开发实现 → 独立测试 → 代码审查轻量闭环，适合功能开发与快速迭代。',
+    builtin: true,
+    roles: [
+      { id: 'developer', role: '开发', label: 'developer', prompt: '承接具体功能开发与自测修复，完成后按改动清单和验证结果向主控汇报。' },
+      { id: 'tester', role: '测试', label: 'tester', prompt: '独立验证功能闭环与边界异常，编写并运行自动化测试，发现问题给出清晰复现与打回建议。' },
+      { id: 'reviewer', role: '审查', label: 'reviewer', prompt: '只读核查代码质量、安全边界与需求一致性，给出明确通过或需修改结论。' },
+    ],
+  },
+  {
+    id: 'content-studio',
+    name: '内容与影视制作组',
+    description: '策划/分镜 → 文案撰写 → 审校核查并行推进，适合专题稿件与短片制片。',
+    builtin: true,
+    roles: [
+      { id: 'planner', role: '策划分镜', label: 'planner', prompt: '梳理结构方案与画面定调，给出清晰备选方向供拍板。' },
+      { id: 'writer', role: '文案撰写', label: 'writer', prompt: '按确认方向撰写正文、标题与配套说明，保持自然人话风格。' },
+      { id: 'checker', role: '逻辑核查', label: 'checker', prompt: '只读复核事实、时间线与细节一致性，标出需修正项或签发通过。' },
+    ],
+  },
+  {
+    id: 'doc-review-duo',
+    name: '公文与材料复核组',
+    description: '主笔撰写 → 格式与数据校审双人协作，产出直接进「文档」页签审改。',
+    builtin: true,
+    roles: [
+      { id: 'drafter', role: '材料主笔', label: 'drafter', prompt: '按要求起草或修订正式文档，保留清晰结构与准确数据。' },
+      { id: 'proofreader', role: '格式校审', label: 'proofreader', prompt: '逐项核对格式规范、口径一致与算术加总，标出修正项或确认可定稿。' },
+    ],
+  },
+];
+
+function safeJsonParse(str) {
+  if (typeof str !== 'string') return null;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
+export function parseScopedSessionId(input) {
+  if (typeof input !== 'string') return { scopedId: '', deviceId: null, rawSessionId: '', isRemote: false };
+  const trimmed = input.trim();
+  if (!trimmed) return { scopedId: '', deviceId: null, rawSessionId: '', isRemote: false };
+  const idx = trimmed.indexOf('::');
+  if (idx > 0 && idx < trimmed.length - 2) {
+    const deviceId = trimmed.slice(0, idx).trim();
+    const rawSessionId = trimmed.slice(idx + 2).trim();
+    return { scopedId: `${deviceId}::${rawSessionId}`, deviceId, rawSessionId, isRemote: true };
+  }
+  return { scopedId: trimmed, deviceId: null, rawSessionId: trimmed, isRemote: false };
+}
+
+export function scopeSessionId(deviceId, rawSessionId) {
+  const raw = parseScopedSessionId(rawSessionId).rawSessionId;
+  if (!raw) return '';
+  return deviceId ? `${deviceId}::${raw}` : raw;
+}
+
+const SESSION_SEGMENT = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function buildSessionUrl(sessionId, deviceId, ...candidates) {
+  const parsed = parseScopedSessionId(sessionId);
+  const raw = parsed.rawSessionId;
+  const dev = parsed.deviceId || deviceId || '';
+  if (!SESSION_SEGMENT.test(raw) || (dev && !SESSION_SEGMENT.test(dev))) return '';
+  const target = dev && dev !== 'local' ? dev : '';
+  for (const url of candidates) {
+    if (typeof url !== 'string') continue;
+    const match = /^cindy:\/\/session\/([A-Za-z0-9_-]{1,128})(?:\?((?:device|message)=[A-Za-z0-9_-]{1,128}(?:&(?:device|message)=[A-Za-z0-9_-]{1,128})?))?$/.exec(url);
+    if (!match || match[1] !== raw) continue;
+    const pairs = match[2]?.split('&').map(x => x.split('=')) || [];
+    const params = Object.fromEntries(pairs);
+    if (Object.keys(params).length !== pairs.length || params.device === 'local') continue;
+    if ((params.device || '') === target) return url;
+  }
+  return 'cindy://session/' + raw + (target ? '?device=' + target : '');
+}
+
+function isSessionIdLike(v) {
+  if (typeof v !== 'string') return false;
+  const raw = parseScopedSessionId(v).rawSessionId;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)
+    || /^[a-z0-9_-]{20,}$/i.test(raw);
+}
+
+function parseTimestampMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim()) {
+    const ms = Date.parse(val);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return 0;
+}
+
+function unpackHostCall(raw) {
+  if (!raw) return { ok: false, data: null, error: 'Empty host response' };
+  if (raw.isError) {
+    const text = raw.content?.find((b) => b?.type === 'text')?.text || 'Host call failed';
+    return { ok: false, data: null, error: text };
+  }
+  if (raw.structuredContent && typeof raw.structuredContent === 'object') {
+    return { ok: true, data: raw.structuredContent };
+  }
+  const text = raw.content?.find((b) => b?.type === 'text')?.text || '';
+  if (!text) return { ok: true, data: {} };
+  const parsed = safeJsonParse(text);
+  return { ok: true, data: parsed && typeof parsed === 'object' ? parsed : { rawText: text } };
+}
+
+function parseWorkerTitle(title) {
+  if (typeof title !== 'string') return { role: '', label: '' };
+  const trimmed = title.trim();
+  const parts = trimmed.split(/\s*[·|]\s*/).filter(Boolean);
+  if (parts.length >= 3 && /^worker$/i.test(parts[0])) {
+    return { role: parts[1], label: parts[2] };
+  }
+  if (parts.length === 2 && /^worker$/i.test(parts[0])) {
+    return { role: parts[1], label: parts[1] };
+  }
+  return { role: trimmed, label: '' };
+}
+
+function mapPhaseString(phase) {
+  const p = String(phase || '').toLowerCase();
+  if (p === 'running' || p === 'working' || p === 'streaming' || p === 'active' || p === 'provisioning') return 'running';
+  if (p === 'waiting-permission' || p === 'waiting-answer' || p === 'waiting' || p === 'approval' || p === 'needs-interaction') return 'waiting';
+  if (p === 'error' || p === 'failed' || p === 'errored' || p === 'usage-limit') return 'error';
+  if (p === 'done' || p === 'completed' || p === 'finished') return 'done';
+  if (p === 'idle' || p === 'stopped') return 'idle';
+  return '';
+}
+
+function normalizePhase(rawPhase, liveStateEntry) {
+  if (liveStateEntry && liveStateEntry.state) {
+    const s = liveStateEntry.state;
+    const act = s.activity && typeof s.activity === 'object' ? s.activity : null;
+    const cand = (act && (act.phase || act.status)) || s.phase || s.status || '';
+    const norm = mapPhaseString(cand);
+    if (norm) return norm;
+  }
+  return mapPhaseString(rawPhase) || 'idle';
+}
+
+function extractNormalizedToolCall(content) {
+  if (!content || typeof content !== 'object') return null;
+  const rawNames = [content.mcpToolName, content.toolName, content.name].filter((s) => typeof s === 'string' && s.trim());
+  if (rawNames.length === 0) return null;
+
+  let input = content.input && typeof content.input === 'object' ? content.input : {};
+  let channel = null;
+  let action = null;
+
+  for (const raw of rawNames) {
+    const trimmed = raw.trim();
+    if (/(?:^|[:_/.])cindy_orca[:_/.]+(?:run_tool|call_tool)$/i.test(trimmed) || /^(?:run_tool|call_tool)$/.test(trimmed)) {
+      const innerName = typeof input.name === 'string' ? input.name.trim() : '';
+      if (ORCA_ACTIONS.has(innerName)) {
+        channel = 'orca';
+        action = innerName;
+        input = input.args && typeof input.args === 'object' ? input.args :
+          (input.arguments && typeof input.arguments === 'object' ? input.arguments : {});
+        break;
+      }
+    }
+    const orcaMatch = trimmed.match(/(?:^|[:_/.])cindy_orca(?:[:_/.]+|__+)([a-z0-9_]+)$/i);
+    if (orcaMatch && ORCA_ACTIONS.has(orcaMatch[1])) {
+      channel = 'orca';
+      action = orcaMatch[1];
+      break;
+    }
+    if (ORCA_ACTIONS.has(trimmed)) {
+      channel = 'orca';
+      action = trimmed;
+      break;
+    }
+    // Independent ticket / cross-session dispatch via cindy_helper call_tool / run_tool or direct send_to_session
+    if (/(?:^|[:_/.])cindy_helper(?:[:_/.]+|__+)(?:call_tool|run_tool)$/i.test(trimmed) || trimmed === 'call_tool' || trimmed === 'run_tool') {
+      const innerName = typeof input.name === 'string' ? input.name.trim() : '';
+      if (innerName === 'send_to_session') {
+        channel = 'session';
+        action = 'send_to_session';
+        const innerArgs = (input.args && typeof input.args === 'object')
+          ? input.args
+          : ((input.arguments && typeof input.arguments === 'object') ? input.arguments : {});
+        input = innerArgs;
+        break;
+      }
+    }
+    if (/(?:^|[:_/.]|__)send_to_session$/i.test(trimmed)) {
+      channel = 'session';
+      action = 'send_to_session';
+      break;
+    }
+    // Dynamic multi-agent workflow script
+    if (/(?:^|[:_/.]|__)run_workflow$/i.test(trimmed)) {
+      channel = 'workflow';
+      action = 'run_workflow';
+      break;
+    }
+    // Swarm worker spawn
+    if (/(?:^|[:_/.]|__)swarm$/i.test(trimmed)) {
+      if (String(input.action || '').toLowerCase() === 'add') {
+        channel = 'swarm';
+        action = 'add';
+        break;
+      }
+      return null;
+    }
+    const lastSeg = trimmed.split(/[:/]/).pop();
+    if (SUBAGENT_ACTIONS.has(trimmed) || SUBAGENT_ACTIONS.has(lastSeg)) {
+      channel = 'subagent';
+      action = SUBAGENT_ACTIONS.has(trimmed) ? trimmed : lastSeg;
+      break;
+    }
+  }
+  if (!channel || !action) return null;
+  return { channel, action, input, rawName: rawNames[0] };
+}
+
+function parseToolResultPayload(content) {
+  if (!content) return null;
+  if (Array.isArray(content)) return parseToolResultPayload({ content });
+  if (typeof content === 'object') {
+    if (content.structuredContent) return content.structuredContent;
+    if (content.output && typeof content.output === 'object') return parseToolResultPayload(content.output);
+    if (typeof content.output === 'string') {
+      const parsed = safeJsonParse(content.output);
+      return parsed && typeof parsed === 'object' ? parseToolResultPayload(parsed) : { text: content.output };
+    }
+    if (Array.isArray(content.content)) {
+      const text = content.content.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n');
+      return safeJsonParse(text) || { text };
+    }
+    return content;
+  }
+  if (typeof content === 'string') return safeJsonParse(content) || { text: content };
+  return null;
+}
+
+function extractWorkerRecordFields(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  const rawSid = rec.session_id || rec.sessionId || rec.target_session_id || rec.worker_session_id || '';
+  const sessionId = isSessionIdLike(rawSid) ? parseScopedSessionId(rawSid).rawSessionId : '';
+  const workerId = typeof rec.worker_id === 'string'
+    ? rec.worker_id.trim()
+    : (typeof rec.workerId === 'string' ? rec.workerId.trim() : '');
+  const role = typeof rec.role === 'string' ? rec.role.trim() : '';
+  const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+  const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+  const status = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
+  const model = typeof rec.model === 'string'
+    ? rec.model.trim()
+    : (typeof rec.current_route?.model === 'string' ? rec.current_route.model.trim() : '');
+  return { sessionId, workerId, role, label, title, status, model };
+}
+
+function flowStamp(text) {
+  const body = String(text || '').replace(/^\[From Orca Worker[^\]\n]+\]\s*/i, '').trimStart();
+  const match = /^\[flow ([^\s\[\]]{1,64})(?: (handoff|return) ([A-Za-z0-9_.:-]{1,64}))?\](?=\s|$)/u.exec(body);
+  if (!match) return null;
+  return { feature: match[1], kind: match[2] || '', ref: match[3] || '' };
+}
+
+function structuredReceiptStatus(msg) {
+  return msg?.agentMeta?.receipt_status || msg?.agentMeta?.origin?.receipt_status || msg?.content?.receipt_status;
+}
+
+function extractWorkerReportInfos(msg) {
+  if (!msg || msg.role !== 'user') return [];
+  const origin = msg.agentMeta && typeof msg.agentMeta === 'object' ? msg.agentMeta.origin : null;
+  const contentObj = msg.content && typeof msg.content === 'object' ? msg.content : null;
+
+  let text = '';
+  if (typeof msg.content === 'string') text = msg.content;
+  else if (contentObj) text = typeof contentObj.content === 'string' ? contentObj.content : (typeof contentObj.text === 'string' ? contentObj.text : '');
+
+  const wireContent = msg.agentMeta?.agentFacingWireContent?.content;
+  const wireText = typeof wireContent === 'string' ? wireContent : text;
+
+  const batchMatch = wireText.match(/^\[Auto-bridged batch:\s*\d+\s*worker reports?\]\s*/i);
+  if (batchMatch) {
+    const body = wireText.slice(batchMatch[0].length);
+    const segments = body.split(/\r?\n\s*---+\s*\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const parsedBatch = [];
+    for (const seg of segments) {
+      const hm = seg.match(/^\[From Orca Worker\s+([^\(\]\n]+?)(?:\s*\(worker_id:\s*([^)\s]+)\))?\]/i);
+      if (!hm) continue;
+      const rawWid = hm[2]?.trim() || '';
+      parsedBatch.push({
+        senderSessionId: '',
+        workerId: rawWid,
+        senderLabel: hm[1]?.trim() || '',
+        text: seg,
+        failed: /^(?:\[From Orca Worker[^\]\n]+\]\s*)?(?:FAILED\b|ERROR\b|任务失败|执行失败)/i.test(seg.trimStart()),
+        stamp: flowStamp(seg),
+      });
+    }
+    if (parsedBatch.length > 0) return parsedBatch;
+  }
+
+  const headerMatch = wireText.match(/^\[From Orca Worker\s+([^\(\]\n]+?)(?:\s*\(worker_id:\s*([^)\s]+)\))?\]/i);
+  const isFromOrcaLead = Boolean(
+    /^\[From Orca Lead\]/i.test((wireText || text || '').trimStart())
+    || origin?.orcaRole === 'lead'
+    || origin?.role === 'lead'
+    || contentObj?.orcaSource === 'lead'
+  );
+  const isOrcaOrigin = origin && origin.kind === 'orca' && !isFromOrcaLead;
+  const isOrcaContent = contentObj && contentObj.orcaSource === 'worker';
+  if (isOrcaOrigin || isOrcaContent || headerMatch) {
+    const rawSenderSid = (origin && typeof origin.senderSessionId === 'string' && origin.senderSessionId)
+      || (contentObj && typeof contentObj.senderSessionId === 'string' && contentObj.senderSessionId)
+      || '';
+    const workerId = headerMatch?.[2]?.trim() || origin?.workerId || contentObj?.workerId || '';
+    const senderSessionId = parseScopedSessionId(rawSenderSid).rawSessionId;
+    const senderLabel = (origin && typeof origin.senderLabel === 'string' && origin.senderLabel.trim())
+      || (headerMatch?.[1] ? headerMatch[1].trim() : '');
+    const failed = Boolean(msg.isError || contentObj?.isError)
+      || [origin?.outcome, contentObj?.outcome, msg.agentMeta?.outcome].some((v) => v === 'failed' || v === 'error');
+
+    return [{
+      senderSessionId,
+      workerId,
+      senderLabel,
+      text: text || wireText,
+      failed,
+      blocked: false,
+      hasReceipt: true,
+      receiptStatus: failed ? 'failed' : 'done',
+      reportKind: 'worker',
+      stamp: flowStamp(text) || flowStamp(wireText),
+    }];
+  }
+
+  // Independent ticket / cross-session / partner report
+  const receipt = (msg.agentMeta && typeof msg.agentMeta.dispatchReceipt === 'object' && msg.agentMeta.dispatchReceipt)
+    || (origin && typeof origin.dispatchReceipt === 'object' && origin.dispatchReceipt)
+    || null;
+  const isSessionOrigin = Boolean(origin && (origin.kind === 'session' || origin.kind === 'ticket' || origin.kind === 'partner'));
+  const combinedText = text || wireText || '';
+  const partnerMatch = partnerHeader(combinedText) || partnerHeader(wireText);
+  const receiptTextMatch = receiptHeader(combinedText);
+  const statusField = structuredReceiptStatus(msg);
+
+  if (isSessionOrigin || receipt || partnerMatch || receiptTextMatch || statusField) {
+    const rawSenderSid = (origin && typeof origin.senderSessionId === 'string' && origin.senderSessionId)
+      || (origin && typeof origin.sessionId === 'string' && origin.sessionId)
+      || (receipt && typeof receipt.senderSessionId === 'string' && receipt.senderSessionId)
+      || (receipt && typeof receipt.sessionId === 'string' && receipt.sessionId)
+      || (contentObj && typeof contentObj.senderSessionId === 'string' && contentObj.senderSessionId)
+      || '';
+    const senderSessionId = parseScopedSessionId(rawSenderSid).rawSessionId;
+    const senderLabel = (
+      (origin && typeof origin.senderSessionTitle === 'string' && origin.senderSessionTitle.trim())
+      || (origin && typeof origin.senderLabel === 'string' && origin.senderLabel.trim())
+      || (origin && typeof origin.senderBotName === 'string' && origin.senderBotName.trim())
+      || (origin && typeof origin.partnerName === 'string' && origin.partnerName.trim())
+      || (receipt && typeof receipt.senderTitle === 'string' && receipt.senderTitle.trim())
+      || (partnerMatch?.[1] ? partnerMatch[1].trim() : '')
+    );
+    const receiptStatus = String(
+      receipt?.status || statusField || origin?.status || receiptTextMatch?.[1] || ''
+    ).toLowerCase();
+    const failed = Boolean(msg.isError || contentObj?.isError) || receiptStatus === 'failed' || receiptStatus === 'error';
+    const blocked = receiptStatus === 'blocked';
+    const displayText = (typeof msg.agentMeta?.displayText === 'string' && msg.agentMeta.displayText.trim())
+      ? msg.agentMeta.displayText.trim()
+      : ((typeof contentObj?.displayText === 'string' && contentObj.displayText.trim())
+        ? contentObj.displayText.trim()
+        : combinedText);
+    return [{
+      senderSessionId,
+      workerId: senderSessionId || '',
+      senderLabel,
+      text: displayText,
+      failed,
+      blocked,
+      hasReceipt: Boolean(receipt || receiptTextMatch || statusField),
+      hasPartnerTag: Boolean(partnerMatch),
+      receiptStatus: receiptStatus || (failed ? 'failed' : 'done'),
+      reportKind: 'session',
+      stamp: flowStamp(displayText),
+    }];
+  }
+
+  // Native subagent async callback report
+  const isSubOrigin = Boolean(origin && (origin.kind === 'subagent' || origin.kind === 'agent'));
+  const subHeaderMatch = combinedText.match(/^\[(?:From\s+)?Subagent\s+([^\(\]\n]+?)(?:\s*\((?:conversationId|id):\s*([^)\s]+)\))?\]/i);
+  const subSenderRaw = (origin && (origin.conversationId || origin.senderSessionId || origin.subagentId))
+    || msg.agentMeta?.senderConversationId
+    || contentObj?.conversationId
+    || subHeaderMatch?.[2]
+    || '';
+  if (isSubOrigin || subHeaderMatch || msg.agentMeta?.senderConversationId) {
+    const subId = String(subSenderRaw || '').trim();
+    const senderSessionId = isSessionIdLike(subId) ? parseScopedSessionId(subId).rawSessionId : '';
+    const senderLabel = (origin?.senderLabel || origin?.role || subHeaderMatch?.[1] || '子任务').trim();
+    const failed = Boolean(msg.isError || origin?.outcome === 'failed' || origin?.outcome === 'error');
+    return [{
+      senderSessionId,
+      workerId: subId,
+      senderLabel,
+      text: combinedText,
+      failed,
+      blocked: false,
+      receiptStatus: failed ? 'failed' : 'done',
+      reportKind: 'subagent',
+      stamp: null,
+    }];
+  }
+
+  return [];
+}
+
+function extractResultText(payload) {
+  if (!payload) return '';
+  if (typeof payload === 'string') return payload.trim();
+  if (typeof payload !== 'object') return '';
+  const candidates = [
+    payload.result,
+    payload.output,
+    payload.summary,
+    payload.displayText,
+    payload.text,
+    payload.message,
+    payload.error,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim()) return c.trim();
+  }
+  return '';
+}
+
+function isRealHumanUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  if (extractWorkerReportInfos(msg).length > 0) return false;
+  const meta = msg.agentMeta && typeof msg.agentMeta === 'object' ? msg.agentMeta : null;
+  const origin = meta?.origin && typeof meta.origin === 'object' ? meta.origin : null;
+  const originKind = String(origin?.kind || '').toLowerCase();
+  if (originKind && !['user', 'human', 'chat', 'im', 'feishu', 'wechat', 'discord', 'desktop', 'mobile'].includes(originKind)) {
+    return false;
+  }
+  if (meta?.isScheduled || meta?.scheduled || meta?.cron || meta?.timer || meta?.autoReviewUserText) {
+    return false;
+  }
+  const rawText = typeof msg.content === 'string'
+    ? msg.content
+    : (typeof msg.content?.content === 'string' ? msg.content.content : (typeof msg.content?.text === 'string' ? msg.content.text : ''));
+  const head = String(rawText || '').trimStart();
+  if (/^\[(?:From Orca|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(head)) {
+    return false;
+  }
+  return true;
+}
+
+function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = {}) {
+  if (!node || node.kind === 'lead') return false;
+  // Iron Rule 0: a newer dispatch has been sent without a newer report back -> NEVER wrapped up
+  if (Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)) {
+    return false;
+  }
+  // Rule 1: actively running, queued, waiting, errored, blocked, needs_fix, or currently viewed -> NEVER wrapped up
+  if (node.phase === 'running' || Number(node.queuedCount || 0) > 0) return false;
+  if (
+    node.phase === 'waiting'
+    || node.phase === 'error'
+    || node.lastReportStatus === 'blocked'
+    || node.lastReportStatus === 'needs_fix'
+  ) {
+    return false;
+  }
+  if (node.isCurrentSession) return false;
+
+  // Rule 2: Orca team members stay on canvas while active (!archived)
+  if (node.kind === 'worker') {
+    return Boolean(node.archived);
+  }
+
+  const ts = Number(node.lastActivityAt || node.startedAt || 0);
+
+  // Rule 3: Independent tickets & unarchived non-canonical-companion sessions (e.g. follow-up send_to_session to an active ticket/clone)
+  const isIndependentSession = node.kind === 'ticket'
+    || (node.kind === 'session' && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion);
+  if (isIndependentSession) {
+    if (!node.archived) return false;
+    // Archived ticket: only keep briefly if finished AFTER the latest real user message AND within 3 minutes
+    if (ts > 0 && ts >= lastRealUserTurnAt && (nowMs - ts) <= RECENT_ARCHIVE_GRACE_MS) {
+      return false;
+    }
+    return true;
+  }
+
+  // Rule 4: Canonical companion cross-session handoffs / subagent / workflow / swarm
+  if (Number(node.reportCount || 0) === 0 && node.phase !== 'done') {
+    return false;
+  }
+  // Keep visible if within the current user turn OR within 15-minute human grace buffer
+  if (ts > 0 && ((lastRealUserTurnAt > 0 && ts >= lastRealUserTurnAt) || (nowMs - ts) <= CROSS_SESSION_GRACE_MS)) {
+    return false;
+  }
+  return true;
+}
+
+function isOrcaMember(meta) {
+  return meta?.orcaRole === 'worker' || (meta?.taskKind || meta?.task_kind) === 'orca_worker';
+}
+
+function isCompanionRoot(meta) {
+  if (!meta || isOrcaMember(meta) || meta.companion?.role === 'clone') return false;
+  return meta.companion?.role === 'canonical' ||
+    (meta.source === 'bot' && typeof meta.companion === 'string' && !!meta.companion && !meta.parentSessionId && !meta.parent_session_id) ||
+    ((meta.task_kind || meta.taskKind) === 'companion' && !meta.parentSessionId && !meta.parent_session_id);
+}
+
+function partnerHeader(text) {
+  return String(text || '').match(/^\s*〔来自伙伴「([^」\n]+)」〕/);
+}
+
+// Instructions often describe how to send receipt_status: "done" later.
+// Only structured receipts and a leading receipt header establish direction.
+function receiptHeader(text) {
+  return String(text || '').match(/^\s*(?:〔来自伙伴「[^」\n]+」〕\s*)?receipt_status\s*[:=]\s*["']?(done|failed|blocked|error)\b/i);
+}
+
+function companionKey(name) {
+  return String(name || '').normalize('NFKC').replace(/[\s\uFE0F]/g, '').toLowerCase();
+}
+
+function findCanonical(index, scope, botId, name) {
+  if (!index || (!botId && !name)) return null;
+  const matches = new Map();
+  for (const s of index.values()) {
+    if (!isCompanionRoot(s) || s.status === 'deleted' || !s.id) continue;
+    const parsed = parseScopedSessionId(s.id);
+    if ((parsed.deviceId || s.deviceId || null) !== scope.deviceId) continue;
+    const ids = [s.companion?.id, s.botId, s.companionId, typeof s.companion === 'string' && s.companion].filter(Boolean);
+    const names = [s.companion?.name, s.companionName, s.title];
+    if (botId && ids.length ? ids.includes(botId) : name && names.some(n => companionKey(n) === companionKey(name))) {
+      matches.set(s.id, s);
+    }
+  }
+  // Ambiguous titles cannot safely identify a parent.
+  return matches.size === 1 ? matches.values().next().value : null;
+}
+
+function partnerOfMessage(msg, index, scope) {
+  const origin = msg?.agentMeta?.origin;
+  const text = typeof msg?.content === 'string' ? msg.content : msg?.content?.text || msg?.content?.content;
+  const name = origin?.senderBotName || origin?.partnerName || origin?.senderSessionTitle ||
+    partnerHeader(text)?.[1] || partnerHeader(msg?.agentMeta?.agentFacingWireContent?.content)?.[1];
+  const botId = origin?.senderBotId || origin?.botId || origin?.companionId;
+  return findCanonical(index, scope, botId, name);
+}
+
+function isRootSession(meta) {
+  return isCompanionRoot(meta) || meta?.orcaRole === 'lead' ||
+    (meta?.source === 'bot' && meta.companion?.role !== 'clone' && !meta.parentSessionId);
+}
+
+function sessionTarget(input, payload, index, scope) {
+  const sid = payload?.target_session_id || payload?.session_id || payload?.sessionId ||
+    input.target_session_id || input.session_id || input.sessionId;
+  if (sid) return parseScopedSessionId(sid).rawSessionId;
+  const partner = findCanonical(index, scope, input.partner_id || input.bot_id || input.companion_id, input.partner_name);
+  return partner?.rawId || parseScopedSessionId(partner?.id).rawSessionId;
+}
+
+function priorDispatches(messages, index, scope) {
+  // Never use nodes inferred from incoming messages to decide who sent the first assignment.
+  const outgoing = new Set();
+  const receipts = new Map(messages.filter(m => m?.role === 'tool_result' && m.toolUseId)
+    .map(m => [m.toolUseId, m]));
+  for (const m of messages) {
+    if (m?.role === 'user') break;
+    if (m?.role !== 'tool_use') continue;
+    const tool = extractNormalizedToolCall(m.content);
+    if (!tool) continue;
+    const result = receipts.get(m.toolUseId);
+    const payload = parseToolResultPayload(result?.content);
+    if (result?.isError || payload?.ok === false) continue;
+    if (tool.channel === 'session' && !tool.input.receipt_status) {
+      outgoing.add(sessionTarget(tool.input, payload, index, scope));
+    } else if (tool.channel === 'orca' && ['create_workers','create_worker','send_to_worker'].includes(tool.action)) {
+      const list = payload?.workers || payload?.results;
+      for (const item of Array.isArray(list) ? list : [payload]) {
+        outgoing.add(extractWorkerRecordFields(item)?.sessionId || tool.input.target_session_id);
+      }
+    }
+  }
+  return outgoing;
+}
+
+function detectUpstreamParent(messages, digest, self, historyHasMore, scope, index) {
+  if (isCompanionRoot(self) || isCompanionRoot(digest)) return null;
+  const parent = (id, label) => {
+    const parsed = parseScopedSessionId(id);
+    if (!SESSION_SEGMENT.test(parsed.rawSessionId)) return null;
+    const parentScopedId = scopeSessionId(parsed.deviceId || scope.deviceId, parsed.rawSessionId);
+    if (parentScopedId === scope.scopedId) return null;
+    const title = label || index?.get(parentScopedId)?.title || '';
+    return { parentRawSid: parsed.rawSessionId, parentScopedId,
+      title: clipChars(sanitizeHumanText(title, 36) || String(title), 32) };
+  };
+  for (const src of [self, digest]) {
+    const hit = parent(src?.parentSessionId || src?.parent_session_id || src?.leadSessionId ||
+      src?.lead_session_id || src?.originSessionId, src?.parentTitle || src?.parent_title || src?.leadTitle);
+    if (hit) return hit;
+  }
+  if (isRootSession(self) || isRootSession(digest)) return null;
+  const first = messages.find(m => m?.role === 'user');
+  const meta = first?.agentMeta;
+  const origin = meta?.origin;
+  const content = first?.content;
+  const body = typeof content === 'string' ? content : content?.content || content?.text || '';
+  const auto = meta?.autoReviewUserText?.request;
+  const prior = priorDispatches(messages, index, scope);
+  const creator = findCanonical(index, scope, digest?.creator_bot_id || self?.creatorBotId);
+  const creatorHit = creator && parent(creator.id, creator.title);
+  const inferred = value => value && !prior.has(value.parentRawSid) ? value : null;
+  if (!first || historyHasMore || structuredReceiptStatus(first) || meta?.dispatchReceipt || origin?.dispatchReceipt ||
+      receiptHeader(body) || /^\s*\[(?:From Orca Worker|Auto-bridged)\b/i.test(body) ||
+      content?.orcaSource === 'worker' || origin?.reportOutcome || origin?.reportSummary ||
+      origin?.kind === 'groupThread' || origin?.kind === 'groupRequest') return inferred(creatorHit);
+  const label = origin?.senderSessionTitle || origin?.senderBotName || origin?.partnerName ||
+    origin?.senderLabel || auto?.sessionTitle || auto?.title || partnerHeader(body)?.[1];
+  const fromSession = ['session','partner','ticket','orca'].includes(origin?.kind);
+  const workerReport = origin?.kind === 'orca' && (origin.orcaRole === 'worker' || origin.role === 'worker');
+  if (workerReport) return inferred(creatorHit);
+  const directId = (fromSession && (origin.senderSessionId || origin.sessionId ||
+    origin.leadSessionId || origin.parentSessionId)) || auto?.sessionId || auto?.senderSessionId;
+  const direct = parent(directId, label);
+  if (direct) return inferred(direct);
+  const partner = partnerOfMessage(first, index, scope);
+  return inferred((partner && parent(partner.id, label || partner.title)) || creatorHit);
+}
+
+function classifyReportStatus(text, isError) {
+  if (isError) return 'error';
+  const head = String(text || '').slice(0, 400);
+  if (/\[Auto-bridged:\s*worker\s*异常终止\]|FAILED_PRECONDITION|status is now error/i.test(head)) return 'error';
+  if (/(?:复审|最终|审查|复查)?结论[：:]\s*(?:需修复|不通过|打回)|^[^\n]{0,40}(?:需修复|待修复|不通过|打回返修|REJECTED|CHANGES_REQUESTED)/i.test(head)) {
+    return 'needs_fix';
+  }
+  return 'ok';
+}
+
+function normalizeRoleKey(value) {
+  return String(value || '').normalize('NFKC').trim().toLowerCase().replace(/[\s_·•\-]+/g, '');
+}
+
+function slugifyRoleLabel(role, idx = 0) {
+  const ascii = String(role || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+  return ascii || `member-${idx + 1}`;
+}
+
+function normalizeTeamRole(raw, idx = 0) {
+  const role = typeof raw?.role === 'string' ? raw.role.trim().slice(0, 40) : '';
+  if (!role) return null;
+  const id = typeof raw?.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 64) : `role-${Date.now()}-${idx}`;
+  const label = typeof raw?.label === 'string' && raw.label.trim() ? raw.label.trim().slice(0, 32) : slugifyRoleLabel(role, idx);
+  const prompt = typeof raw?.prompt === 'string' ? raw.prompt.trim().slice(0, 4000) : '';
+  const modelRoute = raw?.modelRoute && typeof raw.modelRoute === 'object' && !Array.isArray(raw.modelRoute)
+    ? raw.modelRoute
+    : null;
+  const modelHint = typeof raw?.modelHint === 'string' ? raw.modelHint.trim().slice(0, 120) : '';
+  return { id, role, label, enabled: raw?.enabled !== false, prompt, modelRoute, modelHint };
+}
+
+function normalizeTeamPreset(raw, idx = 0) {
+  const name = typeof raw?.name === 'string' ? raw.name.trim().slice(0, 60) : '';
+  const roles = Array.isArray(raw?.roles)
+    ? raw.roles.map((r, i) => normalizeTeamRole(r, i)).filter(Boolean).slice(0, 16)
+    : [];
+  if (!name || roles.length === 0) return null;
+  const id = typeof raw?.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 64) : `preset-${idx + 1}`;
+  const description = typeof raw?.description === 'string' ? raw.description.trim().slice(0, 180) : '';
+  return { id, name, description, builtin: Boolean(raw?.builtin), roles };
+}
+
+function isDispatchTurn(m) {
+  const meta = m?.agentMeta;
+  const origin = meta?.origin;
+  if (m?.role !== 'user' || structuredReceiptStatus(m) || meta?.dispatchReceipt || origin?.dispatchReceipt ||
+      meta?.scheduled || meta?.isScheduled || meta?.cron || meta?.timer) return false;
+  if (meta?.autoReviewUserText) return Boolean(meta.autoReviewUserText.request?.delegatedText);
+  const body = typeof m.content === 'string' ? m.content : m.content?.text || m.content?.content || '';
+  if (origin?.role === 'lead' || origin?.orcaRole === 'lead' || /^\s*\[From Orca Lead\]/i.test(body)) return true;
+  return origin?.role !== 'worker' && origin?.orcaRole !== 'worker' && !origin?.workerId &&
+    !/^\s*\[(?:From Orca Worker|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(body);
+}
+
+class BoundedMap extends Map {
+  constructor(limit = 256) { super(); this.limit = limit; }
+  set(key, value) {
+    this.delete(key);
+    super.set(key, value);
+    if (this.size > this.limit) this.delete(this.keys().next().value);
+    return this;
+  }
+}
+
+async function mapLimited(items, fn) {
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(items.length, MAX_ACTIVE_ENRICH_CONCURRENCY) }, async () => {
+    while (cursor < items.length) await fn(items[cursor++]);
+  }));
+}
+
+export function createFlowEngine(deps = {}) {
+  const getCindy = () => deps.cindy || (typeof cindy !== 'undefined' ? cindy : null);
+  const getFetch = () => deps.fetch || (typeof fetch === 'function' ? fetch : null);
+  const getNow = () => (typeof deps.now === 'function' ? deps.now() : Date.now());
+
+  let localDeviceId = deps.localDeviceId || '';
+  const sessionCaches = new Map();
+  const workerToLeads = new BoundedMap();
+  const childToParentMap = new BoundedMap();
+  const openingBySession = new BoundedMap();
+  const roundsBySession = new BoundedMap();
+  const reads = new BoundedMap(128);
+  let serial = getNow();
+  let droppedAt = ++serial;
+  const revisionFor = sid => feedRevisionBySession.get(sid) ?? droppedAt;
+  const digestCache = new BoundedMap();
+  const workerActCache = new BoundedMap();
+  const feedRevisionBySession = new BoundedMap();
+  const feedCacheBySession = new Map();
+  const liveToolActivity = new BoundedMap();
+  const liveTaskState = new BoundedMap();
+  const liveWorkerTrail = new BoundedMap();
+  let indexGeneration = 0;
+  function invalidateIndex() { indexGeneration++; sessionIndexCache.fetchedAt = 0; }
+  let sessionIndexCache = { map: new Map(), fetchedAt: 0 };
+  // A resident bridge can restart while the global sidebar remains mounted.
+  let foregroundSession = { sessionId: '', workingDir: '', seq: deps.foregroundSeqBase ?? 0, updatedAt: 0 };
+  let kvWriteChain = Promise.resolve();
+
+  function bumpFeedRevision(rawSid) {
+    if (!rawSid) return;
+    feedRevisionBySession.set(rawSid, ++serial);
+  }
+
+  function updateForegroundSession(nextSessionId, nextWorkingDir = '') {
+    const sid = typeof nextSessionId === 'string' ? nextSessionId.trim() : '';
+    const dir = typeof nextWorkingDir === 'string' ? nextWorkingDir.trim().replace(/[\\/]+$/, '') : '';
+    if (!sid) return foregroundSession;
+    const sidChanged = sid !== foregroundSession.sessionId;
+    const dirUpdated = Boolean(dir && dir !== foregroundSession.workingDir);
+    if (sidChanged || dirUpdated) {
+      foregroundSession = {
+        sessionId: sid,
+        workingDir: sidChanged ? dir : (dir || foregroundSession.workingDir),
+        seq: foregroundSession.seq + 1,
+        updatedAt: getNow(),
+      };
+    }
+    return foregroundSession;
+  }
+
+  function getForegroundSession() {
+    return { ...foregroundSession };
+  }
+
+  function getOrCreateCache(scopedId) {
+    let c = sessionCaches.get(scopedId);
+    if (!c) {
+      c = {
+        leadSessionId: scopedId,
+        revision: ++serial,
+        dirty: true,
+        hasInitialLoad: false,
+        historyHasMore: false,
+        lastLiveRefreshAt: 0,
+        messagesById: new Map(),
+        lastSnapshot: null,
+      };
+      sessionCaches.set(scopedId, c);
+      if (sessionCaches.size > 16) {
+        const oldest = sessionCaches.keys().next().value;
+        sessionCaches.delete(oldest);
+      }
+    }
+    return c;
+  }
+
+  function linkWorkerToLead(rawWorkerId, scopedLeadId) {
+    if (!rawWorkerId || !scopedLeadId) return;
+    let set = workerToLeads.get(rawWorkerId);
+    if (!set) {
+      set = new Set();
+      workerToLeads.set(rawWorkerId, set);
+    }
+    set.add(scopedLeadId);
+    if (set.size > 16) set.delete(set.values().next().value);
+  }
+
+  function bumpRelatedLeads(rawSessionId, markDirty) {
+    if (!rawSessionId) return;
+    const targets = new Set();
+    if (sessionCaches.has(rawSessionId)) targets.add(rawSessionId);
+    const linked = workerToLeads.get(rawSessionId);
+    if (linked) {
+      for (const leadId of linked) targets.add(leadId);
+    }
+    for (const leadId of targets) {
+      const c = sessionCaches.get(leadId);
+      if (!c) continue;
+      c.revision = ++serial;
+      if (markDirty && leadId === rawSessionId) c.dirty = true;
+    }
+  }
+
+  async function hostCall(server, toolName, args) {
+    const c = getCindy();
+    if (!c?.host || typeof c.host.call !== 'function') {
+      throw new Error('Host history capability unavailable.');
+    }
+    const key = JSON.stringify([server, toolName, args, toolName === "list_sessions" ? indexGeneration : revisionFor(args.session_id || args.session_ids?.[0])]);
+    if (reads.has(key)) return reads.get(key);
+    const request = Promise.resolve().then(() => c.host.call(server, toolName, args)).then(unpackHostCall);
+    reads.set(key, request);
+    try { return await request; }
+    finally { if (reads.get(key) === request) reads.delete(key); }
+  }
+
+  async function fetchDigest(scopedSessionId, force = false) {
+    if (!scopedSessionId) return null;
+    const now = getNow();
+    const rev = revisionFor(scopedSessionId);
+    const cached = digestCache.get(scopedSessionId);
+    if (!force && cached && now - cached.fetchedAt < DIGEST_TTL_MS) return cached.data;
+    try {
+      const res = await hostCall('cindy_helper', 'get_task_digest', { session_id: scopedSessionId });
+      if (res.ok && res.data) {
+        if (rev === revisionFor(scopedSessionId)) digestCache.set(scopedSessionId, { data: res.data, fetchedAt: now });
+        return res.data;
+      }
+    } catch {}
+    return cached?.data || null;
+  }
+
+  async function fetchWorkerActivity(scopedWorkerId, isActive, force, workingDir = '') {
+    const now = getNow();
+    const rev = revisionFor(scopedWorkerId);
+    const cached = workerActCache.get(scopedWorkerId);
+    const ttl = isActive ? WORKER_ACT_ACTIVE_TTL_MS : WORKER_ACT_IDLE_TTL_MS;
+    if (!force && cached && now - cached.fetchedAt < ttl) return cached;
+    try {
+      const res = await hostCall('cindy_helper', 'get_chat_history', {
+        session_ids: [scopedWorkerId],
+        roles: ['user', 'tool_use', 'assistant', 'error'],
+        order: 'desc',
+        limit: 40,
+        include_rewound: false,
+        include_full_history: false,
+      });
+      if (res.ok && Array.isArray(res.data?.messages)) {
+        const msgs = res.data.messages.slice().reverse();
+        const rawLogs = [];
+        let latestTool = null;
+        let latestAssistant = '';
+        let latestError = '';
+        let userTurnCount = 0;
+        const docPaths = [];
+        const docSeen = new Set();
+
+        for (const m of msgs) {
+          if (!m) continue;
+          if (m.role === 'user') {
+            if (isDispatchTurn(m)) userTurnCount += 1;
+          } else if (m.role === 'tool_use') {
+            const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || 'tool';
+            const inp = m.content?.input && typeof m.content.input === 'object' ? m.content.input : {};
+            const human = humanizeToolAction(rawName, inp);
+            latestTool = { rawName, input: inp, human, tsMs: parseTimestampMs(m.createdAt) };
+            const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || '';
+            for (const dp of extractDocPathsFromText(String(pCand), workingDir)) {
+              if (!docSeen.has(dp)) { docSeen.add(dp); docPaths.push(dp); }
+            }
+            rawLogs.push({
+              timestamp: m.createdAt || '',
+              kind: 'tool',
+              label: shortToolKey(rawName) || 'tool',
+              text: human.detail,
+              raw: `${rawName}${pCand ? ` (${pCand})` : ''}`,
+            });
+          } else if (m.role === 'assistant') {
+            const txt = typeof m.content === 'string' ? m.content : (m.content?.text || '');
+            if (txt.trim()) {
+              latestAssistant = txt.trim();
+              for (const dp of extractDocPathsFromText(txt, workingDir)) {
+                if (!docSeen.has(dp)) { docSeen.add(dp); docPaths.push(dp); }
+              }
+            }
+          } else if (m.role === 'error') {
+            const errStr = typeof m.content === 'string' ? m.content : (m.content?.message || JSON.stringify(m.content || ''));
+            if (errStr.trim()) {
+              latestError = errStr.trim();
+              rawLogs.push({ timestamp: m.createdAt || '', kind: 'error', label: 'error', text: sanitizeHumanText(errStr, 120) || '执行异常', raw: errStr.slice(0, 240) });
+            }
+          }
+        }
+        const entry = {
+          latestTool,
+          latestAssistant,
+          latestError,
+          userTurnCount,
+          complete: !res.data.hasMore && !res.data.nextCursor && msgs.length < 40,
+          docPaths: docPaths.slice(0, 4),
+          rawLogs: rawLogs.slice(-8),
+          fetchedAt: now,
+        };
+        if (rev === revisionFor(scopedWorkerId)) workerActCache.set(scopedWorkerId, entry);
+        return entry;
+      }
+    } catch {}
+    return cached || null;
+  }
+
+  async function fetchSessionIndexMap(force = false) {
+    const now = getNow();
+    const generation = indexGeneration;
+    if (!force && sessionIndexCache.fetchedAt > 0 && (now - sessionIndexCache.fetchedAt) < SESSION_INDEX_TTL_MS) {
+      return sessionIndexCache.map;
+    }
+    try {
+      const res = await hostCall('cindy_helper', 'list_sessions', {
+        include_deleted: false,
+        time_field: 'activity', order: 'desc',
+        limit: 80,
+      });
+      if (res.ok && res.data) {
+        const nextMap = new Map();
+        const groups = Array.isArray(res.data.groups)
+          ? res.data.groups
+          : (Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: 'local', sessions: res.data.sessions }] : []);
+        for (const grp of groups) {
+          if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+          if (grp.local && grp.deviceId && grp.deviceId !== 'local') localDeviceId = grp.deviceId;
+          const devId = grp.local || grp.deviceId === "local" ? null : (grp.deviceId || null);
+          for (const s of grp.sessions) {
+            if (!s || !s.id) continue;
+            const parsed = parseScopedSessionId(s.id);
+            const rawId = parsed.rawSessionId;
+            if (!rawId) continue;
+            const status = String(s.status || '').toLowerCase();
+            const entry = {
+              id: scopeSessionId(devId, rawId),
+              queuedCount: Number(s.queuedCount || s.queued_count || 0),
+              rawId,
+              title: s.title || '',
+              status,
+              archived: status === 'archived' || s.archived === true,
+              phase: s.phase || '',
+              source: s.source || '',
+              companion: s.companion || null,
+              companionId: s.companionId || s.botId || '',
+              companionName: s.companionName || s.botName || '',
+              creatorBotId: s.creator_bot_id || s.creatorBotId || '',
+              orcaRole: s.orcaRole || '',
+              taskKind: s.task_kind || s.taskKind || '',
+              parentSessionId: s.parentSessionId || s.parent_session_id || s.leadSessionId || '',
+              sessionUrl: buildSessionUrl(s.id, devId, s.sessionUrl),
+              model: s.model || s.currentModel || s.current_route?.model || s.route?.model || '',
+              workingDir: s.workingDir || s.workdir || '',
+              userSendAt: s.userSendAt || s.user_send_at || '',
+              isLocal: !devId,
+              deviceId: devId,
+              lastActivityAt: s.lastActivityAt || s.updatedAt || s.createdAt || '',
+            };
+            nextMap.set(entry.id, entry);
+          }
+        }
+        if (indexGeneration === generation) sessionIndexCache = { map: nextMap, fetchedAt: now };
+        return nextMap;
+      }
+    } catch {}
+    return sessionIndexCache.map;
+  }
+
+  async function syncLeadHistory(cache, forceRefresh) {
+    const requestId = cache.requestId;
+    cache.dirty = false;
+    const receipts = new Map();
+
+    // Fast single-page load (latest 120 messages) for sub-second cold open
+    const args = {
+      session_ids: [cache.leadSessionId],
+      roles: ['user', 'tool_use', 'tool_result'],
+      order: 'desc',
+      limit: 120,
+      include_rewound: false,
+      include_full_history: false,
+    };
+    const res = await hostCall('cindy_helper', 'get_chat_history', args).catch(error => ({ ok: false, error: error?.message }));
+    if (cache.requestId !== requestId) return;
+    if (!res.ok) {
+      cache.dirty = true;
+      cache.retryAt = getNow() + LIVE_POLL_BYPASS_MS;
+      throw new Error(res.error || 'History unavailable');
+    }
+    cache.retryAt = 0;
+    if (forceRefresh) cache.messagesById.clear();
+    if (res.ok) {
+      const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+      cache.historyHasMore = Boolean(res.data?.hasMore);
+      for (const row of rows) {
+        if (!row || !row.id) continue;
+        if (row.role === 'tool_result') {
+          if (row.toolUseId && !receipts.has(row.toolUseId)) receipts.set(row.toolUseId, row);
+          continue;
+        }
+        cache.messagesById.set(row.id, row);
+      }
+    }
+
+    for (const row of cache.messagesById.values()) {
+      if (row.role === 'tool_use' && row.toolUseId && receipts.has(row.toolUseId)) {
+        const rec = receipts.get(row.toolUseId);
+        cache.messagesById.set(rec.id, rec);
+      }
+    }
+    if (cache.messagesById.size > 600) {
+      const recent = [...cache.messagesById.values()].sort((a,b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, 480);
+      cache.messagesById = new Map(recent.map(m => [m.id, m]));
+    }
+    cache.hasInitialLoad = true;
+    cache.revision = ++serial;
+  }
+
+  async function openingMessage(id) {
+    const cached = openingBySession.get(id);
+    if (cached) return cached;
+    const res = await hostCall('cindy_helper', 'get_chat_history', {
+      session_ids: [id], roles: ['user'], order: 'asc', limit: 1,
+      include_rewound: false, include_full_history: false,
+    }).catch(() => null);
+    const first = res?.ok && res.data?.messages?.[0];
+    if (!first || first.role !== 'user') return null;
+    openingBySession.set(id, first);
+    return first;
+  }
+
+  async function probeChildParent(id, index) {
+    const first = await openingMessage(id);
+    if (!first) return;
+    const scope = parseScopedSessionId(id);
+    const parent = detectUpstreamParent([first], null, index.get(id), false, scope, index);
+    if (!parent) return;
+    childToParentMap.set(id, parent.parentScopedId);
+    if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, parent.parentScopedId);
+  }
+
+  async function resolveActiveChildrenForLead(scopedLeadId, sessionIndexMap) {
+    if (!scopedLeadId || !sessionIndexMap || sessionIndexMap.size === 0) return [];
+    const leadScope = parseScopedSessionId(scopedLeadId);
+    const seenRaw = new Set();
+    const candidates = [];
+
+    for (const item of sessionIndexMap.values()) {
+      if (!item || item.deviceId !== leadScope.deviceId || !item.rawId || seenRaw.has(item.rawId)) continue;
+      seenRaw.add(item.rawId);
+      if (item.rawId === leadScope.rawSessionId) continue;
+      if (item.archived || ['archived','deleted'].includes(item.status)) continue;
+      const src = String(item.source || '').toLowerCase();
+      if (src === 'scheduler' || src === 'plugin-page') continue;
+
+      const isOrcaWorker = isOrcaMember(item);
+      const isCanonicalCompanion = isCompanionRoot(item);
+      const isOrcaLead = String(item.orcaRole || '').toLowerCase() === 'lead';
+      const isActiveSecondaryTicket = !isOrcaWorker && !item.userSendAt && !isOrcaLead && !isCanonicalCompanion;
+      const hasExplicitParent = Boolean(item.parentSessionId);
+
+      if (isCanonicalCompanion || isOrcaLead || (!isOrcaWorker && !isActiveSecondaryTicket && !hasExplicitParent)) continue;
+
+      if (hasExplicitParent) {
+        const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
+        childToParentMap.set(item.id, pScoped);
+        if (item.isLocal) linkWorkerToLead(item.rawId, pScoped);
+      }
+
+      candidates.push({ item, isOrcaWorker });
+    }
+
+    // Never filter or bias by workingDir: cross-partner clone tickets run in each partner's own workspace directory!
+    candidates.sort((a, b) =>
+      (Number(b.isOrcaWorker) - Number(a.isOrcaWorker))
+      || (parseTimestampMs(b.item.lastActivityAt) - parseTimestampMs(a.item.lastActivityAt))
+    );
+
+    const toProbe = [];
+    for (const c of candidates) {
+      const { item } = c;
+      const cachedParent = childToParentMap.get(item.id)
+        || (item.isLocal && workerToLeads.get(item.rawId)?.size > 0 ? [...workerToLeads.get(item.rawId)][0] : '');
+      if (!cachedParent) {
+        toProbe.push(item);
+      }
+    }
+
+    await mapLimited(toProbe, item => probeChildParent(item.id, sessionIndexMap));
+
+    const matched = [];
+    for (const c of candidates) {
+      const { item, isOrcaWorker } = c;
+      let parentId = childToParentMap.get(item.id) || '';
+      if (!parentId) {
+        const leads = item.isLocal && workerToLeads.get(item.rawId);
+        if (leads && leads.size > 0) parentId = [...leads][0];
+      }
+      if (!parentId) continue;
+      const pParsed = parseScopedSessionId(parentId);
+      if (pParsed.scopedId === leadScope.scopedId || pParsed.rawSessionId === leadScope.rawSessionId) {
+        matched.push({
+          id: item.id,
+          rawId: item.rawId,
+          title: item.title || '',
+          kind: isOrcaWorker ? 'worker' : 'ticket',
+          model: item.model || '',
+          phase: item.phase || '',
+          sessionUrl: item.sessionUrl || buildSessionUrl(item.id, item.deviceId),
+          lastActivityAt: item.lastActivityAt || '',
+        });
+      }
+    }
+    return matched;
+  }
+
+  function buildFlowSnapshotModel(
+    scopedLeadId,
+    messages,
+    digestsBySession,
+    workerActBySession,
+    workingDir,
+    locale,
+    sessionIndexMap = null,
+    viewerSessionId = '',
+    injectedChildren = [],
+    upstream = undefined
+  ) {
+    const scopeInfo = parseScopedSessionId(scopedLeadId);
+    const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
+    const leadIndex = sessionIndexMap?.get(scopedLeadId) || null;
+    const leadDigest = digestsBySession.get(scopedLeadId) || null;
+    if (upstream === undefined) upstream = detectUpstreamParent(messages, leadDigest, leadIndex, false, scopeInfo, sessionIndexMap);
+    const upstreamParentIds = new Set(upstream ? [upstream.parentRawSid] : []);
+    const leadLive = !scopeInfo.isRemote ? (liveTaskState.get(scopeInfo.rawSessionId) || null) : null;
+    const leadTool = !scopeInfo.isRemote ? (liveToolActivity.get(scopeInfo.rawSessionId) || null) : null;
+
+    const toolResultsByUseId = new Map();
+    const aliasToCanonical = new Map();
+    const knownMetaBySid = new Map();
+    const nowMs = getNow();
+    let lastRealUserTurnAt = 0;
+
+    for (const msg of messages) {
+      if (!msg) continue;
+      if (msg.role === 'tool_result' && msg.toolUseId) {
+        toolResultsByUseId.set(msg.toolUseId, msg);
+      } else if (isRealHumanUserMessage(msg)) {
+        const ts = parseTimestampMs(msg.createdAt);
+        if (ts > lastRealUserTurnAt) lastRealUserTurnAt = ts;
+      }
+    }
+
+    // Pass 1: discover real worker / ticket / cross-session ids from tool results & reports
+    for (const msg of messages) {
+      if (!msg) continue;
+      if (msg.role === 'tool_use') {
+        const norm = extractNormalizedToolCall(msg.content);
+        if (!norm) continue;
+        const resMsg = msg.toolUseId ? toolResultsByUseId.get(msg.toolUseId) : null;
+        const payload = resMsg ? parseToolResultPayload(resMsg.content) : null;
+        if (norm.channel === 'orca') {
+          const list = Array.isArray(payload?.workers)
+            ? payload.workers
+            : (Array.isArray(payload?.results) ? payload.results : (payload ? [payload] : []));
+          for (const item of list) {
+            const rec = extractWorkerRecordFields(item);
+            if (!rec) continue;
+            if (rec.sessionId) {
+              if (rec.workerId) aliasToCanonical.set(rec.workerId, rec.sessionId);
+              const prev = knownMetaBySid.get(rec.sessionId) || {};
+              knownMetaBySid.set(rec.sessionId, {
+                sessionId: rec.sessionId,
+                workerId: rec.workerId || prev.workerId || '',
+                role: rec.role || prev.role || '',
+                label: rec.label || prev.label || '',
+                title: rec.title || prev.title || '',
+                model: rec.model || prev.model || '',
+                archived: rec.status === 'archived' || rec.status === 'deleted' || Boolean(prev.archived),
+              });
+            }
+          }
+        } else if (norm.channel === 'session') {
+          const sid = sessionTarget(norm.input, payload, sessionIndexMap, scopeInfo);
+          if (norm.input.receipt_status || upstreamParentIds.has(sid)) continue;
+          if (sid) {
+            const prev = knownMetaBySid.get(sid) || {};
+            const tTitle = payload?.target_title || payload?.title || norm.input?.title || prev.title || '';
+            knownMetaBySid.set(sid, {
+              sessionId: sid,
+              workerId: sid,
+              role: tTitle || prev.role || '',
+              label: prev.label || '',
+              title: tTitle || prev.title || '',
+              model: payload?.model || payload?.current_route?.model || norm.input?.model || prev.model || '',
+              sessionUrl: payload?.sessionUrl || payload?.session_url || prev.sessionUrl || '',
+              archived: String(payload?.status || '').toLowerCase() === 'archived' || Boolean(prev.archived),
+            });
+          }
+        }
+      } else if (msg.role === 'user') {
+        for (const rep of extractWorkerReportInfos(msg)) {
+          if (rep.senderSessionId && rep.workerId && !upstreamParentIds.has(rep.senderSessionId)) {
+            aliasToCanonical.set(rep.workerId, rep.senderSessionId);
+          }
+        }
+      }
+    }
+
+    const nodesMap = new Map();
+    const events = [];
+
+    const leadNode = {
+      id: scopedLeadId,
+      sessionId: scopedLeadId,
+      rawSessionId: scopeInfo.rawSessionId,
+      kind: 'lead',
+      stage: 0,
+      role: String(locale || '').toLowerCase().startsWith('en') ? 'Lead' : '主控',
+      title: leadDigest?.title || leadIndex?.title || (String(locale || '').toLowerCase().startsWith('en') ? 'Current Task' : '当前任务'),
+      phase: normalizePhase(leadDigest?.phase || leadIndex?.phase, leadLive),
+      modelDisplay: formatModelDisplay(
+        leadDigest?.current_route?.model || leadDigest?.currentRoute?.model || leadDigest?.model || leadIndex?.model || ''
+      ),
+      liveToolHuman: leadTool && leadTool.inFlight ? leadTool.human : null,
+      sessionUrl: buildSessionUrl(scopedLeadId, scopeInfo.deviceId, leadDigest?.sessionUrl, leadIndex?.sessionUrl),
+      dispatchCount: 0,
+      reportCount: 0,
+      reworkCount: 0,
+      workerCount: 0,
+      activeWorkerCount: 0,
+      lastActivityAt: 0,
+    };
+    nodesMap.set(leadNode.id, leadNode);
+
+    function resolveCanonical(rawSid, workerId, role, label, kind) {
+      if (rawSid) return aliasToCanonical.get(rawSid) || rawSid;
+      if (workerId && aliasToCanonical.has(workerId)) return aliasToCanonical.get(workerId);
+      if (workerId && isSessionIdLike(workerId)) return parseScopedSessionId(workerId).rawSessionId;
+      if (workerId) return workerId;
+      return `provisional:${kind}:${normalizeRoleKey(label || role) || 'member'}`;
+    }
+
+    function ensureWorker({ sessionId, workerId, role, label, title, kind = 'worker', sessionUrl = '' }) {
+      const rawSid = sessionId ? parseScopedSessionId(sessionId).rawSessionId : '';
+      let id = resolveCanonical(rawSid, workerId, role, label, kind);
+      let node = nodesMap.get(id);
+      if (!node && !rawSid && role) {
+        // Match existing ticket/session/subagent node by normalized role key when report omits sessionId
+        const rk = normalizeRoleKey(role);
+        for (const cand of nodesMap.values()) {
+          if (cand.kind === 'lead') continue;
+          if (rk && (normalizeRoleKey(cand.role) === rk || normalizeRoleKey(cand.title) === rk)) {
+            node = cand;
+            id = cand.id;
+            break;
+          }
+        }
+      }
+      // Orca worker IDs are routing handles, not chat session IDs.
+      const effectiveRawSid = aliasToCanonical.get(rawSid || workerId) || rawSid ||
+        (kind !== 'worker' && isSessionIdLike(id) ? parseScopedSessionId(id).rawSessionId : '');
+      const scopedSid = effectiveRawSid ? scopeSessionId(scopeInfo.deviceId, effectiveRawSid) : null;
+      const meta = effectiveRawSid ? knownMetaBySid.get(effectiveRawSid) : null;
+      const parsedT = parseWorkerTitle(title || meta?.title || '');
+
+      const defaultRoleByKind = {
+        ticket: '独立工单',
+        session: '跨会话协同',
+        subagent: '子任务',
+        workflow: '动态工作流',
+        swarm: '蜂群成员',
+        worker: '成员',
+      };
+
+      if (!node) {
+        const rawFinalRole = role || meta?.role || parsedT.role || label || meta?.label || defaultRoleByKind[kind] || '成员';
+        const cleanFinalRole = sanitizeHumanText(rawFinalRole, 22) || rawFinalRole;
+        const finalLabel = label || meta?.label || parsedT.label || '';
+        node = {
+          id,
+          sessionId: scopedSid,
+          rawSessionId: effectiveRawSid || null,
+          workerId: workerId || meta?.workerId || null,
+          kind,
+          role: clipChars(cleanFinalRole, 18),
+          label: finalLabel,
+          title: title || meta?.title || cleanFinalRole,
+          stage: 1,
+          phase: 'idle',
+          syntheticPhase: '',
+          queuedCount: 0,
+          dispatchCount: 0,
+          reportCount: 0,
+          reworkCount: 0,
+          lastReportStatus: 'ok',
+          latestDispatchRaw: '',
+          latestOutputRaw: '',
+          reworkReasonRaw: '',
+          errorText: '',
+          docPaths: [],
+          relatedDocPath: null,
+          milestones: [],
+          rawLogs: [],
+          liveToolHuman: null,
+          sessionUrl: sessionUrl || meta?.sessionUrl || (scopedSid ? buildSessionUrl(scopedSid, scopeInfo.deviceId) : ''),
+          archived: Boolean(meta?.archived),
+          sessionIndexMatched: false,
+          isCanonicalCompanion: false,
+          isCurrentSession: false,
+          startedAt: 0,
+          lastDispatchAt: 0,
+          lastReportAt: 0,
+          lastActivityAt: 0,
+        };
+        node.stage = classifyNodeStage(node);
+        nodesMap.set(id, node);
+      } else {
+        if (scopedSid && !node.sessionId) {
+          node.sessionId = scopedSid;
+          node.rawSessionId = effectiveRawSid;
+          node.sessionUrl = sessionUrl || meta?.sessionUrl || buildSessionUrl(scopedSid, scopeInfo.deviceId);
+        } else if (sessionUrl && !node.sessionUrl) {
+          node.sessionUrl = sessionUrl;
+        }
+        // Preserve 'ticket' over generic 'session' when a session-origin report arrives later
+        if (kind === 'ticket' && node.kind === 'session') {
+          node.kind = 'ticket';
+        }
+        const genericNames = new Set(['成员', 'Worker', '独立工单', '跨会话协同', '子任务']);
+        if (role && genericNames.has(node.role)) {
+          const cleanR = sanitizeHumanText(role, 22) || role;
+          node.role = clipChars(cleanR, 18);
+          node.stage = classifyNodeStage(node);
+        }
+        if (meta?.archived) node.archived = true;
+      }
+      if (effectiveRawSid) aliasToCanonical.set(effectiveRawSid, id);
+      return node;
+    }
+
+    // Track confirmed rework signals (needs_fix report followed by re-dispatch, or explicit return stamp)
+    const needsFixByWorker = new Map();
+
+    for (const msg of messages) {
+      if (!msg) continue;
+      const tsMs = parseTimestampMs(msg.createdAt);
+
+      if (msg.role === 'tool_use') {
+        const norm = extractNormalizedToolCall(msg.content);
+        if (!norm) continue;
+        const { channel, action, input } = norm;
+        const resMsg = msg.toolUseId ? toolResultsByUseId.get(msg.toolUseId) : null;
+        const payload = resMsg ? parseToolResultPayload(resMsg.content) : null;
+
+        if (channel === 'orca') {
+          if (action === 'create_workers') {
+            const specs = Array.isArray(input.workers) ? input.workers : [];
+            const resArr = Array.isArray(payload?.workers) ? payload.workers : (Array.isArray(payload?.results) ? payload.results : []);
+            const count = Math.max(specs.length, resArr.length);
+            for (let i = 0; i < count; i++) {
+              const spec = specs[i] || {};
+              const rec = extractWorkerRecordFields(resArr[i] || {}) || {};
+              if (!rec.sessionId && !rec.workerId && (resArr[i]?.ok === false || resArr[i]?.created === false)) continue;
+              const node = ensureWorker({
+                sessionId: rec.sessionId,
+                workerId: rec.workerId,
+                role: spec.role || rec.role || spec.label || `成员${i + 1}`,
+                label: spec.label || rec.label || '',
+                title: rec.title,
+              });
+              node.dispatchCount += 1;
+              if (tsMs > 0) {
+                node.startedAt = tsMs;
+                node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+              }
+              node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+              const brief = spec.initial_task || spec.task || spec.message || '';
+              if (brief) node.latestDispatchRaw = brief;
+              leadNode.dispatchCount += 1;
+              events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(brief), text: brief });
+            }
+          } else if (action === 'create_worker') {
+            const rec = extractWorkerRecordFields(payload || {}) || {};
+            if (rec.sessionId || rec.workerId || !(resMsg?.isError || payload?.ok === false)) {
+              const node = ensureWorker({
+                sessionId: rec.sessionId,
+                workerId: rec.workerId,
+                role: input.role || rec.role || input.label || '成员',
+                label: input.label || rec.label || '',
+                title: rec.title,
+              });
+              node.dispatchCount += 1;
+              if (tsMs > 0) {
+                node.startedAt = tsMs;
+                node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+              }
+              node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+              const brief = input.initial_task || input.task || input.message || '';
+              if (brief) node.latestDispatchRaw = brief;
+              leadNode.dispatchCount += 1;
+              events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(brief), text: brief });
+            }
+          } else if (action === 'send_to_worker' || action === 'interrupt_worker') {
+            const rec = extractWorkerRecordFields(payload || {}) || {};
+            const rawTarget = input.target_session_id || payload?.target_session_id || '';
+            const wid = rec.workerId || input.worker_id || '';
+            const sid = rec.sessionId || aliasToCanonical.get(wid) ||
+              (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : '');
+            if (!sid && !wid) continue;
+            const node = ensureWorker({
+              sessionId: sid,
+              workerId: wid,
+              role: rec.role || parseWorkerTitle(rec.title || payload?.target_title || '').role,
+              label: rec.label,
+              title: rec.title || payload?.target_title || '',
+            });
+            const body = typeof input.message === 'string' ? input.message : '';
+            const stamp = flowStamp(body);
+            // Strictly distinguish confirmed review rejection / explicit return stamp from normal multi-round follow-ups!
+            const isExplicitRework = Boolean(
+              stamp?.kind === 'return'
+              || needsFixByWorker.get(node.id)
+            );
+            if (isExplicitRework) {
+              node.reworkCount += 1;
+              node.reworkReasonRaw = body;
+              needsFixByWorker.delete(node.id);
+            }
+            node.dispatchCount += 1;
+            if (tsMs > 0) {
+              node.startedAt = tsMs;
+              node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+            }
+            node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            if (body) node.latestDispatchRaw = body;
+            leadNode.dispatchCount += 1;
+            events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp, text: body });
+          }
+        } else if (channel === 'session') {
+          const sid = sessionTarget(input, payload, sessionIndexMap, scopeInfo);
+          // Replies sent back to the creator are not new assignments.
+          if (input.receipt_status || upstreamParentIds.has(sid)) continue;
+          const wakeKind = String(payload?.wake_kind || payload?.wakeKind || '').toLowerCase();
+          const hasInputTarget = Boolean(input.target_session_id || input.session_id || input.sessionId || input.partner_id || input.bot_id || input.recipient);
+          const kind = (wakeKind === 'created' || !hasInputTarget) ? 'ticket' : 'session';
+          const dispatchBody = typeof input.message === 'string'
+            ? input.message
+            : (typeof input.prompt === 'string' ? input.prompt : (typeof input.task === 'string' ? input.task : ''));
+          const rawRole = payload?.target_title || payload?.title || input.title || payload?.partner_name || input.partner_name || payload?.target_name || '';
+          const fallbackRole = sanitizeHumanText(dispatchBody, 16) || (kind === 'ticket' ? '独立工单' : '跨会话协同');
+          const node = ensureWorker({
+            sessionId: sid,
+            workerId: sid || msg.toolUseId || `${kind}-${events.length + 1}`,
+            role: rawRole || fallbackRole,
+            label: kind,
+            title: payload?.target_title || input.title || rawRole || fallbackRole,
+            kind,
+            sessionUrl: payload?.sessionUrl || payload?.session_url || '',
+          });
+          node.dispatchCount += 1;
+          if (tsMs > 0) {
+            node.startedAt = tsMs;
+            node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+          }
+          node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+          if (dispatchBody) node.latestDispatchRaw = dispatchBody;
+          if (String(payload?.status || '').toLowerCase() === 'archived') node.archived = true;
+          if (resMsg?.isError || payload?.ok === false) {
+            node.syntheticPhase = 'error';
+            node.errorText = extractResultText(payload) || '派单执行失败';
+          } else {
+            node.syntheticPhase = 'running';
+          }
+          leadNode.dispatchCount += 1;
+          events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(dispatchBody), text: dispatchBody });
+        } else if (channel === 'workflow') {
+          const wfId = payload?.workflowId || payload?.taskId || msg.toolUseId || `wf-${events.length + 1}`;
+          const desc = typeof input.Description === 'string' ? input.Description : (typeof input.description === 'string' ? input.description : '');
+          const node = ensureWorker({
+            sessionId: isSessionIdLike(wfId) ? wfId : '',
+            workerId: String(wfId),
+            role: sanitizeHumanText(desc, 18) || '动态工作流',
+            label: 'workflow',
+            title: desc || '动态工作流',
+            kind: 'workflow',
+          });
+          node.dispatchCount += 1;
+          if (tsMs > 0) {
+            node.startedAt = tsMs;
+            node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+          }
+          node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+          if (desc) node.latestDispatchRaw = desc;
+          if (!resMsg) {
+            node.syntheticPhase = 'running';
+          } else {
+            const resText = extractResultText(payload);
+            const st = String(payload?.status || '').toLowerCase();
+            const resTs = parseTimestampMs(resMsg.createdAt) || tsMs;
+            if (resMsg.isError || payload?.ok === false || st === 'failed' || st === 'error') {
+              node.reportCount += 1;
+              if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+              node.syntheticPhase = 'error';
+              node.errorText = resText || '工作流执行失败';
+            } else if (payload?.background === true || st === 'running' || st === 'started') {
+              node.syntheticPhase = 'running';
+            } else {
+              node.reportCount += 1;
+              if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+              node.syntheticPhase = 'done';
+              if (resText) {
+                node.latestOutputRaw = resText;
+                for (const dp of extractDocPathsFromText(resText, workingDir)) {
+                  if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+                }
+              }
+              node.lastActivityAt = Math.max(node.lastActivityAt, resTs);
+            }
+          }
+          leadNode.dispatchCount += 1;
+          events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: null, text: desc });
+        } else if (channel === 'swarm') {
+          const baseName = typeof input.name === 'string' && input.name.trim() ? input.name.trim() : '蜂群成员';
+          const brief = typeof input.brief === 'string' ? input.brief : '';
+          const tasks = Array.isArray(input.tasks) && input.tasks.length > 0 ? input.tasks : null;
+          const count = tasks ? tasks.length : Math.max(1, Math.min(12, Number(input.n || 1)));
+          const resList = Array.isArray(payload?.workers) ? payload.workers : (Array.isArray(payload?.members) ? payload.members : []);
+          for (let i = 0; i < count; i++) {
+            const shardName = count > 1 ? `${baseName}-${i + 1}` : baseName;
+            const rec = extractWorkerRecordFields(resList[i] || (count === 1 ? payload : {}) || {}) || {};
+            const sliceBrief = tasks ? `${brief}\n${String(tasks[i] || '')}`.trim() : brief;
+            const node = ensureWorker({
+              sessionId: rec.sessionId,
+              workerId: rec.workerId || `${msg.toolUseId || 'swarm'}-${shardName}`,
+              role: rec.role || shardName,
+              label: shardName,
+              title: rec.title || shardName,
+              kind: 'swarm',
+            });
+            node.dispatchCount += 1;
+            if (tsMs > 0) {
+              node.startedAt = tsMs;
+              node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+            }
+            node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            if (sliceBrief) node.latestDispatchRaw = sliceBrief;
+            if (resMsg?.isError || payload?.ok === false) {
+              node.syntheticPhase = 'error';
+              node.errorText = extractResultText(payload) || '拉起蜂群失败';
+            } else {
+              node.syntheticPhase = 'running';
+            }
+            leadNode.dispatchCount += 1;
+            events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: null, text: sliceBrief });
+          }
+        } else if (channel === 'subagent') {
+          const subId = payload?.conversationId || payload?.sessionId || payload?.agentId || input.Recipient || input.conversationId || msg.toolUseId || `sub-${events.length + 1}`;
+          const role = input.Role || input.TypeName || input.subagent_type || input.description || '子任务';
+          const prompt = input.Prompt || input.Message || input.prompt || input.description || '';
+          const node = ensureWorker({
+            sessionId: isSessionIdLike(subId) ? subId : '',
+            workerId: String(subId),
+            role,
+            label: input.TypeName || 'subagent',
+            kind: 'subagent',
+          });
+          node.dispatchCount += 1;
+          if (tsMs > 0) {
+            node.startedAt = tsMs;
+            node.lastDispatchAt = Math.max(node.lastDispatchAt, tsMs);
+          }
+          node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+          if (prompt) node.latestDispatchRaw = prompt;
+          if (!resMsg) {
+            node.syntheticPhase = 'running';
+          } else {
+            const resText = extractResultText(payload);
+            const st = String(payload?.status || '').toLowerCase();
+            const resTs = parseTimestampMs(resMsg.createdAt) || tsMs;
+            const isExplicitDone = st === 'done' || st === 'completed' || st === 'finished' || payload?.done === true;
+            const isExplicitRunning = st === 'started' || st === 'running' || st === 'queued' || st === 'pending' || payload?.background === true;
+            const isAsyncLaunchTool = action === 'invoke_subagent' || action === 'spawn_agent';
+            const looksLikeLaunchAck = isAsyncLaunchTool && !isExplicitDone && (
+              isExplicitRunning
+              || !resText
+              || resText.length < 18
+              || /^(?:subagent|agent)\s+(?:started|launched|invoked|running)/i.test(resText)
+            );
+            if (resMsg.isError || payload?.ok === false || st === 'failed' || st === 'error') {
+              node.reportCount += 1;
+              if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+              node.syntheticPhase = 'error';
+              node.errorText = resText || '子任务执行失败';
+            } else if (!looksLikeLaunchAck) {
+              node.reportCount += 1;
+              if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
+              node.syntheticPhase = 'done';
+              if (resText) {
+                node.latestOutputRaw = resText;
+                for (const dp of extractDocPathsFromText(resText, workingDir)) {
+                  if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+                }
+              }
+              node.lastActivityAt = Math.max(node.lastActivityAt, resTs);
+            } else {
+              node.syntheticPhase = 'running';
+            }
+          }
+          leadNode.dispatchCount += 1;
+          events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: null, text: prompt });
+        }
+      } else if (msg.role === 'user') {
+        const reports = extractWorkerReportInfos(msg);
+        for (const rep of reports) {
+          if (upstreamParentIds.has(rep.senderSessionId)) continue;
+          if (rep.reportKind === 'session') {
+            const partner = !rep.senderSessionId && partnerOfMessage(msg, sessionIndexMap, scopeInfo);
+            const sid = rep.senderSessionId || partner?.rawId || parseScopedSessionId(partner?.id).rawSessionId;
+            if (upstreamParentIds.has(sid) || (!sid && upstream?.title &&
+                companionKey(rep.senderLabel) === companionKey(upstream.title))) continue;
+            const known = sid ? nodesMap.get(sid) : null;
+            const matched = !sid && rep.senderLabel && [...nodesMap.values()].find(n =>
+              n.dispatchCount && companionKey(n.role) === companionKey(rep.senderLabel));
+            if (!rep.hasReceipt && !known?.dispatchCount && !matched) continue;
+            rep.senderSessionId = sid || matched?.rawSessionId || '';
+          }
+          const node = ensureWorker({
+            sessionId: rep.senderSessionId,
+            workerId: rep.workerId,
+            role: rep.senderLabel || (rep.reportKind === 'session' ? '独立工单' : '成员'),
+            kind: rep.reportKind || 'worker',
+          });
+          const rStatus = rep.blocked ? 'blocked' : classifyReportStatus(rep.text, rep.failed);
+          node.reportCount += 1;
+          node.lastReportStatus = rStatus;
+          node.latestOutputRaw = rep.text;
+          if (tsMs > 0) node.lastReportAt = Math.max(node.lastReportAt, tsMs);
+          node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+          if (rStatus === 'error') {
+            node.syntheticPhase = 'error';
+            node.errorText = rep.text;
+          } else if (rStatus === 'blocked') {
+            node.syntheticPhase = 'waiting';
+          } else {
+            node.syntheticPhase = 'done';
+          }
+          for (const dp of extractDocPathsFromText(rep.text, workingDir)) {
+            if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+          }
+          if (rStatus === 'needs_fix') {
+            needsFixByWorker.set(node.id, rep.text);
+          }
+          leadNode.reportCount += 1;
+          events.push({ kind: 'report', fromId: node.id, toId: leadNode.id, workerId: node.id, tsMs, stamp: rep.stamp, text: rep.text, status: rStatus });
+        }
+      }
+    }
+
+    // Merge active resident Orca workers & unarchived secondary tickets discovered from session index
+    // (guarantees zero misses on long sessions where workers were spawned >120 messages ago!)
+    if (Array.isArray(injectedChildren) && injectedChildren.length > 0) {
+      for (const ch of injectedChildren) {
+        if (!ch || !ch.rawId || upstreamParentIds.has(ch.rawId)) continue;
+        const parsedT = parseWorkerTitle(ch.title || '');
+        const existingMeta = knownMetaBySid.get(ch.rawId) || {};
+        if (ch.model && !existingMeta.model) {
+          knownMetaBySid.set(ch.rawId, { ...existingMeta, sessionId: ch.rawId, model: ch.model, title: ch.title || existingMeta.title || '' });
+        }
+        const node = ensureWorker({
+          sessionId: ch.id,
+          workerId: ch.rawId,
+          role: parsedT.role || ch.title || (ch.kind === 'worker' ? '协同成员' : '独立工单'),
+          label: parsedT.label || ch.kind,
+          title: ch.title || parsedT.role || '',
+          kind: ch.kind || 'worker',
+          sessionUrl: ch.sessionUrl || '',
+        });
+        if (node.dispatchCount === 0) node.dispatchCount = 1;
+        const chTs = parseTimestampMs(ch.lastActivityAt || '');
+        if (chTs > node.lastActivityAt) node.lastActivityAt = chTs;
+        if (!node.startedAt && chTs > 0) node.startedAt = chTs;
+      }
+    }
+
+    // Collect explicit [flow <feature> return <ref>] roleLinks
+    const returnPairs = new Map();
+    for (const ev of events) {
+      if (!ev.stamp || !ev.stamp.ref || ev.stamp.kind !== 'return' || !ev.workerId) continue;
+      const key = `${ev.stamp.feature}::${ev.stamp.ref}`;
+      if (!returnPairs.has(key)) returnPairs.set(key, { fromIds: new Set(), toIds: new Set() });
+      const bucket = returnPairs.get(key);
+      if (ev.kind === 'report') bucket.fromIds.add(ev.workerId);
+      if (ev.kind === 'dispatch') bucket.toIds.add(ev.workerId);
+    }
+    const roleLinksMap = new Map();
+    for (const bucket of returnPairs.values()) {
+      if (bucket.fromIds.size === 1 && bucket.toIds.size === 1) {
+        const fromId = [...bucket.fromIds][0];
+        const toId = [...bucket.toIds][0];
+        if (fromId !== toId && nodesMap.has(fromId) && nodesMap.has(toId)) {
+          const lk = `${fromId}->${toId}`;
+          const prev = roleLinksMap.get(lk) || { id: lk, kind: 'return', fromId, toId, count: 0 };
+          prev.count += 1;
+          roleLinksMap.set(lk, prev);
+        }
+      }
+    }
+    const roleLinks = [...roleLinksMap.values()];
+    for (const rl of roleLinks) {
+      const target = nodesMap.get(rl.toId);
+      if (target && target.reworkCount < rl.count) target.reworkCount = rl.count;
+    }
+
+    // Enrich nodes with session index, selective live digests & tools, then split into active canvas vs wrappedUp
+    const workers = [];
+    const wrappedWorkers = [];
+    const allDownstreamIds = new Set();
+
+    for (const node of nodesMap.values()) {
+      if (node.kind === 'lead' || upstreamParentIds.has(node.rawSessionId)) continue;
+      if (node.rawSessionId) allDownstreamIds.add(node.rawSessionId);
+
+      const idxMeta = sessionIndexMap
+        ? (sessionIndexMap.get(node.sessionId) || null)
+        : null;
+      const dg = node.sessionId ? digestsBySession.get(node.sessionId) : null;
+      const localRaw = !scopeInfo.isRemote ? node.rawSessionId : null;
+      const liveSt = localRaw ? (liveTaskState.get(localRaw) || null) : null;
+      const liveTool = localRaw ? (liveToolActivity.get(localRaw) || null) : null;
+      const liveTrail = localRaw ? (liveWorkerTrail.get(localRaw) || null) : null;
+      const histAct = node.sessionId ? (workerActBySession.get(node.sessionId) || null) : null;
+
+      if (viewerScope && (
+        node.sessionId === viewerScope.scopedId
+        || (node.rawSessionId && node.rawSessionId === viewerScope.rawSessionId)
+        || node.id === viewerScope.rawSessionId
+      )) {
+        node.isCurrentSession = true;
+      }
+
+      const genericNames = new Set(['成员', 'Worker', '独立工单', '跨会话协同', '子任务']);
+      if (idxMeta) {
+        node.sessionIndexMatched = true;
+        node.queuedCount = idxMeta.queuedCount || 0;
+        if (isCompanionRoot(idxMeta)) {
+          node.isCanonicalCompanion = true;
+        }
+        const parsedIdx = parseWorkerTitle(idxMeta.title || '');
+        if (parsedIdx.role && genericNames.has(node.role)) {
+          node.role = clipChars(sanitizeHumanText(parsedIdx.role, 22) || parsedIdx.role, 18);
+          node.stage = classifyNodeStage(node);
+        }
+        if (idxMeta.title && (!node.title || genericNames.has(node.title))) node.title = idxMeta.title;
+        if (idxMeta.archived) node.archived = true;
+        if (idxMeta.sessionUrl && !node.sessionUrl) node.sessionUrl = idxMeta.sessionUrl;
+        const idxTs = parseTimestampMs(idxMeta.lastActivityAt || '');
+        if (idxTs > node.lastActivityAt) node.lastActivityAt = idxTs;
+      }
+
+      if (dg) {
+        if (isCompanionRoot(dg)) {
+          node.isCanonicalCompanion = true;
+        }
+        const parsed = parseWorkerTitle(dg.title || '');
+        if (parsed.role && genericNames.has(node.role)) {
+          node.role = clipChars(sanitizeHumanText(parsed.role, 22) || parsed.role, 18);
+          node.stage = classifyNodeStage(node);
+        }
+        if (dg.title) node.title = dg.title;
+        if (String(dg.status || '').toLowerCase() === 'archived' || dg.archived === true) {
+          node.archived = true;
+        }
+        node.queuedCount = Number(dg.queued_count ?? dg.queuedCount ?? node.queuedCount ?? 0);
+        if (dg.error) node.errorText = typeof dg.error === 'string' ? dg.error : (dg.error.message || '');
+        if (dg.sessionUrl) node.sessionUrl = dg.sessionUrl;
+        const dgTs = parseTimestampMs(dg.lastActivityAt || dg.updatedAt || '');
+        if (dgTs > node.lastActivityAt) node.lastActivityAt = dgTs;
+      }
+
+      if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = 'worker';
+      const rawStateSource = dg?.phase || idxMeta?.phase || '';
+      if (dg || liveSt || rawStateSource) {
+        node.phase = normalizePhase(rawStateSource, liveSt);
+        if ((node.kind === 'ticket' || node.kind === 'session') && node.archived && node.phase === 'idle') {
+          node.phase = 'done';
+        }
+        if (node.syntheticPhase === 'waiting' && node.phase === 'idle') {
+          node.phase = 'waiting';
+        } else if (node.syntheticPhase === 'error' && (node.phase === 'idle' || node.phase === 'done') && !liveSt) {
+          node.phase = 'error';
+        } else if (node.reportCount > 0 && node.phase === 'idle') {
+          node.phase = 'done';
+        }
+      } else if (node.archived && (node.kind === 'ticket' || node.kind === 'session')) {
+        node.phase = node.syntheticPhase === 'error' ? 'error' : 'done';
+      } else {
+        node.phase = node.syntheticPhase || (node.reportCount > 0 ? 'done' : 'idle');
+      }
+
+      const awaitingFollowUp = Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0);
+      if (awaitingFollowUp && node.reportCount && ['idle', 'done'].includes(node.phase)) {
+        node.phase = 'running';
+      }
+      if (liveTool && liveTool.inFlight) {
+        node.liveToolHuman = liveTool.human;
+        if (node.phase === 'idle' || node.phase === 'done') node.phase = 'running';
+      } else if (histAct?.latestTool && node.phase === 'running') {
+        node.liveToolHuman = histAct.latestTool.human;
+      }
+
+      if (histAct) {
+        if (!node.latestOutputRaw && histAct.latestAssistant) node.latestOutputRaw = histAct.latestAssistant;
+        if (!node.errorText && histAct.latestError) node.errorText = histAct.latestError;
+        for (const dp of histAct.docPaths || []) {
+          if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
+        }
+        node.rawLogs = (histAct.rawLogs || []).slice(-6);
+      }
+      if (liveTrail && liveTrail.length > 0) {
+        const recentTrail = liveTrail.slice(-4).map((t) => ({
+          timestamp: new Date(t.tsMs || Date.now()).toISOString(),
+          kind: t.error ? 'error' : 'tool',
+          label: t.label || 'step',
+          text: t.human?.detail || '',
+          raw: t.raw || '',
+        }));
+        node.rawLogs = [...node.rawLogs, ...recentTrail].slice(-8);
+      }
+
+      node.relatedDocPath = node.docPaths[0] || null;
+      node.shortStatus = buildNodeShortStatus(node, locale);
+      node.cardSummary = buildNodeCardSummary(node, locale);
+      node.humanSummary = buildNodeHumanSummary(node, locale);
+      node.reworkSummary = node.reworkReasonRaw ? sanitizeHumanText(node.reworkReasonRaw, 88) : '';
+      const histRounds = node.isCanonicalCompanion ? 0 : (roundsBySession.get(node.sessionId) ?? histAct?.userTurnCount ?? 0);
+      const roundCount = Math.max(1, node.dispatchCount || 0, histRounds);
+      const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs });
+      const isUnarchivedIndependent = !node.archived && (
+        node.kind === 'ticket'
+        || (node.kind === 'session' && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion)
+      );
+      const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp &&
+        !node.queuedCount && node.phase === 'done' && !['blocked', 'needs_fix'].includes(node.lastReportStatus);
+      const hasReportSummary = Boolean(node.latestOutputRaw && node.latestOutputRaw.trim().length >= 8);
+
+      if (wrappedUp) {
+        wrappedWorkers.push({
+          id: node.id,
+          sessionId: node.sessionId,
+          rawSessionId: node.rawSessionId,
+          kind: node.kind,
+          role: node.role,
+          phase: node.phase,
+          archived: Boolean(node.archived),
+          roundCount,
+          cardSummary: node.cardSummary,
+          relatedDocPath: node.relatedDocPath,
+          sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
+          lastActivityAt: node.lastActivityAt,
+          wrappedUp: true,
+        });
+        continue;
+      }
+
+      const rawModel = (
+        dg?.current_route?.model
+        || dg?.currentRoute?.model
+        || dg?.model
+        || idxMeta?.model
+        || (node.rawSessionId ? knownMetaBySid.get(node.rawSessionId)?.model : '')
+        || ''
+      );
+      const modelDisplay = formatModelDisplay(rawModel);
+
+      // Clean out raw fields from canvas payload so nothing noisy leaks
+      workers.push({
+        id: node.id,
+        sessionId: node.sessionId,
+        rawSessionId: node.rawSessionId,
+        kind: node.kind,
+        stage: node.stage,
+        role: node.role,
+        label: node.label,
+        phase: node.phase,
+        modelDisplay,
+        archived: Boolean(node.archived),
+        isCurrentSession: Boolean(node.isCurrentSession),
+        needsWrapUp,
+        hasReportSummary,
+        wrappedUp: false,
+        roundCount,
+        reworkCount: node.reworkCount,
+        dispatchCount: node.dispatchCount,
+        reportCount: node.reportCount,
+        queuedCount: node.queuedCount,
+        shortStatus: node.shortStatus,
+        cardSummary: node.cardSummary,
+        humanSummary: node.humanSummary,
+        reworkSummary: node.reworkSummary,
+        relatedDocPath: node.relatedDocPath,
+        docPaths: node.docPaths.slice(0, 4),
+        sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
+        rawLogs: node.rawLogs,
+        startedAt: node.startedAt || node.lastActivityAt || 0,
+        lastActivityAt: node.lastActivityAt,
+      });
+    }
+
+    wrappedWorkers.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+
+    const runningWorkers = workers.filter((w) => w.phase === 'running').length;
+    const waitingWorkers = workers.filter((w) => w.phase === 'waiting').length;
+    const needsWrapCount = workers.filter((w) => w.needsWrapUp).length;
+    const doneWorkers = workers.filter((w) => w.phase === 'done' || (w.phase === 'idle' && Number(w.reportCount || 0) > 0)).length;
+    const activeWorkers = runningWorkers + waitingWorkers;
+    const reworkTotal = workers.reduce((sum, w) => sum + Number(w.reworkCount || 0), 0);
+
+    leadNode.workerCount = workers.length;
+    leadNode.activeWorkerCount = activeWorkers;
+    leadNode.runningWorkerCount = runningWorkers;
+    leadNode.waitingWorkerCount = waitingWorkers;
+    leadNode.doneWorkerCount = doneWorkers;
+    leadNode.shortStatus = buildNodeShortStatus(leadNode, locale);
+    leadNode.cardSummary = leadNode.shortStatus;
+    leadNode.humanSummary = buildNodeHumanSummary(leadNode, locale);
+
+    return {
+      lead: {
+        id: leadNode.id,
+        sessionId: leadNode.sessionId,
+        kind: 'lead',
+        roundCount: Math.max(1, messages.filter(isRealHumanUserMessage).length),
+        stage: 0,
+        role: leadNode.role,
+        title: leadNode.title,
+        phase: leadNode.phase,
+        modelDisplay: leadNode.modelDisplay || null,
+        shortStatus: leadNode.shortStatus,
+        cardSummary: leadNode.cardSummary,
+        humanSummary: leadNode.humanSummary,
+        sessionUrl: leadNode.sessionUrl,
+        workerCount: workers.length,
+        activeWorkerCount: activeWorkers,
+        runningWorkerCount: runningWorkers,
+        waitingWorkerCount: waitingWorkers,
+        doneWorkerCount: doneWorkers,
+        wrappedCount: wrappedWorkers.length,
+      },
+      workers,
+      wrappedWorkers,
+      roleLinks,
+      _allDownstreamIds: allDownstreamIds,
+      stats: {
+        workerCount: workers.length,
+        wrappedCount: wrappedWorkers.length,
+        needsWrapCount,
+        activeWorkers,
+        runningWorkers,
+        waitingWorkers,
+        doneWorkers,
+        reworkTotal,
+      },
+    };
+  }
+
+  function handleHostEvent(msg) {
+    if (!msg) return;
+    if (msg.dropped && msg.dropped > 0) {
+      openingBySession.clear();
+      droppedAt = ++serial;
+      feedRevisionBySession.clear();
+      digestCache.clear();
+      workerActCache.clear();
+      roundsBySession.clear();
+      liveTaskState.clear();
+      liveWorkerTrail.clear();
+      invalidateIndex();
+      liveToolActivity.clear();
+      for (const c of sessionCaches.values()) {
+        c.dirty = true;
+        c.revision = ++serial;
+      }
+      for (const sidKey of feedCacheBySession.keys()) {
+        bumpFeedRevision(parseScopedSessionId(sidKey).rawSessionId);
+      }
+    }
+    const data = msg.data || {};
+    const eventSid = [data.sessionId, data.session_id, data.companionSessionId, data.companion_session_id,
+      data.taskId, data.task_id, data.id].find(v => typeof v === 'string' && v.trim())?.trim() || '';
+    if (msg.name === 'did-session-switched') {
+      const nextSid = eventSid;
+      const nextDir = String(data.workdir || data.workingDir || data.working_dir || '').trim();
+      if (nextSid && !data.deviceId) updateForegroundSession(nextSid, nextDir);
+      return;
+    }
+
+    if (msg.name === 'did-session-updated') {
+      const updSid = eventSid;
+      const updDir = String(data.workdir || data.workingDir || data.working_dir || '').trim();
+      if (updSid && !data.deviceId && updSid === foregroundSession.sessionId) {
+        updateForegroundSession(updSid, updDir);
+      }
+      if (updSid) {
+        const rawUpd = parseScopedSessionId(updSid).rawSessionId;
+        openingBySession.delete(updSid);
+        digestCache.delete(updSid);
+        invalidateIndex();
+        bumpFeedRevision(rawUpd);
+        bumpRelatedLeads(rawUpd, false);
+      }
+      return;
+    }
+
+    const sid = parseScopedSessionId(data.sessionId || data.session_id || '').rawSessionId;
+    if (!sid) return;
+
+    if (msg.name === 'did-tool-execution') {
+      const eventType = data.eventType || '';
+      const payload = data.payload || {};
+      const rawName = payload.mcpToolName || payload.toolName || payload.name || '';
+      const toolKey = shortToolKey(rawName);
+      const now = getNow();
+      if (eventType === 'tool_use' && rawName) {
+        const human = humanizeToolAction(rawName, payload.input);
+        liveToolActivity.set(sid, { toolName: toolKey, human, inFlight: true, updatedAt: now });
+        const trail = liveWorkerTrail.get(sid) || [];
+        trail.push({ label: toolKey, human, raw: rawName, tsMs: now, error: false });
+        if (trail.length > 8) trail.splice(0, trail.length - 8);
+        liveWorkerTrail.set(sid, trail);
+      } else if (eventType === 'tool_result' || eventType === 'tool_result_full' || eventType === 'error') {
+        const prev = liveToolActivity.get(sid);
+        if (prev) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: now });
+      }
+      const wrappedName = typeof payload?.input?.name === 'string' ? payload.input.name.trim() : '';
+      const isCollabTool = ORCA_ACTIONS.has(toolKey)
+        || SUBAGENT_ACTIONS.has(toolKey)
+        || toolKey === 'send_to_session'
+        || toolKey === 'run_workflow'
+        || toolKey === 'swarm'
+        || wrappedName === 'send_to_session'
+        || ORCA_ACTIONS.has(wrappedName)
+        || /cindy_orca|subagent|send_to_session|run_workflow/i.test(rawName);
+      bumpFeedRevision(sid);
+      if (isCollabTool && eventType !== 'tool_use') invalidateIndex();
+      bumpRelatedLeads(sid, isCollabTool);
+      return;
+    }
+
+    if (msg.name === 'did-session-archived') {
+      digestCache.delete(sid);
+      invalidateIndex();
+      bumpFeedRevision(sid);
+      bumpRelatedLeads(sid, false);
+      return;
+    }
+    if (msg.name === 'did-task-state-changed') {
+      if (data.state && typeof data.state === "object" && ('archived' in data.state || 'status' in data.state || 'deleted' in data.state)) invalidateIndex();
+      liveTaskState.set(sid, { state: data.state || null, updatedAt: getNow() });
+      digestCache.delete(sid);
+      const ph = normalizePhase('', { state: data.state });
+      if (ph !== 'running') {
+        const prev = liveToolActivity.get(sid);
+        if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: getNow() });
+      }
+      bumpFeedRevision(sid);
+      bumpRelatedLeads(sid, ph === 'done' || ph === 'error');
+      return;
+    }
+
+    if (msg.name === 'did-message-created') {
+      digestCache.delete(sid);
+      workerActCache.delete(sid);
+      if (!data.role || data.role === 'user') roundsBySession.delete(sid);
+      bumpFeedRevision(sid);
+      bumpRelatedLeads(sid, true);
+    }
+  }
+
+  // A mixed activity page is only a lower bound. Count dispatches separately
+  // for resident children when the parent or worker history was truncated.
+  async function countTurns(sid, activity, force) {
+    if (!force && !parseScopedSessionId(sid).isRemote && roundsBySession.has(sid)) return;
+    const rev = revisionFor(sid);
+    if (activity?.complete) {
+      roundsBySession.set(sid, activity.userTurnCount);
+      return;
+    }
+    const seen = new Set();
+    let count = 0, cursor;
+    try {
+      do {
+        const r = await hostCall('cindy_helper', 'get_chat_history', {
+          session_ids: [sid], roles: ['user'], order: 'desc', limit: 200,
+          include_rewound: false, include_full_history: false, ...(cursor ? { cursor } : {}),
+        });
+        if (!r.ok || !Array.isArray(r.data?.messages) || rev !== revisionFor(sid)) return;
+        count += r.data.messages.filter(isDispatchTurn).length;
+        cursor = r.data.hasMore === false ? null : r.data.nextCursor;
+        if (cursor && seen.has(cursor)) return;
+        seen.add(cursor);
+      } while (cursor);
+      roundsBySession.set(sid, Math.max(count, activity?.userTurnCount || 0));
+    } catch { /* Retain last valid count on transient history failure. */ }
+  }
+
+  async function handleFlowSnapshot(args = {}) {
+    // Announce the switch before reading the previous task, even on a cold canvas.
+    if (typeof args.knownForegroundSeq === 'number' && foregroundSession.sessionId &&
+        args.knownForegroundSeq < foregroundSession.seq && args.sessionId !== foregroundSession.sessionId) {
+      return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
+    }
+    let requestedSessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (!requestedSessionId && foregroundSession.sessionId) {
+      requestedSessionId = foregroundSession.sessionId;
+    }
+    if (!requestedSessionId) {
+      const idxMap = await fetchSessionIndexMap(false);
+      for (const item of idxMap.values()) {
+        if (!item.archived && item.source !== 'scheduler' && item.source !== 'plugin-page' && !isOrcaMember(item)) {
+          requestedSessionId = item.id;
+          break;
+        }
+      }
+    }
+    if (!requestedSessionId) {
+      return { ok: true, payload: { changed: true, revision: 0, sessionId: '', foregroundSession: getForegroundSession(), lead: null, workers: [], wrappedWorkers: [], roleLinks: [], stats: { workerCount: 0, wrappedCount: 0, activeWorkers: 0, waitingWorkers: 0, reworkTotal: 0 } } };
+    }
+    const scope = parseScopedSessionId(requestedSessionId);
+    const cache = getOrCreateCache(scope.scopedId);
+    const knownRevision = typeof args.knownRevision === 'number' ? args.knownRevision : -1;
+    const forceRefresh = Boolean(args.forceRefresh);
+    const noParentHop = Boolean(args._noParentHop);
+    const viewerSessionId = typeof args._viewerSessionId === 'string' ? args._viewerSessionId : '';
+    const workingDir = typeof args.workingDir === 'string' ? args.workingDir : '';
+    const locale = typeof args.locale === 'string' ? args.locale : 'zh-CN';
+    const now = getNow();
+
+    // Local sessions have host events. Only remote sessions need a time-based refresh.
+    const variant = JSON.stringify([workingDir, locale, viewerSessionId]);
+    const needsLivePoll = scope.isRemote && now - cache.lastLiveRefreshAt >= REMOTE_LIVE_POLL_BYPASS_MS;
+    const parent = !noParentHop && cache.parentView && sessionCaches.get(cache.parentView);
+    const source = parent || cache;
+    if (!forceRefresh && !cache.dirty && !source.dirty && cache.hasInitialLoad && !needsLivePoll &&
+        cache.variant === variant && cache.lastSnapshot && cache.renderedRevision === cache.revision &&
+        (!cache.parentView || (parent && parent.revision === cache.lastSnapshot.revision))) {
+      if (source.recompute && now >= source.nextExpiry) {
+        const refreshed = source.recompute();
+        delete refreshed._allDownstreamIds;
+        source.revision = ++serial;
+        source.renderedRevision = source.revision;
+        source.lastSnapshot = { ...source.lastSnapshot, ...refreshed, revision: source.revision };
+        if (parent) cache.lastSnapshot = { ...cache.lastSnapshot, ...refreshed, revision: source.revision };
+      }
+      const revision = cache.lastSnapshot.revision;
+      return { ok: true, payload: {
+        ...(knownRevision === revision ? { changed: false, revision } : cache.lastSnapshot),
+        foregroundSession: getForegroundSession(), generatedAt: now,
+      } };
+    }
+    if (!forceRefresh && cache.retryAt > now) {
+      return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
+    }
+    const requestId = cache.requestId = ++serial;
+    if (cache.variant !== variant) cache.revision = ++serial;
+
+    // Parallel single-page history fetch + 1 batch list_sessions index (12s TTL)
+    const shouldSyncHist = forceRefresh || cache.dirty || !cache.hasInitialLoad || (scope.isRemote && needsLivePoll);
+    const indexAtStart = indexGeneration;
+    const [, sessionIndexMap] = await Promise.all([
+      shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
+      fetchSessionIndexMap(forceRefresh),
+    ]);
+    if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+    if (!shouldSyncHist && needsLivePoll) {
+      cache.revision = ++serial;
+    }
+
+    const renderedRevision = cache.revision;
+    if (!scope.isRemote && indexAtStart !== indexGeneration) cache.revision = ++serial;
+    const orderedMessages = [...cache.messagesById.values()]
+      .sort((a, b) => (parseTimestampMs(a.createdAt) - parseTimestampMs(b.createdAt)) || String(a.id).localeCompare(String(b.id)));
+
+    const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
+
+    // Resolve direction before any incoming report can seed the child index.
+    const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
+    let upstream = detectUpstreamParent(orderedMessages, selfDigest, selfIndexMeta,
+      cache.historyHasMore, scope, sessionIndexMap);
+    if (!upstream && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
+      const first = await openingMessage(scope.scopedId);
+      if (first) upstream = detectUpstreamParent([first], selfDigest, selfIndexMeta, false, scope, sessionIndexMap);
+    }
+    if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+    if (upstream) {
+      childToParentMap.set(scope.scopedId, upstream.parentScopedId);
+      if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, upstream.parentScopedId);
+    }
+
+    // Pass 1a: extract children already present in recent 120 messages so we don't waste parent probes on them
+    const prelimFromHistory = buildFlowSnapshotModel(
+      scope.scopedId,
+      orderedMessages,
+      new Map(),
+      new Map(),
+      workingDir,
+      locale,
+      sessionIndexMap,
+      viewerSessionId, [], upstream
+    );
+    for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
+      const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
+      const childMeta = sessionIndexMap.get(scopedChild);
+      if (isCompanionRoot(childMeta) || childMeta?.orcaRole === 'lead') continue;
+      childToParentMap.set(scopedChild, scope.scopedId);
+      if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
+    }
+
+    // Pass 1b: inject active resident Orca workers & unarchived secondary tickets (across ANY workingDir!)
+    const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, sessionIndexMap);
+    // A verified viewer can be absent from the recent index or archived.
+    if (noParentHop && viewerSessionId && args._viewerChild?.id === viewerSessionId &&
+        !injectedChildren.some(ch => ch.id === viewerSessionId) &&
+        !prelimFromHistory._allDownstreamIds.has(args._viewerChild.rawId)) {
+      injectedChildren.push(args._viewerChild);
+    }
+    const hasNewInjected = injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
+    const prelim = hasNewInjected
+      ? buildFlowSnapshotModel(
+        scope.scopedId,
+        orderedMessages,
+        new Map(),
+        new Map(),
+        workingDir,
+        locale,
+        sessionIndexMap,
+        viewerSessionId,
+        injectedChildren, upstream
+      )
+      : prelimFromHistory;
+
+    // Auto-resolve parent workflow when viewing a child ticket / worker session that has no downstream dispatches
+    const hasAnyOwnDownstream = prelim.workers.length > 0 || prelim.wrappedWorkers.length > 0;
+    if (!noParentHop && !hasAnyOwnDownstream && upstream) {
+      const parentRes = await handleFlowSnapshot({
+        sessionId: upstream.parentScopedId,
+        workingDir,
+        locale,
+        forceRefresh,
+        knownRevision: -1,
+        _noParentHop: true,
+        _viewerSessionId: scope.scopedId,
+        _parentTitle: upstream.title,
+        _viewerChild: {
+          id: scope.scopedId, rawId: scope.rawSessionId,
+          title: selfDigest?.title || selfIndexMeta?.title || '',
+          phase: selfDigest?.phase || selfIndexMeta?.phase || '',
+          kind: isOrcaMember(selfIndexMeta) || isOrcaMember(selfDigest) ? 'worker' : 'ticket',
+        },
+      });
+      if (parentRes?.ok && parentRes.payload && Array.isArray(parentRes.payload.workers) && parentRes.payload.workers.some(w => w.isCurrentSession)) {
+        const pData = parentRes.payload;
+        const upstreamSession = {
+          id: upstream.parentScopedId,
+          title: pData.lead?.title || upstream.title || '主会话',
+          sessionUrl: pData.lead?.sessionUrl || buildSessionUrl(upstream.parentScopedId, scope.deviceId),
+          mode: 'parent-view',
+        };
+        const enrichedPayload = {
+          ...pData,
+          viewedFromSessionId: scope.scopedId,
+          parentSessionId: upstream.parentScopedId,
+          upstreamSession,
+        };
+        if (cache.requestId === requestId) Object.assign(cache, {
+          lastSnapshot: enrichedPayload, renderedRevision, variant, parentView: upstream.parentScopedId, lastLiveRefreshAt: getNow(),
+        });
+        return { ok: true, payload: enrichedPayload };
+      }
+    } else if (!upstream && hasAnyOwnDownstream) {
+      childToParentMap.delete(scope.scopedId);
+    }
+
+    // Selective enrichment: NEVER fetch digest or chat_history for wrapped-up old nodes!
+    // Only query active/unwrapped main-canvas nodes (capped at MAX_ACTIVE_ENRICH_CONCURRENCY = 6).
+    const digestTargets = [];
+    const canvasWorkersToEnrich = [];
+    for (const w of prelim.workers) {
+      if (w.sessionId) {
+        if (!scope.isRemote) linkWorkerToLead(parseScopedSessionId(w.sessionId).rawSessionId, scope.scopedId);
+        if (canvasWorkersToEnrich.length < MAX_ACTIVE_ENRICH_CONCURRENCY) {
+          canvasWorkersToEnrich.push(w);
+          const needsDigest = w.phase === 'running' || w.phase === 'waiting' || !w.hasReportSummary || !sessionIndexMap.has(w.rawSessionId);
+          if (needsDigest) digestTargets.push(w.sessionId);
+        }
+      }
+    }
+
+    const digestEntries = await Promise.all(
+      digestTargets.map(async (sid) => [sid, await fetchDigest(sid, forceRefresh)])
+    );
+    const displayDigest = args._parentTitle && !selfDigest?.title && !selfIndexMeta?.title
+      ? { ...selfDigest, title: args._parentTitle } : selfDigest;
+    const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
+
+    // Only call fetchWorkerActivity (get_chat_history) on active/waiting or summary-less main-canvas nodes!
+    const actTargets = canvasWorkersToEnrich.filter((w) => {
+      const dg = digestsBySession.get(w.sessionId);
+      const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
+      return ph === 'running' || ph === 'waiting' || !w.hasReportSummary;
+    });
+    const actEntries = await Promise.all(actTargets.map(async (w) => {
+      const dg = digestsBySession.get(w.sessionId);
+      const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
+      const act = await fetchWorkerActivity(w.sessionId, ph === 'running' || ph === 'waiting', forceRefresh, workingDir);
+      return [w.sessionId, act];
+    }));
+    const workerActBySession = new Map(actEntries);
+
+    const residents = injectedChildren.filter(ch =>
+      !prelimFromHistory._allDownstreamIds.has(ch.rawId) || (cache.historyHasMore && workerActBySession.has(ch.id)));
+    await mapLimited(residents, ch => countTurns(ch.id, workerActBySession.get(ch.id), forceRefresh));
+
+    const recompute = () => {
+      const result = buildFlowSnapshotModel(
+        scope.scopedId, orderedMessages, digestsBySession, workerActBySession,
+        workingDir, locale, sessionIndexMap, viewerSessionId, injectedChildren, upstream
+      );
+      const t = getNow();
+      const expiries = result.workers.flatMap(w => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS]
+        .map(delay => w.lastActivityAt + delay + 1));
+      if (cache.requestId === requestId) cache.nextExpiry = Math.min(Infinity, ...expiries.filter(x => x > t));
+      return result;
+    };
+    const model = recompute();
+    delete model._allDownstreamIds;
+
+    let upstreamSession = null;
+    if (upstream) {
+      const pIdx = sessionIndexMap.get(upstream.parentScopedId) || null;
+      const pDg = (upstream.title || pIdx?.title) ? null : await fetchDigest(upstream.parentScopedId, false);
+      upstreamSession = {
+        id: upstream.parentScopedId,
+        title: upstream.title || pIdx?.title || pDg?.title || '主会话',
+        sessionUrl: buildSessionUrl(upstream.parentScopedId, scope.deviceId, pIdx?.sessionUrl, pDg?.sessionUrl),
+        mode: 'middle-tier',
+      };
+      if (model.lead) model.lead.upstreamSession = upstreamSession;
+    }
+
+    cache.lastLiveRefreshAt = getNow();
+    const payload = {
+      changed: true,
+      revision: renderedRevision,
+      sessionId: scope.scopedId,
+      foregroundSession: getForegroundSession(),
+      isRemote: scope.isRemote,
+      deviceId: scope.deviceId || 'local',
+      generatedAt: getNow(),
+      ...(upstreamSession ? { upstreamSession } : {}),
+      ...model,
+    };
+    if (cache.requestId === requestId) Object.assign(cache, {
+      lastSnapshot: payload, renderedRevision, variant, recompute, parentView: null,
+    });
+    return { ok: true, payload };
+  }
+
+  async function handleFlowWorkerDetail(args = {}) {
+    const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (!sessionId) return { ok: false, message: 'Missing worker sessionId' };
+    const workingDir = typeof args.workingDir === 'string' ? args.workingDir : '';
+    const locale = typeof args.locale === 'string' ? args.locale : 'zh-CN';
+    const scope = parseScopedSessionId(sessionId);
+
+    const [digest, act] = await Promise.all([
+      fetchDigest(scope.scopedId, false),
+      fetchWorkerActivity(scope.scopedId, true, false, workingDir),
+    ]);
+
+    const localRaw = !scope.isRemote ? scope.rawSessionId : null;
+    const liveSt = localRaw ? liveTaskState.get(localRaw) : null;
+    const liveTool = localRaw ? liveToolActivity.get(localRaw) : null;
+    const phase = normalizePhase(digest?.phase, liveSt);
+
+    const pseudoNode = {
+      kind: 'worker',
+      phase,
+      liveToolHuman: liveTool?.inFlight ? liveTool.human : (act?.latestTool?.human || null),
+      latestOutputRaw: act?.latestAssistant || '',
+      errorText: act?.latestError || (typeof digest?.error === 'string' ? digest.error : ''),
+    };
+
+    return {
+      ok: true,
+      payload: {
+        sessionId: scope.scopedId,
+        phase,
+        modelDisplay: formatModelDisplay(digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || ''),
+        shortStatus: buildNodeShortStatus(pseudoNode, locale),
+        humanSummary: buildNodeHumanSummary(pseudoNode, locale),
+        relatedDocPath: act?.docPaths?.[0] || null,
+        docPaths: act?.docPaths || [],
+        rawLogs: act?.rawLogs || [],
+        sessionUrl: buildSessionUrl(scope.scopedId, scope.deviceId, digest?.sessionUrl, sessionIndexCache.map.get(scope.scopedId)?.sessionUrl),
+        generatedAt: Date.now(),
+      },
+    };
+  }
+
+  function cleanFeedUserText(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw
+      .replace(/<cindy-(?:library-native-read|directory-grants-update|extra-writable-directories)>[\s\S]*?<\/cindy-(?:library-native-read|directory-grants-update|extra-writable-directories)>/gi, '')
+      .replace(/^\s*\[(?:From Orca Lead|From Orca Worker[^\]]*|Auto-bridged[^\]]*)\]\s*/gim, '')
+      .replace(/^\s*〔来自伙伴「[^」]+」〕\s*/gm, '')
+      .replace(/\n---\n\(Bridge note:[\s\S]*$/i, '')
+      .replace(/\n---\n\(Steer note:[\s\S]*$/i, '')
+      .replace(/^\s*Full access is enabled\.[^\n]*\n(?:[^\n]*Never write the plugin library root\.\s*)?/gim, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function cleanFeedAssistantText(raw) {
+    if (typeof raw !== 'string') return '';
+    return raw
+      .replace(/```cindy-ui[\s\S]*?```/gi, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  // Only called on an explicit navigation action. Never infer "archived" from a failed jump.
+  async function handleFlowOpenSession(args = {}) {
+    const c = getCindy();
+    const en = String(args.locale || '').toLowerCase().startsWith('en');
+    const result = fields => ({ ok: true, payload: { ok: true, opened: false, ...fields } });
+    const feed = (reason, zh, english) => result({ reason, fallback: 'feed', message: en ? english : zh });
+    const normalize = (sid, device) => {
+      const parsed = parseScopedSessionId(sid);
+      const id = parsed.rawSessionId;
+      const dev = (parsed.deviceId || device || '').trim();
+      if (!SESSION_SEGMENT.test(id) || (dev && !SESSION_SEGMENT.test(dev))) return null;
+      const deviceId = dev && dev !== 'local' && dev !== localDeviceId ? dev : '';
+      return { id, deviceId, scoped: scopeSessionId(deviceId, id) };
+    };
+    // list_sessions and list_history_devices normally populate this on canvas/menu load.
+    // An orphaned scoped link may precede both, so resolve the computer only on click.
+    const requestedDevice = parseScopedSessionId(args.sessionId).deviceId || args.deviceId?.trim();
+    if (!localDeviceId && requestedDevice && requestedDevice !== 'local' && c?.host?.call) {
+      try {
+        const devices = await hostCall('cindy_helper', 'list_history_devices', {});
+        localDeviceId = devices.data?.devices?.find(d => d.local && d.deviceId !== 'local')?.deviceId || '';
+      } catch { /* The native router also recognizes its own device ID. */ }
+    }
+    const target = normalize(args.sessionId, args.deviceId);
+    if (!target) return { ok: false, message: en ? 'Invalid session.' : '会话地址无效。' };
+    const idx = sessionIndexCache.map.get(target.scoped);
+    const digest = digestCache.get(target.scoped)?.data;
+    const worker = args.kind === 'worker' || isOrcaMember(idx) || isOrcaMember(digest);
+    let dest = target;
+    if (worker) {
+      const parentId = idx?.parentSessionId || digest?.leadSessionId || childToParentMap.get(target.scoped) || args.leadSessionId;
+      dest = normalize(parentId, target.deviceId);
+      if (!dest || dest.scoped === target.scoped || dest.scoped === normalize(foregroundSession.sessionId)?.scoped) {
+        return feed(dest ? 'orca_worker_same_lead' : 'orca_worker',
+          dest ? '常驻协同成员挂在当前主会话下，已为你打开实时进展窗口' : '已为你打开协同成员的实时进展窗口',
+          'This team member is available in the live progress window.');
+      }
+    }
+
+    const openLink = () => result({
+      reason: 'fallback_openlink', fallback: 'openLink', redirectedToLead: worker,
+      sessionUrl: buildSessionUrl(dest.id, dest.deviceId, worker ? '' : args.sessionUrl),
+    });
+    const unavailable = () => feed('unavailable', '该会话暂不可直接切入主窗口，已为你打开完整对话记录',
+      'This chat cannot open in the main window. Showing conversation history.');
+    let status = '';
+    if (!worker && !dest.deviceId && /^[a-z0-9-]{1,64}$/i.test(dest.id) && typeof c?.sessionStates === 'function') {
+      try {
+        const states = await c.sessionStates({ sessionIds: [dest.id] });
+        if (states?.ok) status = states.sessions?.find(s => s.sessionId === dest.id)?.status || '';
+      } catch { /* A state-query failure does not imply a navigation failure. */ }
+    }
+    if (typeof c?.observe?.openSession !== 'function') return openLink();
+    let failure;
+    try {
+      const receipt = await c.observe.openSession({ sessionId: dest.id, ...(dest.deviceId ? { deviceId: dest.deviceId } : {}) });
+      if (receipt?.opened === true) {
+        return result({ opened: true, method: 'observe.openSession', redirectedToLead: worker,
+          message: worker ? (en ? 'Opened the team’s main chat.' : '已切换至该协同成员所属主会话')
+            : (en ? 'Opened conversation.' : '已切换至目标会话') });
+      }
+      failure = receipt;
+    } catch (err) { failure = err; }
+    const code = String(failure?.code || failure?.errorCode || failure?.message || failure || '');
+    if (/\b(PERMISSION_DENIED|UNSUPPORTED_CAPABILITY)\b/.test(code)) return openLink();
+    if (/\bREMOTE_UNAVAILABLE\b/.test(code)) {
+      return feed('remote_unavailable', '目标电脑暂未在线，已为你打开已同步的对话记录',
+        'The remote computer is offline. Showing synced history.');
+    }
+    if (!/\bTARGET_UNAVAILABLE\b/.test(code)) return unavailable();
+    if (!worker && status === 'deleted') {
+      return feed('deleted', '该会话已删除，正在查看可用的对话记录。', 'This chat was deleted. Checking available history.');
+    }
+    if (!worker && (status === 'archived' || (status !== 'active' && (idx?.archived || args.archived)))) {
+      return feed('archived', '该子工单已归档，主窗口无法直接跳入，已为你打开完整对话记录',
+        'This ticket is archived. Showing conversation history.');
+    }
+    return unavailable();
+  }
+
+  async function handleFlowNodeFeed(args = {}) {
+    const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (!sessionId) return { ok: false, message: 'Missing sessionId' };
+    const workingDir = typeof args.workingDir === 'string' ? args.workingDir : '';
+    const locale = typeof args.locale === 'string' ? args.locale : 'zh-CN';
+    const isEn = String(locale || '').toLowerCase().startsWith('en');
+    const limit = Math.min(Math.max(Number(args.limit || 16), 5), 40);
+    const knownFeedRevision = typeof args.knownFeedRevision === 'number' ? args.knownFeedRevision : -1;
+    const force = Boolean(args.force);
+    const scope = parseScopedSessionId(sessionId);
+    const now = getNow();
+    const currentRev = revisionFor(scope.scopedId);
+    const cursor = typeof args.cursor === 'string' ? args.cursor : '';
+    const variant = JSON.stringify([workingDir, locale, limit]);
+    const cached = feedCacheBySession.get(scope.scopedId) || null;
+
+    // Pure-memory event-driven short-circuit: ZERO host RPCs when no new event arrived!
+    const isFreshEnough = Boolean(
+      cached
+      && cached.variant === variant && cached.feedRevision === currentRev
+      && (
+        !scope.isRemote
+        || ((now - cached.fetchedAt) < FEED_IDLE_CACHE_TTL_MS)
+      )
+    );
+    if (!cursor && !force && isFreshEnough) {
+      if (knownFeedRevision >= 0 && knownFeedRevision === currentRev) {
+        return {
+          ok: true,
+          payload: {
+            changed: false,
+            feedRevision: currentRev,
+            sessionId: scope.scopedId,
+          },
+        };
+      }
+      return {
+        ok: true,
+        payload: {
+          ...cached.payload,
+          changed: true,
+          feedRevision: currentRev,
+        },
+      };
+    }
+
+    // Only 1 lightweight get_chat_history call — NEVER force get_task_digest when cache/index exists!
+    const histRes = await hostCall('cindy_helper', 'get_chat_history', {
+      session_ids: [scope.scopedId],
+      roles: ['user', 'assistant', 'tool_use', 'error'],
+      order: 'desc',
+      ...(cursor ? { cursor } : {}),
+      limit,
+      include_rewound: false,
+      include_full_history: false,
+    }).catch(() => ({ ok: false, data: null }));
+
+    if (!histRes.ok || !Array.isArray(histRes.data?.messages)) {
+      if (scope.isRemote && !cursor && cached?.variant === variant) {
+        return { ok: true, payload: { ...cached.payload, offline: true } };
+      }
+      return {
+        ok: false,
+        message: isEn ? 'Unable to sync conversation right now. Please retry.' : '暂时未能同步该节点对话，请点击重试。',
+      };
+    }
+
+    const idxMeta = sessionIndexCache.map.get(scope.scopedId) || null;
+    const digest = digestCache.get(scope.scopedId)?.data || null;
+
+    const localRaw = !scope.isRemote ? scope.rawSessionId : null;
+    const liveSt = localRaw ? (liveTaskState.get(localRaw) || null) : null;
+    const liveTool = localRaw ? (liveToolActivity.get(localRaw) || null) : null;
+
+    let phase = normalizePhase(digest?.phase || idxMeta?.phase, liveSt);
+    if (liveTool?.inFlight && (phase === 'idle' || phase === 'done')) phase = 'running';
+
+    const rawTitle = digest?.title || idxMeta?.title || '';
+    const parsedT = parseWorkerTitle(rawTitle);
+    const kind = (digest?.orcaRole === 'lead' || idxMeta?.orcaRole === 'lead')
+      ? 'lead'
+      : ((isOrcaMember(digest) || isOrcaMember(idxMeta)) ? 'worker' : 'ticket');
+    const role = rawTitle ? clipChars(sanitizeHumanText(parsedT.role || rawTitle, 24) || parsedT.role || rawTitle, 20) : '';
+    const modelDisplay = formatModelDisplay(
+      digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || idxMeta?.model || ''
+    );
+    const sessionUrl = buildSessionUrl(scope.scopedId, scope.deviceId, digest?.sessionUrl, idxMeta?.sessionUrl);
+
+    const rawMsgs = Array.isArray(histRes.data?.messages)
+      ? histRes.data.messages.slice().reverse()
+      : [];
+
+    const items = [];
+    const docPaths = [];
+    const docSeen = new Set();
+    const pushDoc = (dp) => {
+      if (dp && !docSeen.has(dp) && docPaths.length < 6) {
+        docSeen.add(dp);
+        docPaths.push(dp);
+      }
+    };
+
+    let earliestTs = 0;
+    let latestUserTs = 0;
+    let userRoundCount = 0;
+
+    for (let i = 0; i < rawMsgs.length; i++) {
+      const m = rawMsgs[i];
+      if (!m) continue;
+      const tsMs = parseTimestampMs(m.createdAt);
+      if (tsMs > 0 && (!earliestTs || tsMs < earliestTs)) earliestTs = tsMs;
+      const mid = String(m.id || `m-${i}`);
+
+      if (m.role === 'user') {
+        if (isDispatchTurn(m)) userRoundCount += 1;
+        const rawTxt = typeof m.content === 'string'
+          ? m.content
+          : (typeof m.content?.content === 'string' ? m.content.content : (typeof m.content?.text === 'string' ? m.content.text : ''));
+        const cleaned = cleanFeedUserText(rawTxt);
+        if (!cleaned) continue;
+        if (tsMs > latestUserTs) latestUserTs = tsMs;
+        const fullText = cleaned;
+        const truncated = fullText.length > 260;
+        const preview = truncated ? `${fullText.slice(0, 260).trim()}…` : fullText;
+        items.push({ id: mid, kind: 'user', preview, fullText, truncated, tsMs });
+      } else if (m.role === 'assistant') {
+        const rawTxt = typeof m.content === 'string' ? m.content : (typeof m.content?.text === 'string' ? m.content.text : '');
+        const cleaned = cleanFeedAssistantText(rawTxt);
+        if (!cleaned) continue;
+        const msgDocs = extractDocPathsFromText(cleaned, workingDir);
+        for (const dp of msgDocs) pushDoc(dp);
+        items.push({ id: mid, kind: 'assistant', text: cleaned, docPaths: msgDocs.slice(0, 3), tsMs });
+      } else if (m.role === 'tool_use') {
+        const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || 'tool';
+        const inp = m.content?.input && typeof m.content.input === 'object' ? m.content.input : {};
+        const human = humanizeToolAction(rawName, inp, locale);
+        const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || '';
+        for (const dp of extractDocPathsFromText(String(pCand), workingDir)) pushDoc(dp);
+        const step = { label: human.short, detail: human.detail, tsMs };
+        const prev = items[items.length - 1];
+        if (prev && prev.kind === 'tools') {
+          prev.steps.push(step);
+          prev.count = prev.steps.length;
+          prev.latestShort = step.label;
+          prev.latestDetail = step.detail;
+          prev.tsMs = tsMs || prev.tsMs;
+        } else {
+          items.push({
+            id: `tools-${mid}`,
+            kind: 'tools',
+            count: 1,
+            latestShort: step.label,
+            latestDetail: step.detail,
+            steps: [step],
+            tsMs,
+          });
+        }
+      } else if (m.role === 'error') {
+        const errStr = typeof m.content === 'string' ? m.content : (m.content?.message || '');
+        const cleanErr = sanitizeHumanText(errStr, 260) || (isEn ? 'Execution encountered an issue.' : '执行遇到异常，建议直达会话查看。');
+        items.push({ id: mid, kind: 'error', text: cleanErr, tsMs });
+      }
+    }
+
+    const startedAt = latestUserTs || earliestTs || parseTimestampMs(digest?.lastActivityAt || idxMeta?.lastActivityAt || '') || 0;
+    const liveAction = phase === 'running'
+      ? (liveTool?.inFlight ? liveTool.human.detail : (isEn ? 'Generating response…' : '正在生成回复…'))
+      : '';
+    // Catch equal-length edits and changes to older feed items, including remote history.
+    let contentStamp = 0;
+    for (const ch of JSON.stringify(items)) contentStamp = ((contentStamp * 31) + ch.charCodeAt(0)) | 0;
+    const feedSignature = [
+      role, modelDisplay?.name, userRoundCount, sessionUrl,
+      phase,
+      liveAction,
+      items.length,
+      contentStamp,
+      docPaths.join('|'),
+    ].join('::');
+
+    const payload = {
+      changed: true,
+      feedRevision: currentRev,
+      sessionId: scope.scopedId,
+      nextCursor: histRes.data.hasMore !== false && typeof histRes.data.nextCursor === 'string' ? histRes.data.nextCursor : '',
+      archived: Boolean(idxMeta?.archived || digest?.status === 'archived'),
+      title: rawTitle || role,
+      role,
+      kind: digest || idxMeta ? kind : '',
+      phase: liveSt || liveTool?.inFlight || digest || idxMeta ? phase : '',
+      roundCount: Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount),
+      modelDisplay,
+      startedAt,
+      liveAction,
+      sessionUrl,
+      docPaths,
+      items,
+      feedSignature,
+      updatedAt: now,
+    };
+
+    if (!cursor && currentRev === revisionFor(scope.scopedId)) feedCacheBySession.set(scope.scopedId, { payload, variant, feedRevision: currentRev, fetchedAt: now });
+    if (feedCacheBySession.size > 24) {
+      const oldest = feedCacheBySession.keys().next().value;
+      feedCacheBySession.delete(oldest);
+    }
+
+    return { ok: true, payload };
+  }
+
+  async function handleFlowSessions(args = {}) {
+    const limit = Math.min(Math.max(Number(args.limit || 40), 5), 80);
+    const currentSessionId = typeof args.sessionId === 'string' && args.sessionId.trim()
+      ? args.sessionId.trim()
+      : (typeof args.currentSessionId === 'string' ? args.currentSessionId.trim() : '');
+    const currentScope = parseScopedSessionId(currentSessionId);
+
+    let devices = [{ deviceId: 'local', deviceName: '本机', local: true, available: true }];
+    try {
+      const dRes = await hostCall('cindy_helper', 'list_history_devices', {});
+      if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
+        const local = dRes.data.devices.find(d => d.local && d.deviceId && d.deviceId !== 'local');
+        if (local) localDeviceId = local.deviceId;
+        devices = dRes.data.devices.map((d) => ({
+          deviceId: d.deviceId,
+          deviceName: d.deviceName || d.deviceId,
+          local: Boolean(d.local),
+          available: d.available !== false,
+        }));
+      }
+    } catch {}
+
+    const probeIndex = new Map();
+    const rootCandidates = [];
+    const secondaryCandidates = [];
+    const seen = new Set();
+
+    try {
+      const sRes = await hostCall('cindy_helper', 'list_sessions', {
+        device: 'all',
+        time_field: 'activity',
+        order: 'desc',
+        include_deleted: false,
+        limit: Math.max(limit, 40),
+      });
+      if (sRes.ok && sRes.data) {
+        const groups = Array.isArray(sRes.data.groups)
+          ? sRes.data.groups
+          : (Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: 'local', deviceName: '本机', local: true, sessions: sRes.data.sessions }] : []);
+        for (const grp of groups) {
+          if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+          const isLocal = Boolean(grp.local);
+          if (isLocal && grp.deviceId && grp.deviceId !== 'local') localDeviceId = grp.deviceId;
+          const devName = grp.deviceName || (isLocal ? '本机' : grp.deviceId);
+          const devIdForScope = isLocal ? null : (grp.deviceId || null);
+
+          for (const s of grp.sessions) {
+            if (!s || !s.id) continue;
+            const scopedId = scopeSessionId(devIdForScope || parseScopedSessionId(s.id).deviceId, s.id);
+            if (seen.has(scopedId)) continue;
+            seen.add(scopedId);
+            probeIndex.set(scopedId, { ...s, id: scopedId, deviceId: devIdForScope });
+
+            const status = String(s.status || '').toLowerCase();
+            const source = String(s.source || '').toLowerCase();
+            const titleStr = String(s.title || '').trim();
+            // Layer 1 hard exclusions: schedulers, plugin pages, Orca workers, archived sessions
+            if (
+              source === 'scheduler'
+              || source === 'plugin-page'
+              || status === 'archived' || status === 'deleted'
+              || s.archived === true
+              || /^\[Schedule\]/i.test(titleStr)
+            ) {
+              continue;
+            }
+
+            const parsed = parseScopedSessionId(s.id);
+            const rawId = parsed.rawSessionId;
+            const explicitParentRaw = s.parentSessionId || s.parent_session_id || s.leadSessionId || '';
+            const explicitParent = explicitParentRaw
+              ? scopeSessionId(parsed.deviceId || devIdForScope, explicitParentRaw)
+              : '';
+            if (explicitParent) {
+              childToParentMap.set(scopedId, explicitParent);
+              if (isLocal) linkWorkerToLead(rawId, explicitParent);
+            }
+
+            const isKnownChild = Boolean(
+              explicitParent
+              || (isLocal && workerToLeads.has(rawId))
+              || childToParentMap.has(scopedId)
+            );
+            const isCanonicalCompanion = isCompanionRoot(s);
+            const isOrcaLead = s.orcaRole === 'lead';
+            const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
+
+            // Secondary (Tier-2) dispatched child ticket: no userSendAt and neither Orca Lead nor canonical companion, or already linked to a parent
+            if (isOrcaMember(s) || (!isOrcaLead && !isCanonicalCompanion && (isKnownChild || !hasUserSend))) {
+              secondaryCandidates.push({
+                id: s.id,
+                scopedId,
+                rawId,
+                deviceIdForScope: parsed.deviceId || devIdForScope,
+                isLocal,
+                explicitParent,
+              });
+              continue;
+            }
+
+            rootCandidates.push({
+              id: scopedId,
+              scopedId,
+              rawId,
+              title: s.title || s.id,
+              isOrcaLead,
+              isLocal,
+              deviceId: grp.deviceId || 'local',
+              deviceName: devName,
+              workingDir: s.workingDir || '',
+              lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ''),
+              sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl),
+            });
+          }
+        }
+      }
+    } catch {}
+
+    // Reverse-resolve active tickets with bounded concurrency. Failed probes can retry.
+    const toProbe = [];
+    for (const sec of secondaryCandidates) {
+      const hasCached = Boolean(
+        sec.explicitParent
+        || childToParentMap.has(sec.scopedId)
+        || (sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0)
+      );
+      if (!hasCached) {
+        toProbe.push(sec);
+      }
+    }
+
+    await mapLimited(toProbe, sec => probeChildParent(sec.scopedId, probeIndex));
+
+    // Aggregate active secondary child count per Tier-1 parent root
+    const activeChildrenByParent = new Map();
+    const recordParentChild = (parentId, childId) => {
+      if (!parentId || !childId) return;
+      const pParsed = parseScopedSessionId(parentId);
+      for (const key of [pParsed.scopedId]) {
+        if (!key) continue;
+        let set = activeChildrenByParent.get(key);
+        if (!set) {
+          set = new Set();
+          activeChildrenByParent.set(key, set);
+        }
+        set.add(childId);
+      }
+    };
+
+    for (const sec of secondaryCandidates) {
+      let parentId = sec.explicitParent
+        || childToParentMap.get(sec.scopedId)
+        || '';
+      if (!parentId) {
+        const leads = sec.isLocal && workerToLeads.get(sec.rawId);
+        if (leads && leads.size > 0) parentId = [...leads][0];
+      }
+      if (parentId) recordParentChild(parentId, sec.scopedId);
+    }
+
+    // Resolve effective current Tier-1 root (if currently viewing a secondary ticket, highlight its Tier-1 root!)
+    let effectiveCurrentRootId = '';
+    if (currentScope.scopedId) {
+      const mappedParent = childToParentMap.get(currentScope.scopedId)
+        || (!currentScope.isRemote && workerToLeads.get(currentScope.rawSessionId)?.size > 0 ? [...workerToLeads.get(currentScope.rawSessionId)][0] : '');
+      if (mappedParent && !rootCandidates.some(r => r.scopedId === currentScope.scopedId)) {
+        const visited = new Set([currentScope.scopedId]);
+        let candidate = mappedParent;
+        while (candidate && !visited.has(candidate)) {
+          if (rootCandidates.some(r => r.scopedId === candidate)) {
+            effectiveCurrentRootId = candidate;
+            break;
+          }
+          visited.add(candidate);
+          candidate = childToParentMap.get(candidate);
+        }
+      } else if (rootCandidates.some((r) => r.scopedId === currentScope.scopedId)) {
+        effectiveCurrentRootId = currentScope.scopedId;
+      }
+    }
+
+
+    // Layer 3: ONLY retain Tier-1 roots with active collaboration (or the current Tier-1 root itself)
+    const sessions = [];
+    for (const r of rootCandidates) {
+      const activeChildCount = activeChildrenByParent.get(r.scopedId)?.size || 0;
+      const cachedSnap = sessionCaches.get(r.scopedId)?.lastSnapshot || null;
+      const hasCachedActive = Boolean(cachedSnap && Array.isArray(cachedSnap.workers) && cachedSnap.workers.length > 0);
+      const hasCollab = Boolean(r.isOrcaLead || activeChildCount > 0 || hasCachedActive);
+      const isCurrentRoot = Boolean(effectiveCurrentRootId && (r.scopedId === effectiveCurrentRootId));
+
+      if (!hasCollab && !isCurrentRoot) continue;
+
+      sessions.push({
+        id: r.id,
+        title: r.title,
+        isOrcaLead: r.isOrcaLead,
+        activeChildCount,
+        hasCollab,
+        isLocal: r.isLocal,
+        deviceId: r.deviceId,
+        deviceName: r.deviceName,
+        workingDir: r.workingDir,
+        lastActivityMs: r.lastActivityMs,
+        sessionUrl: r.sessionUrl,
+      });
+    }
+
+    sessions.sort((a, b) =>
+      (Number(b.isOrcaLead || b.activeChildCount > 0) - Number(a.isOrcaLead || a.activeChildCount > 0))
+      || (Number(b.hasCollab) - Number(a.hasCollab))
+      || (b.lastActivityMs - a.lastActivityMs)
+    );
+
+    return {
+      ok: true,
+      payload: {
+        devices,
+        sessions: sessions.slice(0, 30),
+        activeRootSessionId: effectiveCurrentRootId,
+        generatedAt: getNow(),
+      },
+    };
+  }
+
+  async function readKv(strict = false) {
+    const f = getFetch();
+    if (!f) return {};
+    try {
+      const res = await f('/kv');
+      if (!res?.ok) throw new Error('KV read failed');
+      const parsed = await res.json();
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid KV response');
+      return parsed;
+    } catch (err) {
+      if (strict) throw err;
+      return {};
+    }
+  }
+
+  async function patchKv(updater) {
+    const f = getFetch();
+    if (!f) return false;
+    kvWriteChain = kvWriteChain.then(async () => {
+      const kv = await readKv(true);
+      const nextPatch = typeof updater === 'function' ? updater(kv) : updater;
+      const merged = { ...kv, ...nextPatch };
+      const res = await f('/kv', { method: 'PUT', body: JSON.stringify(merged) });
+      return Boolean(res?.ok);
+    }).catch(() => false);
+    return kvWriteChain;
+  }
+
+  async function handleFlowTeamOptions(args = {}) {
+    const kv = await readKv();
+    const savedPresets = Array.isArray(kv[FLOW_PRESETS_KV_KEY])
+      ? kv[FLOW_PRESETS_KV_KEY].map((p, i) => normalizeTeamPreset(p, i)).filter(Boolean)
+      : [];
+    const presets = savedPresets.length > 0 ? savedPresets : DEFAULT_FLOW_PRESETS;
+    const personalRoles = Array.isArray(kv[FLOW_ROLES_KV_KEY])
+      ? kv[FLOW_ROLES_KV_KEY].map((r, i) => normalizeTeamRole(r, i)).filter(Boolean)
+      : [];
+
+    const c = getCindy();
+    const canPickModel = typeof c?.pickModel === 'function';
+    const canLaunchExisting = typeof c?.targets?.send === 'function' && typeof c?.targets?.resolve === 'function';
+    const canLaunchNew = typeof c?.tasks?.create === 'function' && typeof c?.tasks?.send === 'function';
+    return {
+      ok: true,
+      payload: {
+        presets,
+        personalRoles,
+        canPickModel,
+        canLaunchExisting,
+        canLaunchNew,
+        sessionId: typeof args.sessionId === 'string' ? args.sessionId : '',
+      },
+    };
+  }
+
+  async function handleFlowSavePresets(args = {}) {
+    if (args.saveRole || args.removeRoleId) {
+      const role = args.saveRole ? normalizeTeamRole(args.saveRole, 0) : null;
+      if (args.saveRole && !role) return { ok: false, message: '角色名称不能为空' };
+      let nextRoles = [];
+      const ok = await patchKv((kv) => {
+        const cur = Array.isArray(kv[FLOW_ROLES_KV_KEY])
+          ? kv[FLOW_ROLES_KV_KEY].map((r, i) => normalizeTeamRole(r, i)).filter(Boolean)
+          : [];
+        nextRoles = cur.filter((r) => r.id !== (role ? role.id : args.removeRoleId));
+        if (role) nextRoles.unshift(role);
+        nextRoles = nextRoles.slice(0, 40);
+        return { [FLOW_ROLES_KV_KEY]: nextRoles };
+      });
+      return ok ? { ok: true, payload: { personalRoles: nextRoles } } : { ok: false, message: '保存角色库失败' };
+    }
+    if (args.resetDefault) {
+      const ok = await patchKv({ [FLOW_PRESETS_KV_KEY]: DEFAULT_FLOW_PRESETS });
+      if (!ok) return { ok: false, message: '保存模板失败' };
+      return { ok: true, payload: { presets: DEFAULT_FLOW_PRESETS } };
+    }
+    const presets = Array.isArray(args.presets)
+      ? args.presets.map((p, i) => normalizeTeamPreset(p, i)).filter(Boolean).slice(0, 16)
+      : [];
+    if (presets.length === 0) return { ok: false, message: '至少需要一个有效模板' };
+    const ok = await patchKv({ [FLOW_PRESETS_KV_KEY]: presets });
+    return ok ? { ok: true, payload: { presets } } : { ok: false, message: '保存模板失败' };
+  }
+
+  async function handleFlowLaunchTeam(args = {}) {
+    const c = getCindy();
+    const roles = (Array.isArray(args.roles) ? args.roles : [])
+      .map((r, i) => normalizeTeamRole(r, i))
+      .filter((r) => r && r.enabled !== false)
+      .slice(0, 12);
+    if (roles.length === 0) return { ok: false, message: '请至少指定 1 位协同角色' };
+
+    const presetName = typeof args.presetName === 'string' && args.presetName.trim() ? args.presetName.trim().slice(0, 60) : '协同成员';
+    const taskPrompt = typeof args.taskPrompt === 'string' ? args.taskPrompt.trim().slice(0, 8000) : '';
+    const sourceSessionId = typeof args.sourceSessionId === 'string' ? args.sourceSessionId.trim() : '';
+    const requestKey = (typeof args.requestKey === 'string' && args.requestKey.trim())
+      ? args.requestKey.trim().slice(0, 100)
+      : `studio-flow-${Date.now()}`;
+
+    const roleLines = roles.map((r, i) => {
+      const modelNote = r.modelRoute?.model ? `（模型偏好：${r.modelRoute.model}）` : (r.modelHint ? `（模型偏好：${r.modelHint}）` : '');
+      return `${i + 1}. **${r.role}**${modelNote}：${r.prompt || '按主控指派目标推进并回报结论'}`;
+    });
+    const text = [
+      taskPrompt || `请在当前任务按「${presetName}」添加 ${roles.length} 位协同成员并立即推进。`,
+      '',
+      '成员清单（请先用 list_workers 核对已有团队，若未开启团队先 start_team，再仅创建缺失角色）：',
+      ...roleLines,
+      '',
+      '打回返修时请在派单开头标注 `[flow <模块名> return <轮次>]`，便于工作流画布自动绘制返修回环。',
+    ].join('\n');
+
+    // Prefer targeting existing local session when available
+    if (sourceSessionId && typeof c?.targets?.send === 'function' && typeof c?.targets?.resolve === 'function') {
+      const scope = parseScopedSessionId(sourceSessionId);
+      if (!scope.isRemote && scope.rawSessionId) {
+        const resolved = await c.targets.resolve({ session: scope.rawSessionId }).catch(() => null);
+        if (resolved && resolved.kind === 'task' && resolved.id === scope.rawSessionId) {
+          const sent = await c.targets.send({
+            target: { kind: 'task', id: resolved.id },
+            requestKey: `${requestKey}:send`,
+            text,
+            delivery: 'queue',
+          });
+          if (!sent?.taskId || sent.accepted !== true) {
+            return { ok: false, message: sent?.message || '未能向当前会话提交协同请求' };
+          }
+          bumpRelatedLeads(scope.rawSessionId, true);
+          return {
+            ok: true,
+            payload: {
+              taskId: sent.taskId,
+              sessionUrl: buildSessionUrl(sent.taskId),
+              roleCount: roles.length,
+              targetMode: 'existing',
+            },
+          };
+        }
+      }
+    }
+
+    // Fallback: create a new task if host supports tasks.create
+    if (typeof c?.tasks?.create === 'function' && typeof c?.tasks?.send === 'function') {
+      const created = await c.tasks.create({
+        requestKey: `${requestKey}:create`,
+        title: clipChars(taskPrompt || `协同 · ${presetName}`, 64),
+      });
+      if (!created?.taskId) return { ok: false, message: created?.message || '新建协同任务失败' };
+      if (typeof c.tasks.startTeam === 'function') {
+        try { await c.tasks.startTeam({ taskId: created.taskId }); } catch {}
+      }
+      await c.tasks.send({
+        taskId: created.taskId,
+        requestKey: `${requestKey}:send`,
+        text,
+      });
+      return {
+        ok: true,
+        payload: {
+          taskId: created.taskId,
+          sessionUrl: buildSessionUrl(created.taskId),
+          roleCount: roles.length,
+          targetMode: 'new',
+        },
+      };
+    }
+
+    return { ok: false, message: '当前 Cindy 宿主不支持直接投递协同配置' };
+  }
+
+  async function handleFlowPickModel(args = {}) {
+    const c = getCindy();
+    if (typeof c?.pickModel !== 'function') {
+      return { ok: false, message: '当前 Cindy 版本暂不支持原生模型选择器' };
+    }
+    const res = await c.pickModel({
+      ...(args.initial ? { initial: args.initial } : {}),
+      allowRemote: Boolean(args.allowRemote),
+    });
+    return {
+      ok: true,
+      payload: {
+        ok: Boolean(res?.ok),
+        cleared: Boolean(res?.cleared),
+        route: res?.route || null,
+      },
+    };
+  }
+
+  return {
+    handleHostEvent,
+    patchKv,
+    updateForegroundSession,
+    getForegroundSession,
+    handleFlowSnapshot,
+    handleFlowWorkerDetail,
+    handleFlowNodeFeed,
+    handleFlowOpenSession,
+    handleFlowSessions,
+    handleFlowTeamOptions,
+    handleFlowSavePresets,
+    handleFlowLaunchTeam,
+    handleFlowPickModel,
+    buildFlowSnapshotModel,
+  };
+}

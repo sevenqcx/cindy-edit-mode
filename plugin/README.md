@@ -1,17 +1,37 @@
 # Edit Mode
 
-A minimalist editorial right-sidebar multi-format document editor for Cindy supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), HTML reports (`.html`/`.htm`), and read-only PDF review (`.pdf`) without leaving your conversation.
+A persistent global right-sidebar studio for Cindy combining a **live multi-agent workflow canvas** with a **minimalist editorial multi-format document editor**—supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), HTML reports (`.html`/`.htm`), and read-only PDF review (`.pdf`) without leaving your conversation.
 
 ## Key Features
 
-- **Minimalist Right-Sidebar Workflow & `fileOpener`**: Open from the titlebar icon or `Cmd/Ctrl + Alt + Shift + E` with adaptive light/dark styling and native floating/fullscreen support. Registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without hijacking `.html` or `.pdf` OS defaults.
-- **Session-Scoped Smart Archiving & Dynamic Type Pills**:
-  - Strictly scoped to the active conversation, keeping latest versions up front while folding older iterations into collapsible history;
-  - Dynamic file-type filter tabs (`Word` / `MD` / `TXT` / `SRT` / `HTML` / `PDF`) appear only when matching files exist in the current session.
-- **Six Dedicated Format Experiences**:
-  - **Word & Markdown**: Frameless in-place paragraph editing, editable tables, one-click Word-to-Markdown conversion, and save-as-`.md`.
-  - **TXT Scripts**: Pure-text frameless editing preserving paragraphs and empty lines without Markdown distortion, plus live character count and spoken-duration estimate (220 / 240 / 280 chars/min).
-  - **SRT Subtitles**: Dedicated cue cards with **locked indices and timecodes**, inline dialogue editing, gentle >20-char length alerts, one-click copy of plain dialogue, CRLF/LF preservation, and source-mode escape hatch.
-  - **HTML Reports**: Isolated sandboxed preview + raw source toggle; highlight visible copy to surgically patch only visible HTML text nodes (skipping `<style>`, `<script>`, and attributes with context disambiguation and safety guards).
-  - **Read-Only PDF Review**: Lazy-loaded PDF.js engine (zero cold-start penalty for Word/MD), safe chunked streaming (<920 KB per RPC frame), crisp Canvas + transparent selectable TextLayer, floating review actions (Ask in Chat / Collect Excerpt / Copy), and one-click extract-to-`.md` draft.
-- **Silent Surgical AI Edits, Batch Stash, Live Sync & One-Click Undo**: Highlight to revise in-place (`Enter`), batch-stash (`Cmd/Ctrl + Enter`), open/reveal locally, auto-sync within 2 seconds, and undo with one click.
+### 1. Persistent Global Right-Sidebar Studio
+- **One Entry, Always in Sync**: Open from the titlebar icon or press `Cmd/Ctrl + Alt + Shift + E`. Switching tasks or companion chats automatically updates the panel without closing it, with adaptive light/dark themes plus native floating and fullscreen modes.
+- **Workflow + Document Together**: Switch seamlessly between **Workflow** and **Document** at the top, or jump straight from any workflow node to its related document for editing.
+
+### 2. Vertical Live Multi-Agent Workflow Canvas
+- **Clear Pipeline Visualization**: Unifies collaborative teams, independent tickets, subtasks, and cross-session handoffs on a vertical canvas with flowing pipes, rework loops, status grouping, minimalist model badges, and always-visible round counters (`Round N`) across every status.
+- **Double-Click Live Progress Modal**: Double-click any node card to inspect live progress and load earlier messages right inside the panel without leaving your main chat; single-click opens a compact detail drawer with document links and direct navigation.
+- **Native Desktop Jump with Safe Fallback**: Uses Cindy's native session navigation to open active tasks directly, while archived tickets and resident team members automatically fall back to the in-panel conversation modal instead of dead ends.
+- **Accurate Parent-Child Direction**: Opening the studio from a leaf ticket automatically anchors to its parent session with the current ticket highlighted; middle-tier tickets that spawned their own children stay focused on their tier with an upstream parent bar at the top.
+- **In-Panel Team Launch & Order Control**: Add members or apply saved team templates right inside the canvas; unlock the titlebar lock button to drag-reorder cards within the clean layout grid; completed history folds neatly into the wrapped-up drawer.
+
+### 3. Six Dedicated Document Experiences
+- **Session-Scoped Smart Archive**: Keeps focus on files linked to the active conversation, folds iterative drafts into collapsible history, displays dynamic file-type pills, and supports mounting external folders or dragging local files to bind their original disk paths.
+- **Word (`.docx`) & Markdown (`.md`)**: Frameless in-place paragraph editing preserving Word styles and tables, plus one-click Markdown view, raw source editing, and save-as-`.md`.
+- **TXT Scripts**: Pure-text editing preserving paragraphs and blank lines, with live character count and spoken-duration estimates (220 / 240 / 280 chars/min).
+- **SRT Subtitles**: Dedicated cue cards with **locked indices and timecodes**, inline dialogue editing, gentle >20-char alerts, one-click plain dialogue copy, CRLF/LF preservation, and source-mode editing when needed.
+- **HTML Reports**: Isolated sandboxed preview + raw source toggle; highlighting visible copy surgically patches only visible HTML text nodes (skipping `<style>`, `<script>`, and attributes).
+- **Read-Only PDF Review**: Lazy-loaded PDF viewer with chunked large-file streaming, selectable text layer (Ask in Chat / Collect Excerpt / Copy), and one-click extract-to-`.md`.
+- **Silent Inline AI Edits & Two-Way Sync**: Highlight text to revise in place (`Enter`) or batch-stash (`Cmd/Ctrl + Enter`) without cluttering chat; open or reveal locally, auto-sync external saves within 2 seconds, and revert with one-click undo.
+
+## How to Use
+
+1. Click the Edit Mode icon in Cindy's top-right titlebar or press `Cmd/Ctrl + Alt + Shift + E` (Edit Mode also registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.html` or `.pdf`).
+2. Toggle between **Workflow** and **Document** at the top:
+   - In **Workflow**, **click** a node for its summary and linked doc, **double-click** for the live progress modal and earlier history, or toggle the lock button next to Refresh to reorder cards.
+   - In **Document**, double-click any paragraph to edit in place or highlight text for silent AI rewrites.
+
+## Permissions
+
+- Edit Mode runs locally and never uploads your documents or chats to external services.
+- Upgrading from v2.8.0 to v3.9.2 prompts a one-time permission confirmation in Cindy to enable workflow event observation, task collaboration, and viewing/opening related tasks. Document access remains strictly scoped to the active workspace and folders or files you explicitly link.

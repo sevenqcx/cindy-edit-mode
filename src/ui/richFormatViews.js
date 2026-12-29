@@ -400,11 +400,11 @@ function sanitizeHtmlForIsolatedPreview(rawHtml = '') {
   while ((node = walker.nextNode())) {
     for (const attr of [...node.attributes]) {
       const k = attr.name.toLowerCase();
-      const v = attr.value.trim().toLowerCase();
+      const v = attr.value.replace(/[\x00-\x20\x7f]/g, '').toLowerCase();
       if (
         k.startsWith('on') ||
         k === 'srcdoc' ||
-        ((k === 'href' || k === 'src' || k === 'action' || k === 'formaction') &&
+        ((k === 'href' || k === 'xlink:href' || k === 'src' || k === 'action' || k === 'formaction') &&
           (v.startsWith('javascript:') || v.startsWith('vbscript:')))
       ) {
         node.removeAttribute(attr.name);

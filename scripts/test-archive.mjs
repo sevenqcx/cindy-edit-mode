@@ -212,10 +212,10 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-path-guard-'));
   const wsDir = path.join(tmpRoot, 'ws');
-  const projDir = path.join(tmpRoot, '20261207 项目单', '20261208 询价回复（传习集2.8万）');
+  const projDir = path.join(tmpRoot, '20261207 项目单', '20261208 询价回复（示例报价2.8万）');
   fs.mkdirSync(wsDir, { recursive: true });
   fs.mkdirSync(projDir, { recursive: true });
-  const docSpaceParen = path.join(projDir, '2026-12-08-传习集-项目报价单（行庆宣传片-28000元）.docx');
+  const docSpaceParen = path.join(projDir, '2026-12-08-示例-项目报价单（宣传片-28000元）.docx');
   const docAsciiParen = path.join(projDir, '2026-12-08-报价表 (v2).docx');
   fs.writeFileSync(docSpaceParen, 'stub');
   fs.writeFileSync(docAsciiParen, 'stub');
@@ -614,8 +614,8 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-v28-multi-'));
   const wsDir = path.join(tmpRoot, 'ws');
   fs.mkdirSync(wsDir, { recursive: true });
-  fs.writeFileSync(path.join(wsDir, '口播脚本.txt'), '大家好，这是商丘融媒体专题片口播脚本正文内容，用于测试纯文本发现与指纹归档。\n\n第二段继续讲述项目亮点与执行计划。', 'utf8');
-  fs.writeFileSync(path.join(wsDir, '口播脚本.srt'), '1\n00:00:01,000 --> 00:00:04,000\n大家好，这是商丘融媒体专题片口播脚本正文内容\n\n2\n00:00:04,500 --> 00:00:08,000\n第二段继续讲述项目亮点与执行计划。\n', 'utf8');
+  fs.writeFileSync(path.join(wsDir, '口播脚本.txt'), '大家好，这是示例专题片口播脚本正文内容，用于测试纯文本发现与指纹归档。\n\n第二段继续讲述项目亮点与执行计划。', 'utf8');
+  fs.writeFileSync(path.join(wsDir, '口播脚本.srt'), '1\n00:00:01,000 --> 00:00:04,000\n大家好，这是示例专题片口播脚本正文内容\n\n2\n00:00:04,500 --> 00:00:08,000\n第二段继续讲述项目亮点与执行计划。\n', 'utf8');
   fs.writeFileSync(path.join(wsDir, '汇报单页.html'), '<!doctype html><html><head><title>专题片视觉汇报</title></head><body><h1>专题片视觉汇报</h1><p>整体美术方向采用东方云瓷黛青风格。</p></body></html>', 'utf8');
   fs.writeFileSync(path.join(wsDir, '申报附件.pdf'), '%PDF-1.4\n%stub\n', 'utf8');
   fs.writeFileSync(path.join(wsDir, 'LICENSE.txt'), 'MIT License', 'utf8');
@@ -639,7 +639,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '2.8.0');
+  assert.equal(manifest.version, '3.9.2');
   assert.deepEqual(manifest.fileOpener?.extensions, ['.docx', '.md', '.txt', '.srt']);
   assert.equal(manifest.mcpApps?.ui?.resources?.[0]?.assetRoot, 'ui');
 

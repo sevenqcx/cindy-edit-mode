@@ -1,0 +1,1460 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {
+  buildNodeCardSummary,
+  extractDocPathsFromText,
+  extractSubstantiveSummary,
+  formatModelDisplay,
+  hasCodeJargon,
+  humanizeToolAction,
+  sanitizeHumanText,
+} from '../src/flow/humanizer.js';
+import {
+  buildGutterDetourPath,
+  buildOrthogonalBusPath,
+  buildWorkflowTiers,
+  computeOrthogonalWires,
+  resolveColumnCount,
+} from '../src/flow/layout.js';
+import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
+
+// 1. Humanizer: strict no-code-jargon translation & substantive outcome extraction
+{
+  const cases = [
+    ['read_file', { path: '/Users/demo/ws/第3场剧本.docx' }],
+    ['edit_file', { path: '/Users/demo/ws/方案定稿.md' }],
+    ['run_command', { CommandLine: 'npm test && npm run build' }],
+    ['grep_search', { Query: 'flow_snapshot', SearchPath: '/Users/demo/ws' }],
+    ['search_web', { query: 'Cindy MCP Apps spec' }],
+    ['send_to_lead', { message: '完成交付' }],
+    ['send_to_session', { title: '排查伙伴额度崩溃' }],
+    ['run_workflow', { Description: '并行检查所有模块' }],
+    ['swarm', { action: 'add', name: 'audit' }],
+  ];
+  for (const [tool, inp] of cases) {
+    const res = humanizeToolAction(tool, inp, 'zh-CN');
+    assert.ok(res.short.length > 0 && res.short.length <= 10);
+    assert.equal(hasCodeJargon(res.short), false);
+    assert.equal(hasCodeJargon(res.detail), false);
+  }
+
+  const realWorkerReport = `已完成交付。\n\n1. 已完成精工点阵画布 HTML 原型与 2x 浅深双联预览图。\n2. 产物路径：\`/Users/demo/ws/option-b.html\` (71.5 KB)`;
+  const outcome = extractSubstantiveSummary(realWorkerReport, '', 48, 'zh-CN');
+  assert.ok(outcome.includes('精工点阵画布'), `Expected substantive outcome, got: ${outcome}`);
+  assert.notEqual(outcome, '已完成交付', 'Must never return generic filler');
+  assert.equal(hasCodeJargon(outcome), false);
+
+  const dirty = '[From Orca Worker 后期 (worker_id: 12345678-1234-1234-1234-1234567890ab)] 调用 edit_file 使用 claude-sonnet-4-5 修改了 {"ok":true,"path":"a.md"} 并压低雨声平衡人声';
+  const cleaned = sanitizeHumanText(dirty, 80);
+  assert.equal(hasCodeJargon(cleaned), false);
+  assert.ok(cleaned.includes('压低雨声平衡人声'));
+
+  const docs = extractDocPathsFromText(
+    '已交付 [核查单](/Users/demo/project/第3场因果核查单.docx) 与 `docs/开场三方案.md`',
+    '/Users/demo/project'
+  );
+  assert.deepEqual(docs, ['第3场因果核查单.docx', 'docs/开场三方案.md']);
+}
+
+// 2. Responsive Column Resolution & Zero-Crossing Orthogonal Bus Tree Wires
+{
+  // Narrow 400px sidebar must NOT crush 3 cards into 3 tiny columns
+  assert.equal(resolveColumnCount(400, 1), 1);
+  assert.equal(resolveColumnCount(400, 2), 2);
+  assert.equal(resolveColumnCount(400, 3), 2, '400px narrow sidebar should wrap 3 cards into 2+1 rows to avoid truncation');
+  // Wide 720px sidebar fits 3 spacious cards side-by-side
+  assert.equal(resolveColumnCount(720, 3), 3);
+
+  const emptyTiers = buildWorkflowTiers({ lead: { id: 'l1', kind: 'lead', role: '主控' }, workers: [] });
+  assert.equal(emptyTiers.empty, true);
+
+  const threeDesigners = buildWorkflowTiers({
+    lead: { id: 'lead', kind: 'lead', role: '主控', title: '协同流插件改造' },
+    workers: [
+      { id: 'a', role: '方案A极简原生设计师', phase: 'done', reportCount: 2 },
+      { id: 'b', role: '方案B指挥台设计师', phase: 'running', reportCount: 1 },
+      { id: 'c', role: '方案C极窄轨道设计师', phase: 'done', reportCount: 2 },
+    ],
+  });
+  assert.equal(threeDesigners.empty, false);
+  assert.equal(threeDesigners.hasReviewTier, false);
+
+  // Simulate 400px 2+1 layout boxes: row 0 = [a, b], row 1 = [c centered]
+  const narrowBoxes = {
+    lead: { x: 40, y: 0, w: 288, h: 58 }, // center x=184
+    a: { x: 0, y: 108, w: 178, h: 112 },
+    b: { x: 190, y: 108, w: 178, h: 112 },
+    c: { x: 95, y: 256, w: 178, h: 112 }, // center x=184
+  };
+  const wiresNarrow = computeOrthogonalWires(threeDesigners, narrowBoxes);
+  assert.equal(wiresNarrow.length, 3);
+  const wireA = wiresNarrow.find((w) => w.toId === 'a');
+  const wireB = wiresNarrow.find((w) => w.toId === 'b');
+  const wireC = wiresNarrow.find((w) => w.toId === 'c');
+  assert.equal(wireA.tone, 'calm', 'Done node must use calm static wire');
+  assert.equal(wireA.flowing, false, 'Done node wire must NOT blink or flow');
+  assert.equal(wireB.tone, 'active', 'Running node uses calm active blue wire');
+  assert.equal(wireB.flowing, true);
+  // Wire to C drops straight down x=184 between A (0..178) and B (190..368) -> zero intersection!
+  assert.equal(wireC.d, 'M 184 58 L 184 256');
+
+  // Verify rounded orthogonal helper
+  const orth = buildOrthogonalBusPath(200, 60, 100, 120, 90, 10);
+  assert.ok(orth.includes('Q 200 90') && orth.includes('Q 100 90'));
+  const detour = buildGutterDetourPath(200, 60, 150, 260, 90, 8, 230, 10);
+  assert.ok(detour.startsWith('M 200 60') && detour.endsWith('L 150.0 260.0'));
+}
+
+// 3. Flow Engine: normal 2nd-round follow-up MUST NOT trigger rework alert; substantive summary extracted
+{
+  const kvStore = {};
+  const mockFetch = async (url, init) => {
+    if (url === '/kv' && init?.method === 'PUT') {
+      Object.assign(kvStore, JSON.parse(init.body));
+      return { ok: true, json: async () => kvStore };
+    }
+    return { ok: true, json: async () => kvStore };
+  };
+
+  const leadSid = '11111111-1111-1111-1111-111111111111';
+  const w1Sid = '22222222-2222-2222-2222-222222222222';
+  const w2Sid = '33333333-3333-3333-3333-333333333333';
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+          return {
+            structuredContent: {
+              messages: [
+                {
+                  id: 'm1', role: 'tool_use', toolUseId: 'tu1', createdAt: '2026-12-29T07:00:00Z',
+                  content: {
+                    name: 'mcp_cindy_orca_create_workers',
+                    input: {
+                      workers: [
+                        { role: '方案A极简原生设计师', label: 'opt-a', initial_task: '设计方案A极简原生原型' },
+                        { role: '方案B指挥台设计师', label: 'opt-b', initial_task: '设计方案B指挥台原型' },
+                      ],
+                    },
+                  },
+                },
+                {
+                  id: 'm2', role: 'tool_result', toolUseId: 'tu1', createdAt: '2026-12-29T07:00:02Z',
+                  content: {
+                    structuredContent: {
+                      workers: [
+                        { session_id: w1Sid, worker_id: 'long-worker-id-abcdefg123456', role: '方案A极简原生设计师', label: 'opt-a' },
+                        { session_id: w2Sid, worker_id: 'wk-b', role: '方案B指挥台设计师', label: 'opt-b' },
+                      ],
+                    },
+                  },
+                },
+                {
+                  id: 'm3', role: 'user', createdAt: '2026-12-29T07:05:00Z',
+                  agentMeta: { origin: { kind: 'orca', senderSessionId: w1Sid, senderLabel: '方案A极简原生设计师' } },
+                  content: '已完成方案A首版原型的界面输出与自检。',
+                },
+                // Normal 2nd-round direction adjustment (NOT a review rejection!)
+                {
+                  id: 'm4', role: 'tool_use', toolUseId: 'tu2', createdAt: '2026-12-29T07:08:00Z',
+                  content: {
+                    name: 'mcp__cindy_orca__call_tool',
+                    input: { name: 'send_to_worker', args: { worker_id: 'long-worker-id-abcdefg123456', message: '请补充第二轮上下画布与浅深双色预览图。' } },
+                  },
+                },
+                {
+                  id: 'm5', role: 'user', createdAt: '2026-12-29T07:12:00Z',
+                  agentMeta: { origin: { kind: 'orca', senderSessionId: w1Sid, senderLabel: '方案A极简原生设计师' } },
+                  content: '已完成交付。\n- 交付了极简上下画布原型与浅深双色对比验收图，详情见 `docs/方案A说明.md`',
+                },
+              ],
+              hasMore: false,
+            },
+          };
+        }
+        if (tool === 'get_task_digest') {
+          if (args.session_id === w1Sid) return { structuredContent: { phase: 'done', title: 'Worker · 方案A极简原生设计师' } };
+          if (args.session_id === w2Sid) return { structuredContent: { phase: 'running', title: 'Worker · 方案B指挥台设计师' } };
+          return { structuredContent: { phase: 'running', title: '协同流插件产品化改造' } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+    targets: {
+      async resolve({ session }) { return { kind: 'task', id: session }; },
+      async send({ target }) { return { accepted: true, taskId: target.id }; },
+    },
+  };
+
+  const engine = createFlowEngine({ cindy: mockCindy, fetch: mockFetch });
+  const snapRes = await engine.handleFlowSnapshot({
+    sessionId: leadSid,
+    workingDir: '/Users/demo/ws',
+    forceRefresh: true,
+    locale: 'zh-CN',
+  });
+  assert.equal(snapRes.ok, true);
+  const snap = snapRes.payload;
+  const nodeA = snap.workers.find((w) => w.sessionId === w1Sid);
+  assert.equal(nodeA.role, '方案A极简原生设计师', 'Full Chinese role name must be preserved without 4-char truncation');
+  assert.equal(nodeA.reworkCount, 0, 'Normal 2nd-round follow-up MUST NOT be misclassified as rework alert');
+  assert.equal(nodeA.sessionUrl, 'cindy://session/' + w1Sid);
+  assert.equal(nodeA.roundCount, 2, 'Should peacefully record 2 rounds');
+  assert.ok(nodeA.cardSummary.includes('极简上下画布原型'), `Card summary must carry real deliverable info, got: ${nodeA.cardSummary}`);
+  assert.equal(nodeA.relatedDocPath, 'docs/方案A说明.md');
+  assert.ok(nodeA.startedAt > 0, 'Worker must expose startedAt timestamp for live elapsed timer');
+  assert.equal(snap.lead.shortStatus, '1 进行中 · 1 已交付');
+}
+
+// 4. Universal Collaboration: send_to_session (call_tool / run_tool / direct), archived ticket retention & partner handoff
+{
+  const parentSid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const ticket1Sid = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const ticket2Sid = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+  const partnerSid = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === parentSid) {
+          return {
+            structuredContent: {
+              messages: [
+                // (a) cindy_helper call_tool -> send_to_session (new independent ticket -> later archived!)
+                {
+                  id: 's1', role: 'tool_use', toolUseId: 'tu-s1', createdAt: '2026-12-29T08:00:00Z',
+                  content: {
+                    name: 'mcp_cindy_helper_call_tool',
+                    input: { name: 'send_to_session', args: { title: '排查额度插件崩溃', message: '定位伙伴额度插件启动白屏根因并提交修复' } },
+                  },
+                },
+                {
+                  id: 's2', role: 'tool_result', toolUseId: 'tu-s1', createdAt: '2026-12-29T08:00:01Z',
+                  content: {
+                    structuredContent: {
+                      target_session_id: ticket1Sid,
+                      target_title: '排查额度插件崩溃',
+                      wake_kind: 'created',
+                      sessionUrl: `cindy://session/${ticket1Sid}`,
+                    },
+                  },
+                },
+                // (b) cindy_helper run_tool -> send_to_session (existing partner cross-session!)
+                {
+                  id: 's3', role: 'tool_use', toolUseId: 'tu-s2', createdAt: '2026-12-29T08:01:00Z',
+                  content: {
+                    name: 'mcp_cindy_helper_run_tool',
+                    input: { name: 'send_to_session', arguments: { target_session_id: partnerSid, message: '请同步核对北京节点额度接口限流策略' } },
+                  },
+                },
+                {
+                  id: 's4', role: 'tool_result', toolUseId: 'tu-s2', createdAt: '2026-12-29T08:01:01Z',
+                  content: {
+                    structuredContent: {
+                      target_session_id: partnerSid,
+                      target_title: '运维伙伴',
+                      wake_kind: 'resumed',
+                    },
+                  },
+                },
+                // (c) direct send_to_session (new running ticket)
+                {
+                  id: 's5', role: 'tool_use', toolUseId: 'tu-s3', createdAt: '2026-12-29T08:02:00Z',
+                  content: {
+                    name: 'mcp__cindy_helper__send_to_session',
+                    input: { title: '补齐自动化回归用例', message: '覆盖空额度与超时分支的单元测试' },
+                  },
+                },
+                {
+                  id: 's6', role: 'tool_result', toolUseId: 'tu-s3', createdAt: '2026-12-29T08:02:01Z',
+                  content: {
+                    structuredContent: {
+                      target_session_id: ticket2Sid,
+                      target_title: '补齐自动化回归用例',
+                      wake_kind: 'created',
+                    },
+                  },
+                },
+                // Report from ticket1 (with dispatchReceipt)
+                {
+                  id: 's7', role: 'user', createdAt: '2026-12-29T08:06:00Z',
+                  agentMeta: {
+                    origin: { kind: 'session', senderSessionId: ticket1Sid, senderSessionTitle: '排查额度插件崩溃' },
+                    dispatchReceipt: { status: 'done' },
+                    displayText: '已定位并发初始化空指针根因并完成修复，详情见 `docs/崩溃复盘.md`。',
+                  },
+                  content: 'receipt_status: "done"\n已定位并发初始化空指针根因并完成修复。',
+                },
+                // Report from partner session with 〔来自伙伴「运维伙伴」〕
+                {
+                  id: 's8', role: 'user', createdAt: '2026-12-29T08:07:00Z',
+                  agentMeta: { origin: { kind: 'session', senderSessionId: partnerSid, senderSessionTitle: '运维伙伴' } },
+                  content: '〔来自伙伴「运维伙伴」〕receipt_status: "done"\n已核实北京中转节点额度接口放行规则正常，无额外限流。',
+                },
+              ],
+              hasMore: false,
+            },
+          };
+        }
+        if (tool === 'get_task_digest') {
+          if (args.session_id === ticket1Sid) return { structuredContent: { phase: 'idle', status: 'archived', title: '排查额度插件崩溃' } };
+          if (args.session_id === ticket2Sid) return { structuredContent: { phase: 'running', title: '补齐自动化回归用例' } };
+          if (args.session_id === partnerSid) return { structuredContent: { phase: 'done', title: '运维伙伴' } };
+          return { structuredContent: { phase: 'running', title: '伙伴额度插件崩溃排查' } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({
+    cindy: mockCindy,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    now: () => Date.parse('2026-12-29T08:08:00Z'),
+  });
+  const res = await engine.handleFlowSnapshot({ sessionId: parentSid, workingDir: '/tmp/ws', forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(res.ok, true);
+  const { workers } = res.payload;
+  assert.equal(workers.length, 3, 'All 3 session/ticket dispatches (including archived ticket!) must be retained');
+
+  const t1 = workers.find((w) => w.sessionId === ticket1Sid);
+  assert.equal(t1.kind, 'ticket');
+  assert.equal(t1.archived, true, 'Archived independent ticket must preserve archived flag');
+  assert.equal(t1.phase, 'done', 'Completed archived ticket must display calm done state');
+  assert.ok(t1.cardSummary.includes('并发初始化空指针'), `Ticket summary must extract substantive report, got: ${t1.cardSummary}`);
+  assert.equal(t1.relatedDocPath, 'docs/崩溃复盘.md');
+
+  const partner = workers.find((w) => w.sessionId === partnerSid);
+  assert.equal(partner.kind, 'session', 'Dispatch to existing session must be classified as cross-session');
+  assert.equal(partner.phase, 'done');
+  assert.ok(partner.cardSummary.includes('北京中转节点'), `Partner summary must strip boilerplate and keep fact, got: ${partner.cardSummary}`);
+  assert.equal(hasCodeJargon(partner.cardSummary), false);
+
+  const t2 = workers.find((w) => w.sessionId === ticket2Sid);
+  assert.equal(t2.kind, 'ticket');
+  assert.equal(t2.phase, 'running');
+
+  // Verify live host event triggers cache bump for wrapped cindy_helper send_to_session & linked ticket
+  const revBefore = res.payload.revision;
+  engine.handleHostEvent({
+    name: 'did-tool-execution',
+    data: {
+      sessionId: parentSid,
+      eventType: 'tool_use',
+      payload: { name: 'mcp_cindy_helper_call_tool', input: { name: 'send_to_session', args: { title: '新工单' } } },
+    },
+  });
+  engine.handleHostEvent({
+    name: 'did-task-state-changed',
+    data: { sessionId: ticket2Sid, state: { phase: 'done' } },
+  });
+  const afterRes = await engine.handleFlowSnapshot({ sessionId: parentSid, knownRevision: revBefore, locale: 'zh-CN' });
+  assert.equal(afterRes.payload.changed, true, 'Wrapped send_to_session & child ticket state change must trigger live refresh');
+}
+
+// 5. Native Subagent (sync + async), run_workflow & swarm full lifecycle
+{
+  const leadSid = 'eeee1111-eeee-eeee-eeee-eeeeeeeeeeee';
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+          return {
+            structuredContent: {
+              messages: [
+                // Sync Agent subagent completing in tool_result
+                {
+                  id: 'n1', role: 'tool_use', toolUseId: 'tu-a1', createdAt: '2026-12-29T09:00:00Z',
+                  content: { name: 'Agent', input: { Role: '日志排查子代理', prompt: '检索崩溃堆栈与日志' } },
+                },
+                {
+                  id: 'n2', role: 'tool_result', toolUseId: 'tu-a1', createdAt: '2026-12-29T09:00:15Z',
+                  content: { structuredContent: { result: '已定位崩溃点位于 quotaStore.js 第 88 行空值读取。' } },
+                },
+                // Async invoke_subagent launched then reporting via callback user message
+                {
+                  id: 'n3', role: 'tool_use', toolUseId: 'tu-a2', createdAt: '2026-12-29T09:00:20Z',
+                  content: { name: 'invoke_subagent', input: { Role: '界面对比子代理', TypeName: 'research', Prompt: '核查深色模式对比度' } },
+                },
+                {
+                  id: 'n4', role: 'tool_result', toolUseId: 'tu-a2', createdAt: '2026-12-29T09:00:21Z',
+                  content: { structuredContent: { conversationId: 'sub-conv-99', status: 'started' } },
+                },
+                {
+                  id: 'n5', role: 'user', createdAt: '2026-12-29T09:01:00Z',
+                  agentMeta: { origin: { kind: 'subagent', conversationId: 'sub-conv-99', senderLabel: '界面对比子代理' } },
+                  content: '深色模式所有卡片边框与文字对比度均达到 4.5:1 以上。',
+                },
+                // run_workflow completing synchronously
+                {
+                  id: 'n6', role: 'tool_use', toolUseId: 'tu-wf1', createdAt: '2026-12-29T09:01:10Z',
+                  content: { name: 'run_workflow', input: { Description: '全仓模块巡检流' } },
+                },
+                {
+                  id: 'n7', role: 'tool_result', toolUseId: 'tu-wf1', createdAt: '2026-12-29T09:01:30Z',
+                  content: { structuredContent: { output: '6 个核心模块全部通过静态巡检，无未处理异常。' } },
+                },
+                // swarm add sharded
+                {
+                  id: 'n8', role: 'tool_use', toolUseId: 'tu-sw1', createdAt: '2026-12-29T09:02:00Z',
+                  content: { name: 'swarm', input: { action: 'add', name: 'qa', brief: '分片回归验收', tasks: ['前端视图', '后端引擎'] } },
+                },
+                {
+                  id: 'n9', role: 'tool_result', toolUseId: 'tu-sw1', createdAt: '2026-12-29T09:02:01Z',
+                  content: { structuredContent: { ok: true } },
+                },
+              ],
+              hasMore: false,
+            },
+          };
+        }
+        return { structuredContent: { phase: 'running', title: '多引擎编排测试' } };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({
+    cindy: mockCindy,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    now: () => Date.parse('2026-12-29T09:02:30Z'),
+  });
+  const res = await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' });
+  const ws = res.payload.workers;
+  const syncSub = ws.find((w) => w.role === '日志排查子代理');
+  assert.equal(syncSub.kind, 'subagent');
+  assert.equal(syncSub.phase, 'done', 'Sync Agent tool_result must mark subagent done');
+  assert.ok(syncSub.cardSummary.includes('第 88 行空值读取'));
+
+  const asyncSub = ws.find((w) => w.role === '界面对比子代理');
+  assert.equal(asyncSub.kind, 'subagent');
+  assert.equal(asyncSub.phase, 'done', 'Async invoke_subagent callback must mark subagent done');
+  assert.ok(asyncSub.cardSummary.includes('对比度均达到'));
+
+  const wfNode = ws.find((w) => w.kind === 'workflow');
+  assert.ok(wfNode && wfNode.phase === 'done', 'run_workflow must be tracked and marked done');
+  assert.ok(wfNode.cardSummary.includes('6 个核心模块'));
+
+  const swarmNodes = ws.filter((w) => w.kind === 'swarm');
+  assert.equal(swarmNodes.length, 2, 'swarm sharded add must create 2 swarm nodes');
+}
+
+// 6. Auto-resolve upstream parent from child ticket (highlight current) + middle-tier upstream link
+{
+  const rootSid = '10000000-0000-0000-0000-000000000001';
+  const childTicketSid = '20000000-0000-0000-0000-000000000002';
+  const midTicketSid = '30000000-0000-0000-0000-000000000003';
+  const leafSubSid = '40000000-0000-0000-0000-000000000004';
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'get_chat_history') {
+          const sid = args.session_ids?.[0];
+          if (sid === rootSid) {
+            return {
+              structuredContent: {
+                messages: [
+                  {
+                    id: 'r1', role: 'tool_use', toolUseId: 'tu-r1', createdAt: '2026-12-29T10:00:00Z',
+                    content: { name: 'send_to_session', input: { title: '额度崩溃根因排查', message: '查明崩溃日志' } },
+                  },
+                  {
+                    id: 'r2', role: 'tool_result', toolUseId: 'tu-r1', createdAt: '2026-12-29T10:00:01Z',
+                    content: { structuredContent: { target_session_id: childTicketSid, target_title: '额度崩溃根因排查', wake_kind: 'created' } },
+                  },
+                  {
+                    id: 'r3', role: 'tool_use', toolUseId: 'tu-r2', createdAt: '2026-12-29T10:00:02Z',
+                    content: { name: 'send_to_session', input: { title: '修复与回归打包', message: '写测试并打包' } },
+                  },
+                  {
+                    id: 'r4', role: 'tool_result', toolUseId: 'tu-r2', createdAt: '2026-12-29T10:00:03Z',
+                    content: { structuredContent: { target_session_id: midTicketSid, target_title: '修复与回归打包', wake_kind: 'created' } },
+                  },
+                ],
+                hasMore: false,
+              },
+            };
+          }
+          if (sid === childTicketSid) {
+            // Leaf child ticket: no downstream dispatches, carries parent origin in first user msg
+            return {
+              structuredContent: {
+                messages: [
+                  {
+                    id: 'c1', role: 'user', createdAt: '2026-12-29T10:00:01Z',
+                    agentMeta: { origin: { kind: 'session', senderSessionId: rootSid, senderSessionTitle: '伙伴额度插件崩溃排查' } },
+                    content: '请查明伙伴额度插件崩溃根因。',
+                  },
+                ],
+                hasMore: false,
+              },
+            };
+          }
+          if (sid === midTicketSid) {
+            // Middle-tier ticket: has upstream rootSid AND dispatches leafSubSid downstream
+            return {
+              structuredContent: {
+                messages: [
+                  {
+                    id: 'm0', role: 'user', createdAt: '2026-12-29T10:00:03Z',
+                    agentMeta: { autoReviewUserText: { request: { sessionId: rootSid, title: '伙伴额度插件崩溃排查' } } },
+                    content: '请完成修复与回归打包。',
+                  },
+                  {
+                    id: 'm1', role: 'tool_use', toolUseId: 'tu-m1', createdAt: '2026-12-29T10:01:00Z',
+                    content: { name: 'send_to_session', input: { title: '独立回归单测', message: '跑回归' } },
+                  },
+                  {
+                    id: 'm2', role: 'tool_result', toolUseId: 'tu-m1', createdAt: '2026-12-29T10:01:01Z',
+                    content: { structuredContent: { target_session_id: leafSubSid, target_title: '独立回归单测', wake_kind: 'created' } },
+                  },
+                ],
+                hasMore: false,
+              },
+            };
+          }
+        }
+        if (tool === 'get_task_digest') {
+          if (args.session_id === rootSid) return { structuredContent: { phase: 'running', title: '伙伴额度插件崩溃排查' } };
+          if (args.session_id === childTicketSid) return { structuredContent: { phase: 'done', title: '额度崩溃根因排查' } };
+          if (args.session_id === midTicketSid) return { structuredContent: { phase: 'running', title: '修复与回归打包' } };
+          if (args.session_id === leafSubSid) return { structuredContent: { phase: 'running', title: '独立回归单测' } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({ cindy: mockCindy, fetch: async () => ({ ok: true, json: async () => ({}) }) });
+  // Case A: opening childTicketSid auto-resolves parent rootSid full graph & marks current node!
+  const childView = await engine.handleFlowSnapshot({ sessionId: childTicketSid, forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(childView.payload.parentSessionId, rootSid);
+  assert.equal(childView.payload.viewedFromSessionId, childTicketSid);
+  assert.equal(childView.payload.upstreamSession?.mode, 'parent-view');
+  assert.equal(childView.payload.workers.length, 2, 'Child ticket view must show complete sibling graph from parent');
+  const selfNode = childView.payload.workers.find((w) => w.sessionId === childTicketSid);
+  const siblingNode = childView.payload.workers.find((w) => w.sessionId === midTicketSid);
+  assert.equal(selfNode?.isCurrentSession, true, 'Current child ticket node must be highlighted with isCurrentSession');
+  assert.equal(siblingNode?.isCurrentSession, false);
+
+  // Case B: opening midTicketSid keeps midTicketSid as Lead and attaches upstreamSession link!
+  const midView = await engine.handleFlowSnapshot({ sessionId: midTicketSid, forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(midView.payload.lead.id, midTicketSid);
+  assert.equal(midView.payload.workers.length, 1);
+  assert.equal(midView.payload.upstreamSession?.mode, 'middle-tier');
+  assert.equal(midView.payload.upstreamSession?.id, rootSid);
+  assert.equal(midView.payload.upstreamSession?.title, '伙伴额度插件崩溃排查');
+}
+
+// 7. v3.4.0 Performance & Focus: 20 archived old tickets + 2 active/unwrapped tickets -> ONLY 2 on canvas, 0 RPCs for old tickets!
+{
+  const zhiweiSid = '99999999-1111-1111-1111-111111111111';
+  const runTicketSid = '99999999-2222-2222-2222-000000000001';
+  const openTicketSid = '99999999-2222-2222-2222-000000000002';
+  const oldTicketIds = Array.from({ length: 20 }, (_, i) => `99999999-3333-3333-3333-${String(i + 1).padStart(12, '0')}`);
+
+  const messages = [];
+  const sessionList = [
+    { id: zhiweiSid, title: '文稿伙伴', status: 'active', source: 'bot', companion: 'partner-doc', lastActivityAt: '2026-12-29T12:00:00Z' },
+    { id: runTicketSid, title: '拉取飞书最新周报', status: 'active', phase: 'running', lastActivityAt: '2026-12-29T11:59:30Z' },
+    { id: openTicketSid, title: '整理三版大纲待验收', status: 'active', phase: 'done', lastActivityAt: '2026-12-29T11:58:00Z' },
+  ];
+
+  // 20 archived historical tickets from hours ago (all wrapped up!)
+  oldTicketIds.forEach((tid, i) => {
+    const t0 = new Date(Date.parse('2026-12-29T08:00:00Z') + i * 60000).toISOString();
+    const t1 = new Date(Date.parse('2026-12-29T08:00:05Z') + i * 60000).toISOString();
+    const t2 = new Date(Date.parse('2026-12-29T08:00:40Z') + i * 60000).toISOString();
+    messages.push(
+      { id: `ot-u-${i}`, role: 'tool_use', toolUseId: `tu-ot-${i}`, createdAt: t0, content: { name: 'send_to_session', input: { title: `旧工单 ${i + 1}`, message: '历史排查任务' } } },
+      { id: `ot-r-${i}`, role: 'tool_result', toolUseId: `tu-ot-${i}`, createdAt: t1, content: { structuredContent: { target_session_id: tid, target_title: `旧工单 ${i + 1}`, wake_kind: 'created' } } },
+      { id: `ot-rep-${i}`, role: 'user', createdAt: t2, agentMeta: { origin: { kind: 'session', senderSessionId: tid, senderSessionTitle: `旧工单 ${i + 1}` }, dispatchReceipt: { status: 'done' } }, content: `历史任务 ${i + 1} 已完成并归档。` }
+    );
+    sessionList.push({ id: tid, title: `旧工单 ${i + 1}`, status: 'archived', phase: 'done', lastActivityAt: t2 });
+  });
+
+  // Real human turn moves conversation forward
+  messages.push({ id: 'human-latest', role: 'user', createdAt: '2026-12-29T11:55:00Z', content: '帮我拉飞书最新周报并整理三版大纲' });
+
+  // 2 current tickets: 1 running + 1 completed but unarchived (待收尾)
+  messages.push(
+    { id: 'nt-1u', role: 'tool_use', toolUseId: 'tu-nt-1', createdAt: '2026-12-29T11:56:00Z', content: { name: 'send_to_session', input: { title: '拉取飞书最新周报', message: '拉取周报内容' } } },
+    { id: 'nt-1r', role: 'tool_result', toolUseId: 'tu-nt-1', createdAt: '2026-12-29T11:56:01Z', content: { structuredContent: { target_session_id: runTicketSid, target_title: '拉取飞书最新周报', wake_kind: 'created' } } },
+    { id: 'nt-2u', role: 'tool_use', toolUseId: 'tu-nt-2', createdAt: '2026-12-29T11:56:10Z', content: { name: 'send_to_session', input: { title: '整理三版大纲待验收', message: '整理三版大纲' } } },
+    { id: 'nt-2r', role: 'tool_result', toolUseId: 'tu-nt-2', createdAt: '2026-12-29T11:56:11Z', content: { structuredContent: { target_session_id: openTicketSid, target_title: '整理三版大纲待验收', wake_kind: 'created' } } },
+    { id: 'nt-2rep', role: 'user', createdAt: '2026-12-29T11:58:00Z', agentMeta: { origin: { kind: 'session', senderSessionId: openTicketSid, senderSessionTitle: '整理三版大纲待验收' }, dispatchReceipt: { status: 'done' } }, content: '三版结构大纲已整理完毕，等你确认收尾。' }
+  );
+
+  const rpcLog = { listSessions: 0, leadHistoryPages: 0, digestTargets: [], workerHistoryTargets: [] };
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_sessions') {
+          rpcLog.listSessions += 1;
+          return { structuredContent: { sessions: sessionList } };
+        }
+        if (tool === 'get_chat_history') {
+          const sid = args.session_ids?.[0];
+          if (sid === zhiweiSid) {
+            rpcLog.leadHistoryPages += 1;
+            assert.ok(args.limit <= 120, `First-screen history limit must be <= 120, got ${args.limit}`);
+            return { structuredContent: { messages, hasMore: true, nextCursor: 'older-page-2' } };
+          }
+          rpcLog.workerHistoryTargets.push(sid);
+          return { structuredContent: { messages: [] } };
+        }
+        if (tool === 'get_task_digest') {
+          rpcLog.digestTargets.push(args.session_id);
+          const found = sessionList.find((s) => s.id === args.session_id);
+          return { structuredContent: found || { phase: 'idle' } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({
+    cindy: mockCindy,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    now: () => Date.parse('2026-12-29T12:00:00Z'),
+  });
+  const res = await engine.handleFlowSnapshot({ sessionId: zhiweiSid, forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(res.ok, true);
+  assert.equal(res.payload.workers.length, 2, 'Main canvas must ONLY display the 2 active/unwrapped tickets');
+  assert.equal(res.payload.wrappedWorkers.length, 20, 'All 20 old archived tickets must go into wrappedWorkers');
+  assert.equal(res.payload.upstreamSession, undefined, 'Permanent bot companion MUST NEVER claim a fake upstream parent');
+
+  const openNode = res.payload.workers.find((w) => w.sessionId === openTicketSid);
+  assert.equal(openNode?.needsWrapUp, true, 'Completed unarchived ticket must be marked needsWrapUp');
+
+  // Strict RPC performance assertions: ZERO per-old-ticket RPCs & single-page history!
+  assert.equal(rpcLog.leadHistoryPages, 1, 'Cold open must fetch ONLY 1 history page (never 6 pages)');
+  assert.equal(rpcLog.listSessions, 1, 'Batch session status must use 1 list_sessions call');
+  for (const oldId of oldTicketIds) {
+    assert.equal(rpcLog.digestTargets.includes(oldId), false, `Must NEVER call get_task_digest for wrapped-up old ticket ${oldId}`);
+    assert.equal(rpcLog.workerHistoryTargets.includes(oldId), false, `Must NEVER call get_chat_history for wrapped-up old ticket ${oldId}`);
+  }
+  assert.equal(rpcLog.workerHistoryTargets.includes(openTicketSid), false, 'Canvas ticket that already has report summary needs no extra get_chat_history RPC');
+}
+
+// 8. v3.4.0 False Upstream Eradication + All-Wrapped-Up Calm State
+{
+  const botSid = '88888888-1111-1111-1111-111111111111';
+  const oldChildSid = '88888888-2222-2222-2222-222222222222';
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_sessions') {
+          return {
+            structuredContent: {
+              sessions: [
+                { id: botSid, title: '文稿伙伴', status: 'active', source: 'bot', companion: 'partner-doc' },
+                { id: oldChildSid, title: '在Ego Lite开好1688页面', status: 'archived', phase: 'done', lastActivityAt: '2026-12-29T07:00:00Z' },
+              ],
+            },
+          };
+        }
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === botSid) {
+          // Tail window starts with a child ticket's completion receipt!
+          return {
+            structuredContent: {
+              messages: [
+                {
+                  id: 'tail-1', role: 'user', createdAt: '2026-12-29T07:00:00Z',
+                  agentMeta: {
+                    origin: { kind: 'session', senderSessionId: oldChildSid, senderSessionTitle: '在Ego Lite开好1688页面' },
+                    dispatchReceipt: { status: 'done' },
+                  },
+                  content: 'receipt_status: "done"\n已在 Ego Lite 开好 1688 页面并完成核查。',
+                },
+                { id: 'tail-2', role: 'user', createdAt: '2026-12-29T10:00:00Z', content: '谢谢，接下来我们聊下一件事' },
+              ],
+              hasMore: true,
+            },
+          };
+        }
+        if (tool === 'get_task_digest') {
+          return { structuredContent: { phase: 'idle', title: '文稿伙伴', source: 'bot', companion: 'partner-doc' } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({
+    cindy: mockCindy,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    now: () => Date.parse('2026-12-29T12:00:00Z'),
+  });
+  const res = await engine.handleFlowSnapshot({ sessionId: botSid, forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(res.payload.upstreamSession, undefined, 'Bot session receiving child receipt at head of tail window must have NO upstreamSession');
+  assert.equal(res.payload.workers.length, 0, 'When all tickets are wrapped up, main canvas must be empty');
+  assert.equal(res.payload.wrappedWorkers.length, 1, 'Wrapped-up historical ticket must appear in wrappedWorkers');
+  assert.equal(res.payload.stats.wrappedCount, 1);
+}
+
+// 9. v3.5.0 Pure Tier-1 Collaborative Session Switcher (8 mixed real sessions -> ONLY 3 Tier-1 roots!)
+{
+  const orca1Sid = '11111111-aaaa-aaaa-aaaa-000000000001';
+  const orca2Sid = '11111111-aaaa-aaaa-aaaa-000000000002';
+  const zhiweiSid = '22222222-bbbb-bbbb-bbbb-000000000001';
+  const child1Sid = '716cff8e-1111-2222-3333-444444444441';
+  const child2Sid = 'db3269d3-1111-2222-3333-444444444442';
+  const chatIdleSid = '33333333-cccc-cccc-cccc-000000000001';
+  const tinghuaSid = '33333333-cccc-cccc-cccc-000000000002';
+  const schedSid = '44444444-dddd-dddd-dddd-000000000001';
+
+  const probeCalls = [];
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_history_devices') {
+          return { structuredContent: { devices: [{ deviceId: 'local', deviceName: '本机', local: true, available: true }] } };
+        }
+        if (tool === 'list_sessions') {
+          return {
+            structuredContent: {
+              groups: [{
+                ok: true,
+                deviceId: 'local',
+                deviceName: '本机',
+                local: true,
+                sessions: [
+                  { id: orca1Sid, title: '工作台协同流改造', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-29T11:58:00Z', lastActivityAt: '2026-12-29T12:00:00Z' },
+                  { id: orca2Sid, title: '预告片精剪协同团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-29T11:30:00Z', lastActivityAt: '2026-12-29T11:50:00Z' },
+                  // 2 active secondary dispatched tickets (NO userSendAt!)
+                  { id: child1Sid, title: '补全资料条目与外部链接', status: 'active', lastActivityAt: '2026-12-29T11:59:00Z' },
+                  { id: child2Sid, title: '将4个参考条目链接回写文档', status: 'active', lastActivityAt: '2026-12-29T11:59:30Z' },
+                  // Canonical companion (root of child1 & child2!)
+                  { id: zhiweiSid, title: '文稿伙伴', source: 'bot', companion: { role: 'canonical', id: 'partner-doc' }, status: 'active', userSendAt: '2026-12-29T11:55:00Z', lastActivityAt: '2026-12-29T11:59:40Z' },
+                  // Non-collab ordinary chat & non-collab companion
+                  { id: chatIdleSid, title: '日常随笔与资料闲聊', status: 'active', userSendAt: '2026-12-29T11:40:00Z', lastActivityAt: '2026-12-29T11:45:00Z' },
+                  { id: tinghuaSid, title: '美术伙伴', source: 'bot', companion: { role: 'canonical', id: 'partner-art' }, status: 'active', userSendAt: '2026-12-29T10:00:00Z', lastActivityAt: '2026-12-29T10:20:00Z' },
+                  // Scheduler task
+                  { id: schedSid, title: '[Schedule] 定时邮箱巡检', source: 'scheduler', status: 'active', lastActivityAt: '2026-12-29T11:57:00Z' },
+                ],
+              }],
+            },
+          };
+        }
+        if (tool === 'get_chat_history') {
+          const sid = args.session_ids?.[0];
+          probeCalls.push({ sid, order: args.order, limit: args.limit });
+          assert.equal(args.order, 'asc', 'Secondary parent probe must read earliest message (order=asc)');
+          assert.equal(args.limit, 1, 'Secondary parent probe must fetch only 1 message');
+          if (sid === child1Sid) {
+            return {
+              structuredContent: {
+                messages: [{ id: 'p1', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: zhiweiSid, senderSessionTitle: '文稿伙伴' } }, content: '补全资料条目' }],
+              },
+            };
+          }
+          if (sid === child2Sid) {
+            return {
+              structuredContent: {
+                messages: [{ id: 'p2', role: 'user', agentMeta: { autoReviewUserText: { request: { sessionId: zhiweiSid, title: '文稿伙伴' } } }, content: '回写文档' }],
+              },
+            };
+          }
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({ cindy: mockCindy, fetch: async () => ({ ok: true, json: async () => ({}) }) });
+
+  // Call 1: invoked while viewing secondary child2Sid -> must NOT include child2Sid, must highlight its root zhiweiSid!
+  const firstRes = await engine.handleFlowSessions({ limit: 40, sessionId: child2Sid });
+  assert.equal(firstRes.ok, true);
+  const ids = firstRes.payload.sessions.map((s) => s.id);
+  assert.equal(ids.length, 3, `Expected ONLY 3 Tier-1 collaborative roots, got ${ids.length}: ${ids.join(', ')}`);
+  assert.ok(ids.includes(orca1Sid) && ids.includes(orca2Sid) && ids.includes(zhiweiSid));
+  assert.equal(ids.includes(child1Sid), false, 'Secondary ticket 1 must be excluded');
+  assert.equal(ids.includes(child2Sid), false, 'Secondary ticket 2 must be excluded');
+  assert.equal(ids.includes(schedSid), false, 'Scheduler task must be excluded');
+  assert.equal(ids.includes(chatIdleSid), false, 'Non-collab ordinary chat must be excluded');
+  assert.equal(ids.includes(tinghuaSid), false, 'Non-collab companion must be excluded');
+
+  const zhiweiItem = firstRes.payload.sessions.find((s) => s.id === zhiweiSid);
+  assert.equal(zhiweiItem.activeChildCount, 2, 'Zhiwei must aggregate activeChildCount = 2 from its 2 secondary tickets');
+  assert.equal(zhiweiItem.hasCollab, true);
+  assert.equal(firstRes.payload.activeRootSessionId, zhiweiSid, 'Viewing a secondary ticket must resolve activeRootSessionId to its Tier-1 root');
+  assert.equal(probeCalls.length, 2, 'First call probes exactly the 2 uncached secondary tickets');
+
+  // Call 2: subsequent dropdown opens MUST make ZERO additional secondary ticket probes!
+  const secondRes = await engine.handleFlowSessions({ limit: 40, sessionId: zhiweiSid });
+  assert.equal(probeCalls.length, 2, 'Second call must incur ZERO extra secondary probe RPCs');
+  assert.equal(secondRes.payload.sessions.length, 3);
+  assert.equal(secondRes.payload.sessions.find((s) => s.id === zhiweiSid)?.activeChildCount, 2);
+}
+
+// 10. v3.6.0 Global Persistent Sidebar: did-session-switched foreground tracking + minimalist formatModelDisplay & zero-RPC pass-through
+{
+  // (a) formatModelDisplay exact mappings
+  assert.deepEqual(formatModelDisplay('gemini-4-neon'), { brand: 'gemini', name: 'Gemini Neon' });
+  assert.deepEqual(formatModelDisplay('gemini-4-carbon'), { brand: 'gemini', name: 'Gemini Carbon' });
+  assert.deepEqual(formatModelDisplay('gemini-helium'), { brand: 'gemini', name: 'Gemini Helium' });
+  assert.deepEqual(formatModelDisplay('gemini-2.5-pro'), { brand: 'gemini', name: 'Gemini 2.5 Pro' });
+  assert.deepEqual(formatModelDisplay('gemini-2.5-flash'), { brand: 'gemini', name: 'Gemini 2.5 Flash' });
+  assert.deepEqual(formatModelDisplay('gpt-6.3-astra'), { brand: 'openai', name: 'GPT-6.3' });
+  assert.deepEqual(formatModelDisplay('gpt-6.2-sol'), { brand: 'openai', name: 'GPT-6.2' });
+  assert.deepEqual(formatModelDisplay('gpt-6.1-terra'), { brand: 'openai', name: 'GPT-6.1' });
+  assert.deepEqual(formatModelDisplay('chatgpt/gpt-5.4'), { brand: 'openai', name: 'GPT-5.4' });
+  assert.deepEqual(formatModelDisplay('claude-opus-5-5'), { brand: 'claude', name: 'Claude Opus' });
+  assert.deepEqual(formatModelDisplay('claude-sonnet-5-5'), { brand: 'claude', name: 'Claude Sonnet' });
+  assert.deepEqual(formatModelDisplay('claude-haiku-4-5'), { brand: 'claude', name: 'Claude Haiku' });
+  assert.deepEqual(formatModelDisplay('deepseek-v4-pro'), { brand: 'deepseek', name: 'DeepSeek V4' });
+  assert.deepEqual(formatModelDisplay('deepseek-flash'), { brand: 'deepseek', name: 'DeepSeek Flash' });
+  assert.deepEqual(formatModelDisplay('qwen/qwen4-35b-a3b'), { brand: 'qwen', name: 'Qwen 4' });
+  assert.deepEqual(formatModelDisplay('moonshot/kimi-k2'), { brand: 'generic', name: 'Kimi K2' });
+  assert.equal(formatModelDisplay(''), null);
+  assert.equal(formatModelDisplay('auto'), null);
+
+  // (b) did-session-switched foreground tracking + modelDisplay pass-through with zero extra RPCs
+  const fgSid1 = '55555555-aaaa-aaaa-aaaa-000000000001';
+  const fgSid2 = '55555555-aaaa-aaaa-aaaa-000000000002';
+  const tkSid = '55555555-bbbb-bbbb-bbbb-000000000001';
+  let digestCalls = 0;
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_sessions') {
+          return {
+            structuredContent: {
+              sessions: [
+                { id: fgSid2, title: '全球化视觉改版', status: 'active', model: 'gemini-4-neon', workingDir: '/tmp/ws-2' },
+                { id: tkSid, title: '后端接口联调工单', status: 'active', model: 'gpt-6.3-astra', phase: 'running' },
+              ],
+            },
+          };
+        }
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === fgSid2) {
+          return {
+            structuredContent: {
+              messages: [
+                { id: 'fg1', role: 'tool_use', toolUseId: 'tu-fg1', createdAt: '2026-12-29T12:00:00Z', content: { name: 'send_to_session', input: { title: '后端接口联调工单', message: '联调接口' } } },
+                { id: 'fg2', role: 'tool_result', toolUseId: 'tu-fg1', createdAt: '2026-12-29T12:00:01Z', content: { structuredContent: { target_session_id: tkSid, target_title: '后端接口联调工单', wake_kind: 'created', model: 'gpt-6.3-astra' } } },
+              ],
+              hasMore: false,
+            },
+          };
+        }
+        if (tool === 'get_task_digest') {
+          digestCalls += 1;
+          if (args.session_id === fgSid2) return { structuredContent: { phase: 'running', title: '全球化视觉改版', current_route: { model: 'gemini-4-neon' } } };
+          if (args.session_id === tkSid) return { structuredContent: { phase: 'running', title: '后端接口联调工单', current_route: { model: 'gpt-6.3-astra' } } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({
+    cindy: mockCindy,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    now: () => Date.parse('2026-12-29T12:01:00Z'),
+  });
+  engine.handleHostEvent({ name: 'did-session-switched', data: { sessionId: fgSid1, workdir: '/tmp/ws-1' } });
+  assert.equal(engine.getForegroundSession().sessionId, fgSid1);
+  assert.equal(engine.getForegroundSession().seq, 1);
+
+  engine.handleHostEvent({ name: 'did-session-switched', data: { sessionId: fgSid2, workdir: '/tmp/ws-2' } });
+  assert.equal(engine.getForegroundSession().sessionId, fgSid2);
+  assert.equal(engine.getForegroundSession().workingDir, '/tmp/ws-2');
+  assert.equal(engine.getForegroundSession().seq, 2);
+
+  // Calling handleFlowSnapshot with empty sessionId falls back automatically to latest foreground session!
+  const snapRes = await engine.handleFlowSnapshot({ sessionId: '', forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(snapRes.ok, true);
+  assert.equal(snapRes.payload.sessionId, fgSid2);
+  assert.equal(snapRes.payload.foregroundSession.sessionId, fgSid2);
+  assert.equal(snapRes.payload.foregroundSession.seq, 2);
+  assert.deepEqual(snapRes.payload.lead.modelDisplay, { brand: 'gemini', name: 'Gemini Neon' });
+  assert.deepEqual(snapRes.payload.workers[0].modelDisplay, { brand: 'openai', name: 'GPT-6.3' });
+  assert.ok(digestCalls <= 2, `Model resolution must add ZERO extra RPCs (digestCalls=${digestCalls})`);
+}
+
+// 11. v3.7.0 Long Session Resident Orca Worker Injection (2,382 msgs, 0 Orca calls in last 120 -> 4 resident workers 100% shown!)
+{
+  const pawnLeadSid = '77777777-aaaa-aaaa-aaaa-000000000001';
+  const workerSpecs = [
+    { id: '77777777-bbbb-bbbb-bbbb-000000000001', title: 'Worker · 剧情主笔 · writer', orcaRole: 'worker', workingDir: '/tmp/story-demo', model: 'gemini-4-neon', reply: '已完成第 3 场剧本定稿与台词精修，详见 `docs/第3场剧本.md`。' },
+    { id: '77777777-bbbb-bbbb-bbbb-000000000002', title: 'Worker · 逻辑与因果核查 · checker', orcaRole: 'worker', workingDir: '/tmp/story-demo', model: 'gpt-6.3-astra', reply: '已复核全片时间线与因果闭环，未发现穿帮漏洞。' },
+    { id: '77777777-bbbb-bbbb-bbbb-000000000003', title: 'Worker · 分镜视觉设计 · board', orcaRole: 'worker', workingDir: '/tmp/story-demo', model: 'claude-opus-5-5', reply: '已输出 6 镜光影情绪参考与镜头节奏卡。' },
+    { id: '77777777-bbbb-bbbb-bbbb-000000000004', title: 'Worker · 声音与氛围后期 · audio', orcaRole: 'worker', workingDir: '/tmp/story-demo', model: 'gemini-4-carbon', reply: '已筛选雨夜环境音与低频氛围铺底音效清单。' },
+    // Cross-partner clone ticket running in a COMPLETELY DIFFERENT partner workspace directory!
+    { id: 'a2bfdcfb-bbbb-bbbb-bbbb-000000000005', title: '视觉分身 · 素材检索', orcaRole: '', workingDir: '/tmp/partner-visual-workspace', model: 'gemini-4-neon', reply: '正在检索夜戏光影参考镜头。' },
+  ];
+
+  // Lead's latest 120 messages contain ONLY direct human dialogue (ZERO Orca/ticket tool calls!)
+  const recentPlainMessages = [
+    { id: 'p-1', role: 'user', createdAt: '2026-12-29T11:50:00Z', content: '夜戏那场的整体氛围再压暗一点' },
+    { id: 'p-2', role: 'user', createdAt: '2026-12-29T11:55:00Z', content: '好，看看团队和分身目前的最新进度' },
+  ];
+
+  const parentProbeLog = [];
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_sessions') {
+          return {
+            structuredContent: {
+              groups: [{
+                ok: true,
+                deviceId: 'local',
+                deviceName: '本机',
+                local: true,
+                sessions: [
+                  { id: pawnLeadSid, title: '短片创作长会话示例', orcaRole: 'lead', status: 'active', model: 'gemini-4-neon', workingDir: '/tmp/story-demo', lastActivityAt: '2026-12-29T11:56:00Z' },
+                  ...workerSpecs.map((w, idx) => ({
+                    id: w.id,
+                    title: w.title,
+                    ...(w.orcaRole ? { orcaRole: w.orcaRole } : {}),
+                    status: 'active',
+                    model: w.model,
+                    workingDir: w.workingDir,
+                    phase: idx === 0 || idx === 4 ? 'running' : 'done',
+                    lastActivityAt: '2026-12-29T11:40:00Z',
+                  })),
+                ],
+              }],
+            },
+          };
+        }
+        if (tool === 'get_chat_history') {
+          const sid = args.session_ids?.[0];
+          if (sid === pawnLeadSid) {
+            return { structuredContent: { messages: recentPlainMessages, hasMore: true, nextCursor: 'page-2' } };
+          }
+          const wSpec = workerSpecs.find((w) => w.id === sid);
+          if (wSpec && args.order === 'asc' && args.limit === 1) {
+            parentProbeLog.push(sid);
+            return {
+              structuredContent: {
+                messages: [{
+                  id: `init-${sid}`,
+                  role: 'user',
+                  createdAt: '2026-12-29T08:00:00Z',
+                  agentMeta: { origin: { kind: wSpec.orcaRole ? 'orca' : 'session', senderSessionId: pawnLeadSid, senderLabel: '短片创作长会话示例' } },
+                  content: wSpec.orcaRole ? '[From Orca Lead] 请按分工推进。' : '请协助检索夜戏光影素材。',
+                }],
+              },
+            };
+          }
+          if (wSpec) {
+            return {
+              structuredContent: {
+                messages: [{ id: `out-${sid}`, role: 'assistant', createdAt: '2026-12-29T11:40:00Z', content: wSpec.reply }],
+              },
+            };
+          }
+        }
+        if (tool === 'get_task_digest') {
+          if (args.session_id === pawnLeadSid) {
+            return { structuredContent: { phase: 'idle', title: '短片创作长会话示例', orcaRole: 'lead', current_route: { model: 'gemini-4-neon' } } };
+          }
+          const wSpec = workerSpecs.find((w) => w.id === args.session_id);
+          if (wSpec) {
+            return { structuredContent: { phase: (wSpec.id.endsWith('1') || wSpec.id.endsWith('5')) ? 'running' : 'done', title: wSpec.title, current_route: { model: wSpec.model } } };
+          }
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({
+    cindy: mockCindy,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    now: () => Date.parse('2026-12-29T12:00:00Z'),
+  });
+
+  // Load 1: 4 resident workers + 1 cross-partner clone ticket in a DIFFERENT workingDir MUST ALL appear!
+  const res1 = await engine.handleFlowSnapshot({ sessionId: pawnLeadSid, workingDir: '/tmp/story-demo', forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.payload.workers.length, 5, 'All 4 resident Orca workers + cross-partner clone ticket (different workingDir) must appear');
+  assert.equal(res1.payload.upstreamSession, undefined, 'Orca Lead must have no upstream parent');
+  const writerNode = res1.payload.workers.find((w) => w.sessionId === workerSpecs[0].id);
+  const checkerNode = res1.payload.workers.find((w) => w.sessionId === workerSpecs[1].id);
+  const boardNode = res1.payload.workers.find((w) => w.sessionId === workerSpecs[2].id);
+  const cloneNode = res1.payload.workers.find((w) => w.sessionId === workerSpecs[4].id);
+  assert.equal(writerNode.role, '剧情主笔');
+  assert.deepEqual(writerNode.modelDisplay, { brand: 'gemini', name: 'Gemini Neon' });
+  assert.equal(writerNode.relatedDocPath, 'docs/第3场剧本.md');
+  assert.equal(checkerNode.role, '逻辑与因果核查');
+  assert.deepEqual(checkerNode.modelDisplay, { brand: 'openai', name: 'GPT-6.3' });
+  assert.deepEqual(boardNode.modelDisplay, { brand: 'claude', name: 'Claude Opus' });
+  assert.equal(cloneNode?.kind, 'ticket', 'Cross-partner clone ticket in different workingDir must be injected as ticket');
+  assert.equal(parentProbeLog.length, 5, 'First load probes parent of all 5 uncached active children once');
+
+  // Load 2: cached parent ownership -> ZERO extra parent probe RPCs!
+  const res2 = await engine.handleFlowSnapshot({ sessionId: pawnLeadSid, workingDir: '/tmp/story-demo', forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(res2.payload.workers.length, 5);
+  assert.equal(parentProbeLog.length, 5, 'Subsequent loads must make ZERO extra parent-probe RPCs');
+}
+
+// 12. v3.8.0 Live Node Progress Feed (flow_node_feed): coalesced tool steps, noise stripping, live status & stable signature
+{
+  const workerSid = '66666666-aaaa-aaaa-aaaa-000000000001';
+  const mockMsgsDesc = [
+    { id: 'f6', role: 'assistant', createdAt: '2026-12-29T12:04:00Z', content: '已完成核心改动，验收报告已输出至 `docs/验收报告.md`。' },
+    { id: 'f5', role: 'tool_use', createdAt: '2026-12-29T12:03:20Z', content: { name: 'run_command', input: { CommandLine: 'npm test' } } },
+    { id: 'f4', role: 'tool_use', createdAt: '2026-12-29T12:02:40Z', content: { name: 'edit_file', input: { path: '/tmp/ws/src/ui/flowView.js' } } },
+    { id: 'f3', role: 'tool_use', createdAt: '2026-12-29T12:02:10Z', content: { name: 'read_file', input: { path: '/tmp/ws/docs/验收报告.md' } } },
+    { id: 'f2', role: 'assistant', createdAt: '2026-12-29T12:01:20Z', content: '收到，先核对文档并修改前端交互。' },
+    { id: 'f1', role: 'user', createdAt: '2026-12-29T12:00:00Z', content: '[From Orca Lead]\n请帮我把双击弹窗与排序锁定做好。' + '详细要求补充'.repeat(55) + '\n---\n(Bridge note: your worker_id is wk-1)' },
+  ];
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === workerSid) {
+          return { structuredContent: { messages: mockMsgsDesc } };
+        }
+        if (tool === 'get_task_digest' && args.session_id === workerSid) {
+          return { structuredContent: { phase: 'running', title: 'Worker · 前端主程 · fe', current_route: { model: 'gemini-4-neon' }, sessionUrl: `cindy://session/${workerSid}` } };
+        }
+        if (tool === 'list_sessions') {
+          return { structuredContent: { sessions: [] } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({ cindy: mockCindy, fetch: async () => ({ ok: true, json: async () => ({}) }) });
+  await engine.handleFlowWorkerDetail({ sessionId: workerSid }); // pre-warm routing metadata as a real canvas does
+  const r1 = await engine.handleFlowNodeFeed({ sessionId: workerSid, workingDir: '/tmp/ws', locale: 'zh-CN', limit: 20 });
+  assert.equal(r1.ok, true);
+  const feed = r1.payload;
+  assert.equal(feed.role, '前端主程');
+  assert.deepEqual(feed.modelDisplay, { brand: 'gemini', name: 'Gemini Neon' });
+  assert.equal(feed.phase, 'running');
+  assert.ok(feed.liveAction.length > 0, 'Running feed must expose liveAction');
+  assert.equal(feed.items.length, 4, '3 consecutive tool_use messages must coalesce into 1 tools item (user + assistant + tools + assistant = 4)');
+
+  assert.equal(feed.items[0].kind, 'user');
+  assert.equal(feed.items[0].truncated, true, 'Long dispatch prompt must provide preview + truncated flag');
+  assert.equal(feed.items[0].fullText.includes('Bridge note'), false, 'Bridge metadata must be stripped');
+  assert.equal(feed.items[0].fullText.includes('[From Orca Lead]'), false, 'Orca header must be stripped');
+
+  const toolGrp = feed.items[2];
+  assert.equal(toolGrp.kind, 'tools');
+  assert.equal(toolGrp.count, 3, '3 consecutive tools must merge into count=3');
+  assert.equal(toolGrp.steps.length, 3);
+  for (const st of toolGrp.steps) {
+    assert.equal(hasCodeJargon(st.label), false);
+    assert.equal(hasCodeJargon(st.detail), false);
+  }
+  assert.ok(feed.docPaths.includes('docs/验收报告.md'));
+  assert.ok(feed.feedSignature.length > 6);
+
+  // Calling again with identical data must produce identical feedSignature (zero DOM flicker!)
+  const r2 = await engine.handleFlowNodeFeed({ sessionId: workerSid, workingDir: '/tmp/ws', locale: 'zh-CN', limit: 20 });
+  assert.equal(r2.payload.feedSignature, feed.feedSignature);
+}
+
+// 13. v3.8.0 isNodeWrappedUp hardening: follow-up dispatch (lastDispatchAt > lastReportAt), unarchived clone session & 15-min grace buffer
+{
+  const leadSid = '77777777-aaaa-aaaa-aaaa-000000000001';
+  const partnerFollowupSid = '77777777-bbbb-bbbb-bbbb-000000000001';
+  const cloneUnarchivedSid = '77777777-bbbb-bbbb-bbbb-000000000002';
+  const partnerRecentSid = '77777777-bbbb-bbbb-bbbb-000000000003';
+  const partnerOldSid = '77777777-bbbb-bbbb-bbbb-000000000004';
+
+  const fixedNow = Date.parse('2026-12-29T12:20:00Z');
+
+  const historyMsgs = [
+    // (a) Canonical companion delivered round 1 at 11:00, then got round 2 follow-up at 11:50 (no round 2 report yet!), even though user asked a question at 12:18
+    {
+      id: 'w1', role: 'tool_use', toolUseId: 'tw1', createdAt: '2026-12-29T10:55:00Z',
+      content: { name: 'mcp__cindy_helper__call_tool', input: { name: 'send_to_session', args: { target_session_id: partnerFollowupSid, title: '美术伙伴', message: '第一轮查素材' } } },
+    },
+    { id: 'w2', role: 'tool_result', toolUseId: 'tw1', createdAt: '2026-12-29T10:55:02Z', content: JSON.stringify({ target_session_id: partnerFollowupSid, target_title: '美术伙伴', wake_kind: 'resumed' }) },
+    {
+      id: 'w3', role: 'user', createdAt: '2026-12-29T11:00:00Z',
+      agentMeta: { origin: { kind: 'session', senderSessionId: partnerFollowupSid, senderSessionTitle: '美术伙伴', dispatchReceipt: { status: 'done' } } },
+      content: '第一轮素材已交工。',
+    },
+    {
+      id: 'w4', role: 'tool_use', toolUseId: 'tw2', createdAt: '2026-12-29T11:50:00Z',
+      content: { name: 'mcp__cindy_helper__call_tool', input: { name: 'send_to_session', args: { target_session_id: partnerFollowupSid, title: '美术伙伴', message: '第二轮补充核对' } } },
+    },
+    { id: 'w5', role: 'tool_result', toolUseId: 'tw2', createdAt: '2026-12-29T11:50:02Z', content: JSON.stringify({ target_session_id: partnerFollowupSid, target_title: '美术伙伴', wake_kind: 'resumed' }) },
+
+    // (b) Unarchived clone ticket re-dispatched as kind='session' (delivered at 11:10, still status='active' / NOT archived!)
+    {
+      id: 'w6', role: 'tool_use', toolUseId: 'tw3', createdAt: '2026-12-29T11:05:00Z',
+      content: { name: 'mcp__cindy_helper__call_tool', input: { name: 'send_to_session', args: { target_session_id: cloneUnarchivedSid, title: '排版分身工单', message: '续派检查排版' } } },
+    },
+    { id: 'w7', role: 'tool_result', toolUseId: 'tw3', createdAt: '2026-12-29T11:05:02Z', content: JSON.stringify({ target_session_id: cloneUnarchivedSid, target_title: '排版分身工单', wake_kind: 'resumed' }) },
+    {
+      id: 'w8', role: 'user', createdAt: '2026-12-29T11:10:00Z',
+      agentMeta: { origin: { kind: 'session', senderSessionId: cloneUnarchivedSid, senderSessionTitle: '排版分身工单', dispatchReceipt: { status: 'done' } } },
+      content: '排版已检查完毕，等待归档。',
+    },
+
+    // (c) Canonical companion completed 8 min ago (12:12, within 15-min grace buffer even after 12:18 user check-in)
+    {
+      id: 'w9', role: 'tool_use', toolUseId: 'tw4', createdAt: '2026-12-29T12:10:00Z',
+      content: { name: 'mcp__cindy_helper__call_tool', input: { name: 'send_to_session', args: { target_session_id: partnerRecentSid, title: '视觉伙伴', message: '核查片单' } } },
+    },
+    { id: 'w10', role: 'tool_result', toolUseId: 'tw4', createdAt: '2026-12-29T12:10:02Z', content: JSON.stringify({ target_session_id: partnerRecentSid, target_title: '视觉伙伴', wake_kind: 'resumed' }) },
+    {
+      id: 'w11', role: 'user', createdAt: '2026-12-29T12:12:00Z',
+      agentMeta: { origin: { kind: 'session', senderSessionId: partnerRecentSid, senderSessionTitle: '视觉伙伴', dispatchReceipt: { status: 'done' } } },
+      content: '片单核对已完成。',
+    },
+
+    // (d) Canonical companion completed 50 min ago (11:30, >15 min old AND before 12:18 user turn -> wraps up!)
+    {
+      id: 'w12', role: 'tool_use', toolUseId: 'tw5', createdAt: '2026-12-29T11:25:00Z',
+      content: { name: 'mcp__cindy_helper__call_tool', input: { name: 'send_to_session', args: { target_session_id: partnerOldSid, title: '归档伙伴', message: '查旧笔记' } } },
+    },
+    { id: 'w13', role: 'tool_result', toolUseId: 'tw5', createdAt: '2026-12-29T11:25:02Z', content: JSON.stringify({ target_session_id: partnerOldSid, target_title: '归档伙伴', wake_kind: 'resumed' }) },
+    {
+      id: 'w14', role: 'user', createdAt: '2026-12-29T11:30:00Z',
+      agentMeta: { origin: { kind: 'session', senderSessionId: partnerOldSid, senderSessionTitle: '归档伙伴', dispatchReceipt: { status: 'done' } } },
+      content: '旧笔记已查完。',
+    },
+
+    // Latest real human check-in at 12:18
+    { id: 'w15', role: 'user', createdAt: '2026-12-29T12:18:00Z', content: '大家都在干活吗？' },
+  ];
+
+  const mockSessions = [
+    { id: leadSid, title: '总控主会话', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T12:18:00Z' },
+    { id: partnerFollowupSid, title: '美术伙伴', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T11:50:02Z' },
+    { id: cloneUnarchivedSid, title: '排版分身工单', status: 'active', source: 'session', lastActivityAt: '2026-12-29T11:10:00Z' },
+    { id: partnerRecentSid, title: '视觉伙伴', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T12:12:00Z' },
+    { id: partnerOldSid, title: '归档伙伴', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T11:30:00Z' },
+  ];
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_sessions') return { structuredContent: { sessions: mockSessions } };
+        if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+          return { structuredContent: { messages: [...historyMsgs].reverse(), hasMore: false } };
+        }
+        if (tool === 'get_task_digest') {
+          const s = mockSessions.find((x) => x.id === args.session_id);
+          return { structuredContent: { phase: 'idle', status: s?.status || 'active', title: s?.title || '', companion: s?.companion } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({ cindy: mockCindy, fetch: async () => ({ ok: true, json: async () => ({}) }), now: () => fixedNow });
+  const res = await engine.handleFlowSnapshot({ sessionId: leadSid, workingDir: '/tmp/ws', forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(res.ok, true);
+  const activeIds = res.payload.workers.map((w) => w.sessionId);
+  const wrappedIds = res.payload.wrappedWorkers.map((w) => w.sessionId);
+
+  assert.ok(activeIds.includes(partnerFollowupSid), 'Follow-up dispatched node (lastDispatchAt > lastReportAt) MUST stay on main canvas even after newer user message');
+  assert.ok(activeIds.includes(cloneUnarchivedSid), 'Unarchived non-canonical session (re-dispatched ticket) MUST stay on main canvas');
+  const cloneNode = res.payload.workers.find((w) => w.sessionId === cloneUnarchivedSid);
+  assert.equal(cloneNode.needsWrapUp, true, 'Done & unarchived non-canonical session must show needsWrapUp (待收尾)');
+  assert.ok(activeIds.includes(partnerRecentSid), 'Canonical companion finished 8 min ago must stay visible within 15-min grace buffer');
+  assert.ok(wrappedIds.includes(partnerOldSid), 'Canonical companion finished 50 min ago before newer user turn must wrap up');
+  assert.equal(activeIds.length, 3);
+  assert.equal(wrappedIds.length, 1);
+  assert.equal(res.payload.wrappedWorkers[0].roundCount, 1, 'Wrapped-up worker must preserve roundCount');
+}
+
+// 14. v3.9.0 Pure Event-Driven Feed Cache (0 idle RPCs) + Injected Multi-Round History Counting
+{
+  const leadSid = '88888888-aaaa-aaaa-aaaa-000000000001';
+  const workerSid = '88888888-bbbb-bbbb-bbbb-000000000001';
+  let curNow = Date.parse('2026-12-29T13:00:00Z');
+  let historyCalls = 0;
+  let digestCalls = 0;
+
+  let workerFeedMsgs = [
+    { id: 'm6', role: 'assistant', createdAt: '2026-12-29T12:59:50Z', content: '第 3 轮修改已完成，见 `docs/第3轮交付.md`。' },
+    { id: 'm5', role: 'user', createdAt: '2026-12-29T12:59:10Z', content: '第 3 轮微调说明' },
+    { id: 'm4', role: 'assistant', createdAt: '2026-12-29T12:55:00Z', content: '第 2 轮已交工。' },
+    { id: 'm3', role: 'user', createdAt: '2026-12-29T12:50:00Z', content: '第 2 轮补充需求' },
+    { id: 'm2', role: 'assistant', createdAt: '2026-12-29T12:45:00Z', content: '第 1 轮已交工。' },
+    { id: 'm1', role: 'user', createdAt: '2026-12-29T12:40:00Z', agentMeta: { origin: { kind: 'orca', senderSessionId: leadSid } }, content: '第 1 轮初始派单' },
+  ];
+
+  const mockCindy = {
+    host: {
+      async call(server, tool, args) {
+        if (tool === 'list_sessions') {
+          return {
+            structuredContent: {
+              sessions: [
+                { id: leadSid, title: '长会话主控', status: 'active', orcaRole: 'lead', userSendAt: '2026-12-29T12:59:55Z', lastActivityAt: '2026-12-29T12:59:55Z' },
+                { id: workerSid, title: 'Worker · 方案A · plan-a', status: 'active', orcaRole: 'worker', model: 'gemini-4-neon', phase: 'idle', lastActivityAt: '2026-12-29T12:59:50Z' },
+              ],
+            },
+          };
+        }
+        if (tool === 'get_chat_history') {
+          if (args.session_ids?.[0] === leadSid) {
+            return { structuredContent: { messages: [{ id: 'l1', role: 'user', createdAt: '2026-12-29T12:59:55Z', content: '继续聊聊' }], hasMore: true } };
+          }
+          if (args.session_ids?.[0] === workerSid) {
+            if (args.order === 'asc' && args.limit === 1) {
+              return { structuredContent: { messages: [workerFeedMsgs[workerFeedMsgs.length - 1]] } };
+            }
+            historyCalls += 1;
+            return { structuredContent: { messages: workerFeedMsgs } };
+          }
+        }
+        if (tool === 'get_task_digest') {
+          digestCalls += 1;
+          return { structuredContent: { phase: 'idle', title: 'Worker · 方案A · plan-a', current_route: { model: 'gemini-4-neon' } } };
+        }
+        return { structuredContent: {} };
+      },
+    },
+  };
+
+  const engine = createFlowEngine({ cindy: mockCindy, fetch: async () => ({ ok: true, json: async () => ({}) }), now: () => curNow });
+
+  // 1) Snapshot warms sessionIndexMap & injects long-session resident worker, accurately counting 3 rounds from worker history!
+  const snap = await engine.handleFlowSnapshot({ sessionId: leadSid, workingDir: '/tmp/ws', forceRefresh: true, locale: 'zh-CN' });
+  const wNode = snap.payload.workers.find((w) => w.sessionId === workerSid);
+  assert.ok(wNode, 'Injected resident worker must appear on canvas');
+  assert.equal(wNode.roundCount, 3, 'Injected long-session resident worker must accurately count 3 rounds from its user history');
+
+  // 2) First handleFlowNodeFeed: only 1 get_chat_history, ZERO get_task_digest (index already warm!)
+  historyCalls = 0;
+  digestCalls = 0;
+  const f1 = await engine.handleFlowNodeFeed({ sessionId: workerSid, workingDir: '/tmp/ws', locale: 'zh-CN', limit: 16 });
+  assert.equal(f1.ok, true);
+  assert.equal(f1.payload.changed, true);
+  assert.equal(f1.payload.roundCount, 3);
+  assert.equal(historyCalls, 1, 'First modal open must issue exactly 1 get_chat_history RPC');
+  assert.equal(digestCalls, 0, 'Modal open must NOT force get_task_digest when sessionIndex/cache is warm');
+
+  // 3) Second poll with knownFeedRevision and NO new event -> { changed: false } and ZERO host RPCs!
+  curNow += 1500;
+  const f2 = await engine.handleFlowNodeFeed({
+    sessionId: workerSid,
+    workingDir: '/tmp/ws',
+    locale: 'zh-CN',
+    limit: 16,
+    knownFeedRevision: f1.payload.feedRevision,
+  });
+  assert.equal(f2.ok, true);
+  assert.equal(f2.payload.changed, false, 'Idle modal poll with unchanged feedRevision must return changed:false');
+  assert.equal(historyCalls, 1, 'Idle modal poll must make ZERO get_chat_history RPCs');
+  assert.equal(digestCalls, 0, 'Idle modal poll must make ZERO get_task_digest RPCs');
+
+  // 4) Host pushes did-message-created -> feedRevision bumps -> next poll immediately refreshes!
+  workerFeedMsgs = [
+    { id: 'm7', role: 'assistant', createdAt: '2026-12-29T13:00:05Z', content: '补充了终版对照表。' },
+    ...workerFeedMsgs,
+  ];
+  engine.handleHostEvent({ name: 'did-message-created', data: { sessionId: workerSid } });
+  curNow += 1500;
+  const f3 = await engine.handleFlowNodeFeed({
+    sessionId: workerSid,
+    workingDir: '/tmp/ws',
+    locale: 'zh-CN',
+    limit: 16,
+    knownFeedRevision: f2.payload.feedRevision,
+  });
+  assert.equal(f3.ok, true);
+  assert.equal(f3.payload.changed, true, 'Event-triggered modal poll must immediately return changed:true');
+  assert.equal(historyCalls, 2, 'Event-triggered poll issues exactly 1 fresh get_chat_history RPC');
+  assert.equal(digestCalls, 0, 'Event-triggered poll still makes 0 forced get_task_digest RPCs');
+  assert.ok(f3.payload.feedRevision > f1.payload.feedRevision);
+  assert.ok(f3.payload.items.some((it) => it.kind === 'assistant' && it.text.includes('终版对照表')));
+}
+
+// 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
+{
+  const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.version, '3.9.2');
+  assert.equal(manifest.panel, undefined);
+  assert.equal(manifest.mcpApps.host.views.length, 1);
+  assert.equal(manifest.mcpApps.host.views[0].scope, 'global', 'Studio view must use global scope so switching sessions never closes the sidebar');
+  assert.ok(manifest.subscribe?.topics?.includes('session'), 'Plugin must subscribe to session topic for did-session-switched');
+  assert.equal(manifest.mcpApps.host.contributions.length, 1);
+  assert.equal(manifest.mcpApps.host.contributions[0].id, 'titlebar-editor');
+  assert.equal(manifest.mcpApps.host.contributions[0].position, 'window.titlebar');
+  assert.equal(manifest.mcpApps.host.contributions[0].icon, 'workflow');
+  const flowSessionsTool = manifest.tools.find((t) => t.name === 'flow_sessions');
+  assert.ok(flowSessionsTool?.parameters?.properties?.sessionId, 'flow_sessions schema must accept sessionId');
+  const flowFeedTool = manifest.tools.find((t) => t.name === 'flow_node_feed');
+  assert.ok(flowFeedTool, 'flow_node_feed tool must be declared in ghost.json');
+  assert.ok(flowFeedTool.parameters?.properties?.knownFeedRevision, 'flow_node_feed schema must accept knownFeedRevision');
+  assert.deepEqual(manifest.mcpApps.ui.tools.flow_node_feed?.visibility, ['app']);
+
+  // Verify brand icon PNG exists and stays under Forge 180 KiB cross-device limit
+  const iconStat = fs.statSync(new URL('../plugin/assets/icon.png', import.meta.url));
+  assert.ok(iconStat.size > 20 * 1024 && iconStat.size < 180 * 1024, 'Brand icon must exist and stay under 180 KiB Forge limit');
+
+  // Verify v3.9.0 UI wiring exists in built bundle
+  const builtHtml = fs.readFileSync(new URL('../plugin/ui/studio.html', import.meta.url), 'utf8');
+  assert.ok(Buffer.byteLength(builtHtml) < 300000);
+  assert.ok(builtHtml.includes('id="doc-tab-count-badge"'), 'Built UI must include workspace doc count badge');
+  assert.ok(builtHtml.includes('id="flow-lock-btn"'), 'Built UI must include topbar order lock button');
+  assert.ok(builtHtml.includes('wf-feed-modal'), 'Built UI must include in-panel live progress modal');
+  assert.ok(builtHtml.includes('wf-feed-retry-btn'), 'Built UI must include modal error retry recovery button');
+  assert.ok(builtHtml.includes('wf-doc-link-btn'), 'Built UI must retain doc jump button in modal footer');
+  assert.ok(builtHtml.includes('wf-running-bar'), 'Built UI must include 2px running top progress bar');
+  assert.ok(builtHtml.includes('wf-elapsed-live'), 'Built UI must include live elapsed timer');
+  assert.ok(builtHtml.includes('wf-upstream-bar'), 'Built UI must include upstream parent bar');
+  assert.ok(builtHtml.includes('wf-kind-chip'), 'Built UI must include restrained source kind chips');
+  assert.ok(builtHtml.includes('wf-current-chip'), 'Built UI must include current-session badge');
+  assert.ok(builtHtml.includes('wf-wrapped-list'), 'Built UI must include compact wrapped-up drawer');
+  assert.ok(builtHtml.includes('wf-model-chip'), 'Built UI must include minimalist model brand+name chip');
+  assert.ok(builtHtml.includes('flow-hero-badge'), 'Built UI must include redesigned porcelain-jade hero empty state');
+  assert.ok(builtHtml.includes('flow-quick-grid'), 'Built UI must include 3-card quick-launch template strip');
+  assert.ok(builtHtml.includes('data-feed-session'), 'Built UI must wire double-click live progress modal');
+  assert.ok(builtHtml.includes('flow-pop-empty'), 'Built UI must include clean empty state for task switcher');
+  const flowViewSrc = fs.readFileSync(new URL('../src/ui/flowView.js', import.meta.url), 'utf8');
+  // Verify renderMemberCard removes card-face wf-doc-link-btn and ALWAYS displays roundBadge
+  const memberCardBlock = flowViewSrc.slice(flowViewSrc.indexOf('function renderMemberCard('), flowViewSrc.indexOf('function renderLeadCard('));
+  assert.equal(memberCardBlock.includes('wf-doc-link-btn'), false, 'Card face must NOT render doc link button (must never block round badge)');
+  assert.ok(memberCardBlock.includes('<span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>'), 'Card face must unconditionally display 第 N 轮 across all states');
+  const catchBlock = flowViewSrc.slice(flowViewSrc.indexOf('async function refreshFeedModal'), flowViewSrc.indexOf('function openFeedModal'));
+  assert.match(catchBlock, /catch \(err\) \{[^}]*state\.feedLoading = false;[^}]*render\(\);/);
+  assert.ok(flowViewSrc.includes('来自主会话：'), 'Flow view must use human-friendly upstream label');
+  assert.ok(flowViewSrc.includes('已回到主会话全局 · 直达主会话'), 'Flow view must use human-friendly parent-view label');
+  assert.ok(flowViewSrc.includes('协同中 · '), 'Flow view must display activeChildCount badge');
+  assert.ok(flowViewSrc.includes('单击看详情，双击实时看对话'), 'Flow view must provide double-click live progress tooltip');
+  assert.ok(flowViewSrc.includes('}, 700);'), 'Flow view polling cadence must be 700ms for sub-second sync');
+  assert.ok(flowViewSrc.includes('}, 1500);'), 'Modal feed polling cadence must be 1500ms with pure-memory revision short-circuit');
+  assert.ok(flowViewSrc.includes('if (force) setRefreshSpinning(true);'), 'Background silent refresh must NEVER spin the manual refresh button');
+  assert.ok(flowViewSrc.includes('pendingRefresh') && flowViewSrc.includes('visibilitychange'), 'Flow view must queue pending refresh and refresh on focus/visibility');
+  assert.ok(builtHtml.includes('"Escape"') || builtHtml.includes("'Escape'"), 'Built UI must include Esc key overlay close handler');
+  assert.ok(builtHtml.includes('data-started-at'), 'Built UI must wire startedAt attribute for live elapsed timer');
+
+  const mainSrc = fs.readFileSync(new URL('../plugin/main.js', import.meta.url), 'utf8');
+  const listeners = [];
+  const replies = [];
+  vm.runInNewContext(mainSrc, {
+    cindy: {
+      onHostMessage(fn) { listeners.push(fn); },
+      async send(m) { replies.push(m); return { ok: true }; },
+      node: { async request() { return { ok: true, result: {} }; } },
+      ui: { updateContribution: async () => ({ ok: true }) },
+      ping: async () => ({ ok: true, nativeUiConsumers: [] }),
+    },
+    console, setTimeout, clearTimeout, Date, TextEncoder, Map, Set, Promise, JSON, Number, String, Boolean, Array, Object, RegExp, Math, Error,
+  });
+
+  for (const fn of listeners) {
+    await fn({ type: 'tool-call', callId: 'c-no-path', tool: 'open_studio', args: { session_context: { session_id: 's1', workdir: '/tmp', workdir_is_local: true } } });
+    await fn({ type: 'tool-call', callId: 'c-with-path', tool: 'open_studio', args: { path: 'report.docx', session_context: { session_id: 's1', workdir: '/tmp', workdir_is_local: true } } });
+  }
+  for (const fn of listeners) await fn({ type:'tool-call',callId:'readonly',tool:'studio_write',
+    args:{session_context:{workdir_is_read_only:true},op:'saveText',payload:{path:'report.txt'}} });
+  assert.equal(replies.find(r=>r.callId==='readonly')?.result?.isError,true);
+  assert.equal(replies.find((r) => r.callId === 'c-no-path')?.result?.structuredContent?.initialTab, 'flow');
+  assert.equal(replies.find((r) => r.callId === 'c-with-path')?.result?.structuredContent?.initialTab, 'doc');
+}
+
+
+// 16. Cold feed and running snapshots are silent beyond every local TTL.
+{
+  let now = 1_000_000;
+  let fail = false;
+  const calls = [];
+  const sid = 'abcdef01-abcd-abcd-abcd-000000000001';
+  const engine = createFlowEngine({ now: () => now, cindy: { host: { async call(_, tool) {
+    calls.push(tool);
+    if (fail) throw Error('disconnected');
+    return { structuredContent: { messages: [], sessions: [], phase: 'running' } };
+  } } } });
+  const args = { sessionId: sid };
+  engine.handleHostEvent({ name: 'did-task-state-changed', data: { sessionId: sid, state: { activity: { phase: 'running' } } } });
+  const [a,b] = await Promise.all([engine.handleFlowNodeFeed(args),engine.handleFlowNodeFeed(args)]);
+  assert.deepEqual(calls, ['get_chat_history']);
+  assert.equal(a.payload.phase, 'running');
+  assert.equal(a.payload.feedRevision, b.payload.feedRevision);
+  const snap = await engine.handleFlowSnapshot(args);
+  calls.length = 0;
+  for (let i=0;i<5;i++) {
+    now += 60000;
+    assert.equal((await engine.handleFlowSnapshot({ ...args, knownRevision: snap.payload.revision })).payload.changed,false);
+    assert.equal((await engine.handleFlowNodeFeed({ ...args, knownFeedRevision: a.payload.feedRevision })).payload.changed,false);
+  }
+  assert.deepEqual(calls, []);
+  engine.handleHostEvent({ name: 'did-tool-execution', data: { sessionId: sid, eventType: 'tool_use', payload: {name:'read_file'} } });
+  fail = true;
+  assert.equal((await engine.handleFlowNodeFeed(args)).ok,false);
+  fail = false;
+  const fresh = await engine.handleFlowNodeFeed(args);
+  assert.ok(fresh.payload.feedRevision > a.payload.feedRevision);
+  assert.deepEqual(calls, ['get_chat_history','get_chat_history']);
+  engine.handleHostEvent({ name: 'did-session-switched', dropped: 2, data: { sessionId: sid } });
+  assert.ok((await engine.handleFlowNodeFeed(args)).payload.feedRevision > fresh.payload.feedRevision);
+}
+
+// 17. Real resident rounds even after a page of tools and after the sixth member.
+{
+  const root = 'aaaaaaaa-1234-5678-1234-000000000001';
+  const workers = Array.from({ length: 8 }, (_,i) => ({
+    id: 'bbbbbbbb-1234-5678-1234-00000000000' + i, parentSessionId: root,
+    workingDir: '/other/' + i, orcaRole: i < 7 ? 'worker' : '', title: 'Member ' + i,
+  }));
+  const engine = createFlowEngine({ cindy: { host: { async call(_,tool,a) {
+    if (tool === 'list_sessions') return { structuredContent: { sessions: [{id:root,orcaRole:'lead'}, ...workers] } };
+    if (tool !== 'get_chat_history') return {structuredContent:{phase:'idle'}};
+    if (a.session_ids[0] === root) return {structuredContent:{messages:[],hasMore:true}};
+    if (a.roles.length > 1) return { structuredContent: { messages: Array.from({length:40},(_,i)=>({id:String(i),role:'tool_use',content:{name:'read_file'}})), hasMore:true } };
+    const turn = id => ({id, role:'user',content:'[From Orca Lead] Continue'});
+    return { structuredContent: a.cursor ? { messages:[turn('initial')] } : {
+      messages:[turn('third'), {role:'user',content:'[From Orca Worker A] update'},turn('second')],
+      hasMore:true,nextCursor:'older',
+    } };
+  } } } });
+  const snap = (await engine.handleFlowSnapshot({sessionId:root})).payload;
+  assert.equal(snap.workers.length,8);
+  assert.ok(snap.workers.every(w => w.roundCount === 3));
+  assert.equal((await engine.handleFlowNodeFeed({sessionId:workers[7].id})).payload.roundCount,3);
+}
+
+// 18. Host URL grammar, cross-device isolation, safe paths and read-only editor writes.
+{
+  assert.equal(buildSessionUrl('studio-2::task_3'),'cindy://session/task_3?device=studio-2');
+  assert.equal(buildSessionUrl('abc','local','cindy://session/abc?device=local'),'cindy://session/abc');
+  assert.equal(buildSessionUrl('abc',null,'cindy://session/abc?message=m-1'),'cindy://session/abc?message=m-1');
+  assert.equal(buildSessionUrl('abc',null,'cindy://session/wrong'),'cindy://session/abc');
+  assert.equal(buildSessionUrl('abc',null,'javascript:bad'),'cindy://session/abc');
+  assert.equal(buildSessionUrl('a'.repeat(129)),'');
+  assert.equal(buildSessionUrl('../abc'),'');
+  assert.deepEqual(extractDocPathsFromText('"%2e%2e/secret.md"'),[]);
+  const engine = createFlowEngine({cindy:{host:{async call(_,tool){
+    return {structuredContent:tool === 'list_sessions' ? {groups:[{local:true,sessions:[{id:'abc',orcaRole:'lead'}]},
+      {deviceId:'studio-2',local:false,sessions:[{id:'abc',orcaRole:'lead'}]}]} : {}};
+  }}}});
+  const roots = (await engine.handleFlowSessions({sessionId:'studio-2::abc'})).payload;
+  assert.equal(roots.activeRootSessionId,'studio-2::abc');
+  assert.deepEqual(roots.sessions.map(s=>s.sessionUrl).sort(),['cindy://session/abc','cindy://session/abc?device=studio-2']);
+}
+// 19. Editor and workflow share one write queue. A failed read must never empty the store.
+{
+  let kv = { existing: 1 }, fail = false, writes = 0;
+  const engine = createFlowEngine({ fetch: async (_, init) => {
+    if (init?.method === 'PUT') { writes++; kv = JSON.parse(init.body); }
+    return { ok: !fail, json: async () => ({...kv}) };
+  } });
+  await Promise.all([engine.patchKv({studioSessionStates:{one:1}}),
+    engine.handleFlowSavePresets({saveRole:{id:'review',role:'复核'}})]);
+  assert.deepEqual(kv.studioSessionStates, {one:1});
+  assert.equal(kv.studioFlowPersonalRoles[0].id, 'review');
+  fail = true;
+  assert.equal((await engine.handleFlowSavePresets({resetDefault:true})).ok,false);
+  assert.equal(writes,2);
+  assert.equal(kv.existing,1);
+}
+console.log('ALL V3.9.2 WORKFLOW TESTS PASSED (19/19)');
+
+await import('../tests/companion-follow.mjs');
+
+await import('../tests/flow-open-session.mjs');
+await import('../tests/flow-parent-direction.mjs');

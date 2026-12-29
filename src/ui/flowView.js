@@ -1,0 +1,2345 @@
+// Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
+// Crisp HTML/CSS node cards + live-measured orthogonal rounded SVG bus wires.
+// Zero wire-through-card intersections, zero red spiderweb loops, zero code jargon.
+
+import { buildWorkflowTiers, computeOrthogonalWires, resolveColumnCount } from '../flow/layout.js';
+
+const FLOW_TEXT = {
+  'zh-CN': {
+    tabFlow: '工作流',
+    tabDoc: '文档',
+    currentTask: '当前任务',
+    switchTaskTitle: '切换协同任务（本机与跨设备）',
+    localDev: '本机',
+    orcaTag: '协同中',
+    collabCountTag: (n) => `协同中 · ${n}`,
+    emptySessions: '暂无进行中的一级协同任务',
+    fitBtn: '居中',
+    addNodeBtn: '加节点',
+    emptyTitle: '随时组建你的协作团队',
+    emptyDesc: '支持并行团队、独立工单与跨伙伴协作，进度一目了然。',
+    allWrappedTitle: '手头协同已全部收尾',
+    allWrappedDesc: (n) => `近期 ${n} 项完工协同已自动收纳，画布保持清爽。`,
+    launchBtnShort: '+ 发起协同',
+    viewWrappedBtn: (n) => `查看已收尾 (${n})`,
+    dockWrappedBtn: (n) => `已收尾 ${n}`,
+    wrappedDrawerTitle: (n) => `已收尾记录 (${n})`,
+    emptyLaunchBtn: '+ 发起协同',
+    emptySwitchBtn: '切换其他协同',
+    quickLaunchTitle: '一键快捷起团',
+    cardDblTip: '单击看详情，双击实时看对话',
+    wrappedDblTip: '双击实时看对话',
+    lockTipLocked: '锁定排序（点击解锁可拖拽调整节点顺序）',
+    lockTipUnlocked: '排序已解锁（拖拽卡片换顺序，再次点击锁定）',
+    orderUnlockedToast: '已解锁排序，拖拽卡片可调换顺序',
+    orderLockedToast: '已锁定节点排序',
+    feedLoading: '正在同步实时对话进展…',
+    feedEmpty: '暂未产生新的对话记录',
+    feedError: '暂时未能同步该节点对话，请点击重试',
+    feedRetryBtn: '重新同步',
+    feedUserLabel: '派发指令',
+    feedExpandPrompt: '展开完整指令 ▾',
+    feedCollapsePrompt: '收起指令 ▴',
+    feedToolsSummary: (cnt, short) => `已执行 ${cnt} 步 · ${short}`,
+    feedLiveDefault: '正在生成回复…',
+    loadingFlow: '正在同步实时工作流…',
+    statusWait: '待确认',
+    statusRun: '推进中',
+    statusWrapUp: '待收尾',
+    statusDone: '已交付',
+    statusErr: '需处理',
+    statusIdle: '待命',
+    statusLead: '主控',
+    kindWorker: '协同',
+    kindTicket: '工单',
+    kindSession: '跨会话',
+    kindSubagent: '子任务',
+    kindWorkflow: '工作流',
+    kindSwarm: '蜂群',
+    tagCurrent: '当前',
+    tagArchived: '已归档',
+    upstreamParentView: '已回到主会话全局 · 直达主会话',
+    upstreamMiddlePrefix: '来自主会话：',
+    roundBadge: (n) => `第 ${n} 轮`,
+    elapsedPrefix: '已跑 ',
+    docTag: '文档',
+    detailLink: '详情 ›',
+    reworkPrefix: '返修说明：',
+    btnConfirm: '去确认拍板',
+    btnJump: '直达会话',
+    openProgress: '查看实时进展',
+    belongsHere: '属于当前主会话协同栏',
+    openLead: '前往所属主会话',
+    opened: '已切换至目标会话',
+    older: '查看更早的对话',
+    linkSent: '已请求打开会话，若未切换，可在此查看对话记录。',
+    jumpFailed: '未能打开该会话，请在主会话的协同页查看。',
+    btnOpenDoc: '看文档',
+    btnAddMember: '+ 添加成员',
+    rawLogsOpen: '收起底层日志 ▾',
+    rawLogsClosed: '查看底层日志 ▸',
+    noRawLogs: '暂无可展示的底层执行记录',
+    addDrawerTitle: '添加协同成员 / 团队模板',
+    addTabSingle: '单个成员',
+    addTabTemplate: '团队模板',
+    savedRolesLabel: '常用角色',
+    roleNameLabel: '角色称呼',
+    roleNamePlaceholder: '例如：视觉设计师、测试、逻辑核查',
+    roleTaskLabel: '职责或一句话任务',
+    roleTaskPlaceholder: '用自然语言说明交给 TA 的目标与交付标准…',
+    pickModelBtn: '选择模型',
+    defaultModelLabel: '跟随当前任务模型',
+    saveRoleBtn: '存入角色库',
+    submitSingleBtn: '加入当前协同',
+    applyTemplateBtn: '一键拉起',
+    submitting: '正在提交…',
+    centeredToast: '已适配居中画布',
+    roleSavedToast: '已保存到个人角色库',
+    launchedToast: '已向当前会话提交协同请求',
+    noSessionUrl: '该节点暂无独立会话入口',
+    justNow: '刚刚',
+    minsAgo: (m) => `${m}分钟前`,
+    hoursAgo: (h) => `${h}小时前`,
+    daysAgo: (d) => `${d}天前`,
+  },
+  en: {
+    tabFlow: 'Flow',
+    tabDoc: 'Docs',
+    currentTask: 'Current Task',
+    switchTaskTitle: 'Switch session (local & remote)',
+    localDev: 'Local',
+    orcaTag: 'Team',
+    collabCountTag: (n) => `Active · ${n}`,
+    emptySessions: 'No active top-level workflows',
+    fitBtn: 'Center',
+    addNodeBtn: 'Add Node',
+    emptyTitle: 'Build your team anytime',
+    emptyDesc: 'Track teams, independent tickets, and partner handoffs in one clean view.',
+    allWrappedTitle: 'All tasks wrapped up',
+    allWrappedDesc: (n) => `${n} completed task(s) are tucked away to keep your canvas clear.`,
+    launchBtnShort: '+ Launch Team',
+    viewWrappedBtn: (n) => `Wrapped Up (${n})`,
+    dockWrappedBtn: (n) => `Wrapped ${n}`,
+    wrappedDrawerTitle: (n) => `Wrapped-Up History (${n})`,
+    emptyLaunchBtn: '+ Launch Team',
+    emptySwitchBtn: 'Switch Workflow',
+    quickLaunchTitle: 'Quick-Start Templates',
+    cardDblTip: 'Click for details, double-click for live progress',
+    wrappedDblTip: 'Double-click for live progress',
+    lockTipLocked: 'Order locked (click to unlock and reorder cards)',
+    lockTipUnlocked: 'Order unlocked (drag cards to reorder, click to lock)',
+    orderUnlockedToast: 'Order unlocked — drag cards to swap slots',
+    orderLockedToast: 'Card order locked',
+    feedLoading: 'Loading live progress…',
+    feedEmpty: 'No conversation messages yet.',
+    feedError: 'Unable to sync conversation right now.',
+    feedRetryBtn: 'Retry',
+    feedUserLabel: 'Assignment',
+    feedExpandPrompt: 'Show full prompt ▾',
+    feedCollapsePrompt: 'Hide full prompt ▴',
+    feedToolsSummary: (cnt, short) => `${cnt} step(s) · ${short}`,
+    feedLiveDefault: 'Generating response…',
+    loadingFlow: 'Syncing live workflow…',
+    statusWait: 'Review',
+    statusRun: 'Running',
+    statusWrapUp: 'To Wrap Up',
+    statusDone: 'Delivered',
+    statusErr: 'Blocked',
+    statusIdle: 'Idle',
+    statusLead: 'Lead',
+    kindWorker: 'Team',
+    kindTicket: 'Ticket',
+    kindSession: 'Session',
+    kindSubagent: 'Subtask',
+    kindWorkflow: 'Workflow',
+    kindSwarm: 'Swarm',
+    tagCurrent: 'Current',
+    tagArchived: 'Archived',
+    upstreamParentView: 'Viewing Lead workflow · Open Lead',
+    upstreamMiddlePrefix: 'From Lead: ',
+    roundBadge: (n) => `Round ${n}`,
+    elapsedPrefix: '',
+    docTag: 'Doc',
+    detailLink: 'Details ›',
+    reworkPrefix: 'Rework note: ',
+    btnConfirm: 'Review & Confirm',
+    btnJump: 'Open Chat',
+    openProgress: 'View live progress',
+    belongsHere: 'Member of this chat’s team',
+    openLead: 'Open main chat',
+    opened: 'Opened conversation',
+    older: 'Show earlier messages',
+    linkSent: 'Requested navigation. If the chat does not open, read its history here.',
+    jumpFailed: 'Could not open this chat. Check the team in the main conversation.',
+    btnOpenDoc: 'Open Doc',
+    btnAddMember: '+ Add Member',
+    rawLogsOpen: 'Hide raw logs ▾',
+    rawLogsClosed: 'View raw logs ▸',
+    noRawLogs: 'No raw execution logs recorded yet.',
+    addDrawerTitle: 'Add Member / Team Templates',
+    addTabSingle: 'Single Role',
+    addTabTemplate: 'Templates',
+    savedRolesLabel: 'Quick Roles',
+    roleNameLabel: 'Role Name',
+    roleNamePlaceholder: 'e.g. Reviewer, Designer, QA',
+    roleTaskLabel: 'Goal / Responsibilities',
+    roleTaskPlaceholder: 'Describe what this member owns in plain language…',
+    pickModelBtn: 'Pick Model',
+    defaultModelLabel: 'Follow task default',
+    saveRoleBtn: 'Save Role',
+    submitSingleBtn: 'Add to Session',
+    applyTemplateBtn: 'Launch',
+    submitting: 'Submitting…',
+    centeredToast: 'Canvas centered',
+    roleSavedToast: 'Saved to personal role library',
+    launchedToast: 'Submitted team request to session',
+    noSessionUrl: 'No separate chat link for this node',
+    justNow: 'Just now',
+    minsAgo: (m) => `${m}m ago`,
+    hoursAgo: (h) => `${h}h ago`,
+    daysAgo: (d) => `${d}d ago`,
+  },
+};
+
+const QUICK_LAUNCH_CARDS = {
+  'zh-CN': [
+    {
+      id: 'agile-trio',
+      icon: 'workflow',
+      name: '研发三人组',
+      sub: '开发测试审查',
+      roles: [
+        { id: 'developer', role: '开发', label: 'developer', prompt: '承接具体功能开发与自测修复，完成后按改动清单和验证结果向主控汇报。' },
+        { id: 'tester', role: '测试', label: 'tester', prompt: '独立验证功能闭环与边界异常，编写并运行自动化测试，发现问题给出清晰复现与打回建议。' },
+        { id: 'reviewer', role: '审查', label: 'reviewer', prompt: '只读核查代码质量、安全边界与需求一致性，给出明确通过或需修改结论。' },
+      ],
+    },
+    {
+      id: 'content-studio',
+      icon: 'design',
+      name: '内容制作组',
+      sub: '策划文案核查',
+      roles: [
+        { id: 'planner', role: '策划分镜', label: 'planner', prompt: '梳理结构方案与画面定调，给出清晰备选方向供拍板。' },
+        { id: 'writer', role: '文案撰写', label: 'writer', prompt: '按确认方向撰写正文、标题与配套说明，保持自然人话风格。' },
+        { id: 'checker', role: '逻辑核查', label: 'checker', prompt: '只读复核事实、时间线与细节一致性，标出需修正项或签发通过。' },
+      ],
+    },
+    {
+      id: 'doc-review-duo',
+      icon: 'doc',
+      name: '公文校审组',
+      sub: '主笔格式复核',
+      roles: [
+        { id: 'drafter', role: '材料主笔', label: 'drafter', prompt: '按要求起草或修订正式文档，保留清晰结构与准确数据。' },
+        { id: 'proofreader', role: '格式校审', label: 'proofreader', prompt: '逐项核对格式规范、口径一致与算术加总，标出修正项或确认可定稿。' },
+      ],
+    },
+  ],
+  en: [
+    {
+      id: 'agile-trio',
+      icon: 'workflow',
+      name: 'Dev Trio',
+      sub: 'Build · QA · Review',
+      roles: [
+        { id: 'developer', role: 'Developer', label: 'developer', prompt: 'Implement the feature and verify locally before reporting.' },
+        { id: 'tester', role: 'QA Tester', label: 'tester', prompt: 'Independently verify edge cases and automated tests.' },
+        { id: 'reviewer', role: 'Reviewer', label: 'reviewer', prompt: 'Read-only review of quality, safety, and requirements.' },
+      ],
+    },
+    {
+      id: 'content-studio',
+      icon: 'design',
+      name: 'Content Team',
+      sub: 'Plan · Copy · Fact',
+      roles: [
+        { id: 'planner', role: 'Planner', label: 'planner', prompt: 'Outline structure and creative direction.' },
+        { id: 'writer', role: 'Writer', label: 'writer', prompt: 'Draft clear, natural copy aligned with the approved direction.' },
+        { id: 'checker', role: 'Fact Checker', label: 'checker', prompt: 'Verify consistency, facts, and timeline accuracy.' },
+      ],
+    },
+    {
+      id: 'doc-review-duo',
+      icon: 'doc',
+      name: 'Doc Review',
+      sub: 'Draft · Proofread',
+      roles: [
+        { id: 'drafter', role: 'Drafter', label: 'drafter', prompt: 'Draft or revise the document with clear structure.' },
+        { id: 'proofreader', role: 'Proofreader', label: 'proofreader', prompt: 'Audit formatting, numbers, and wording consistency.' },
+      ],
+    },
+  ],
+};
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function uiIcon(name, size = 13) {
+  const icons = {
+    fit: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6V3.5a1 1 0 0 1 1-1H6M10 2.5h2.5a1 1 0 0 1 1 1V6M13.5 10v2.5a1 1 0 0 1-1 1H10M6 13.5H3.5a1 1 0 0 1-1-1V10"/></svg>`,
+    plus: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>`,
+    close: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="m4.2 4.2 7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
+    arrow: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5.2 10.8 10.8 5.2M6 5.2h4.8V10"/></svg>`,
+    doc: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.2h5.2L12.8 5.8v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.6a1 1 0 0 1 1-1Z"/><path d="M9 2.2V6h3.8"/><path d="M5.5 9h5M5.5 11.5h3.4"/></svg>`,
+    spark: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="3.2" r="1.7"/><circle cx="3.5" cy="12.4" r="1.7"/><circle cx="12.5" cy="12.4" r="1.7"/><path d="M8 4.9v2.4c0 1.3-4.5 1.1-4.5 3.4M8 7.3c0 1.3 4.5 1.1 4.5 3.4"/></svg>`,
+    lead: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"><circle cx="8" cy="8" r="2.7"/><path d="M8 2v1.8M8 12.2V14M2 8h1.8M12.2 8H14"/></svg>`,
+    design: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M2.2 10.2l3.1-2.7 2.8 2.3 2-1.6 3.7 3"/></svg>`,
+    check: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="m5.5 8.1 1.7 1.7 3.4-3.6"/></svg>`,
+    audio: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M3 9.2V6.8M6.3 12V4M9.7 10.8V5.2M13 9.2V6.8"/></svg>`,
+    ticket: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.2a1.2 1.2 0 0 1 1.2-1.2h8.6a1.2 1.2 0 0 1 1.2 1.2v1.6a1.2 1.2 0 0 0 0 2.4v1.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V9.2a1.2 1.2 0 0 0 0-2.4V5.2Z"/><path d="M6.2 6.8h3.6M6.2 9.2h2.4"/></svg>`,
+    session: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.4 9.6 9.6 6.4"/><path d="M5.2 7.2 3.8 8.6a2.3 2.3 0 0 0 3.3 3.3l1.4-1.4"/><path d="M10.8 8.8l1.4-1.4a2.3 2.3 0 0 0-3.3-3.3L7.5 5.5"/></svg>`,
+    subagent: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="4" r="1.5"/><circle cx="4.5" cy="12" r="1.5"/><circle cx="11.5" cy="10.5" r="1.5"/><path d="M4.5 5.5v5M4.5 6.5c0 2 7 1.2 7 2.5"/></svg>`,
+    workflow: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/><path d="M7 4.75h2.2a2 2 0 0 1 2 2V9"/></svg>`,
+    member: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5.4" r="2.4"/><path d="M3.5 13.2a4.7 4.7 0 0 1 9 0"/></svg>`,
+    'model-gemini': `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.4c.55 3.7 2.9 6.05 6.6 6.6-3.7.55-6.05 2.9-6.6 6.6-.55-3.7-2.9-6.05-6.6-6.6 3.7-.55 6.05-2.9 6.6-6.6Z"/></svg>`,
+    'model-openai': `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="2.1"/><path d="M8 1.9v2.3M8 11.8v2.3M2.7 4.9l2 1.2M11.3 9.9l2 1.2M13.3 4.9l-2 1.2M4.7 9.9l-2 1.2"/></svg>`,
+    'model-claude': `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" aria-hidden="true"><path d="M8 1.8v12.4M1.8 8h12.4M3.7 3.7l8.6 8.6M12.3 3.7l-8.6 8.6"/></svg>`,
+    'model-deepseek': `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 10.1c2.1-4.3 5.9-5.7 11.4-4-1.3 3.4-3.8 5.4-7.4 5.5-1.6.1-3-.4-4-1.5Z"/><circle cx="9.6" cy="7.4" r=".7" fill="currentColor" stroke="none"/></svg>`,
+    'model-qwen': `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.9 13.4 8 8 14.1 2.6 8 8 1.9Z"/><circle cx="8" cy="8" r="1.7"/></svg>`,
+    'model-generic': `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.6"/><path d="M6.5 2v2.2M9.5 2v2.2M6.5 11.8V14M9.5 11.8V14M2 6.5h2.2M2 9.5h2.2M11.8 6.5H14M11.8 9.5H14"/></svg>`,
+    lock: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.8" rx="1.8"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/></svg>`,
+    unlock: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.8" rx="1.8"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 4.7-1.2"/></svg>`,
+    grip: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="6" cy="4" r="1.15"/><circle cx="10" cy="4" r="1.15"/><circle cx="6" cy="8" r="1.15"/><circle cx="10" cy="8" r="1.15"/><circle cx="6" cy="12" r="1.15"/><circle cx="10" cy="12" r="1.15"/></svg>`,
+    gear: `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9 11 5M5 11l-1.1 1.1"/></svg>`,
+  };
+  return icons[name] || '';
+}
+
+function renderLightMarkdown(rawText) {
+  const safe = esc(String(rawText || '').trim());
+  if (!safe) return '';
+  const blocks = safe.split(/\n{2,}/);
+  return blocks.map((blk) => {
+    const lines = blk.split('\n');
+    const isList = lines.length > 0 && lines.every((l) => /^\s*(?:[-*•]|\d+[.)])\s+/.test(l));
+    const fmtInline = (s) => s
+      .replace(/`([^`\n]{1,120})`/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]{1,160})\*\*/g, '<strong>$1</strong>');
+    if (isList) {
+      return `<ul>${lines.map((l) => `<li>${fmtInline(l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, ''))}</li>`).join('')}</ul>`;
+    }
+    return `<p>${lines.map((l) => fmtInline(l)).join('<br>')}</p>`;
+  }).join('');
+}
+
+const ORDER_STORAGE_PREFIX = 'sidecarStudioFlowOrder:';
+
+function readSavedOrder(sessionKey) {
+  if (!sessionKey) return [];
+  try {
+    const raw = window.localStorage?.getItem(`${ORDER_STORAGE_PREFIX}${sessionKey}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string' && x) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedOrder(sessionKey, ids) {
+  if (!sessionKey || !Array.isArray(ids)) return;
+  try {
+    window.localStorage?.setItem(`${ORDER_STORAGE_PREFIX}${sessionKey}`, JSON.stringify(ids));
+  } catch {}
+}
+
+function applySavedWorkerOrder(workers, sessionKey) {
+  if (!Array.isArray(workers) || workers.length <= 1 || !sessionKey) return workers;
+  const saved = readSavedOrder(sessionKey);
+  if (saved.length === 0) return workers;
+  const rank = new Map(saved.map((id, idx) => [id, idx]));
+  return workers
+    .map((w, idx) => ({ w, idx, r: rank.has(w.id) ? rank.get(w.id) : 100000 + idx }))
+    .sort((a, b) => a.r - b.r)
+    .map((x) => x.w);
+}
+
+function renderModelChip(modelDisplay, extraClass = '') {
+  if (!modelDisplay || typeof modelDisplay.name !== 'string' || !modelDisplay.name.trim()) return '';
+  const brand = ['gemini', 'openai', 'claude', 'deepseek', 'qwen'].includes(modelDisplay.brand)
+    ? modelDisplay.brand
+    : 'generic';
+  const name = modelDisplay.name.trim();
+  return `<span class="wf-model-chip brand-${brand} ${extraClass}" title="${esc(name)}">${uiIcon(`model-${brand}`, 11)}<span>${esc(name)}</span></span>`;
+}
+
+function roleIconName(node) {
+  if (node?.kind === 'lead') return 'lead';
+  if (node?.kind === 'ticket') return 'ticket';
+  if (node?.kind === 'session') return 'session';
+  if (node?.kind === 'subagent') return 'subagent';
+  if (node?.kind === 'workflow' || node?.kind === 'swarm') return 'workflow';
+  const text = `${node?.role || ''} ${node?.label || ''}`.toLowerCase();
+  if (/(核查|审查|测试|质检|验收|校审|review|qa|test|check|uat)/.test(text)) return 'check';
+  if (/(声音|音频|后期|配乐|sound|audio|music)/.test(text)) return 'audio';
+  if (/(分镜|视觉|设计|美术|方案|原型|ui|design|board)/.test(text)) return 'design';
+  return 'member';
+}
+
+function kindBadgeLabel(kind, txt) {
+  if (kind === 'ticket') return txt.kindTicket;
+  if (kind === 'session') return txt.kindSession;
+  if (kind === 'subagent') return txt.kindSubagent;
+  if (kind === 'workflow') return txt.kindWorkflow;
+  if (kind === 'swarm') return txt.kindSwarm;
+  return txt.kindWorker;
+}
+
+function getCalmVisualState(node) {
+  if (!node) return 'done';
+  if (node.phase === 'running') return 'running';
+  if (node.phase === 'waiting') return 'waiting';
+  if (node.phase === 'error') return 'error';
+  if (node.phase === 'done' || Number(node.reportCount || 0) > 0) return 'done';
+  return 'idle';
+}
+
+function formatFriendlyTime(tsMs, txt) {
+  if (!tsMs || !Number.isFinite(tsMs) || tsMs <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return txt.justNow;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return txt.minsAgo(mins);
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return txt.hoursAgo(hours);
+  return txt.daysAgo(Math.floor(hours / 24));
+}
+
+function formatElapsedDuration(startedAtMs, txt) {
+  const base = Number(startedAtMs);
+  const elapsedSec = base > 0 && Number.isFinite(base)
+    ? Math.max(0, Math.floor((Date.now() - base) / 1000))
+    : 0;
+  const hrs = Math.floor(elapsedSec / 3600);
+  const mins = Math.floor((elapsedSec % 3600) / 60);
+  const secs = elapsedSec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  const clock = hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+  return `${txt.elapsedPrefix || ''}${clock}`;
+}
+
+function formatShortDocName(rawPath, maxLen = 14) {
+  const base = String(rawPath || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
+  if (!base) return '';
+  if (base.length <= maxLen) return base;
+  const dot = base.lastIndexOf('.');
+  if (dot > 0 && base.length - dot <= 6) {
+    const ext = base.slice(dot);
+    const stemKeep = Math.max(2, maxLen - ext.length - 1);
+    return `${base.slice(0, stemKeep)}…${ext}`;
+  }
+  return `${base.slice(0, Math.max(3, maxLen - 1))}…`;
+}
+
+function measureRelativeBox(el, ancestor) {
+  let x = 0;
+  let y = 0;
+  let cur = el;
+  while (cur && cur !== ancestor) {
+    x += cur.offsetLeft;
+    y += cur.offsetTop;
+    cur = cur.offsetParent;
+  }
+  return { x, y, w: el.offsetWidth, h: el.offsetHeight };
+}
+
+export function createFlowViewController({
+  stageEl,
+  taskBtnEl,
+  taskLabelEl,
+  taskDotEl,
+  taskPopEl,
+  lockBtnEl,
+  refreshBtnEl,
+  tabAlertDotEl,
+  callTool,
+  openLink,
+  onOpenDoc,
+  onForegroundSession,
+  getForegroundSeq,
+  onToast,
+  getLocale,
+}) {
+  const uid = `sfw_${Math.random().toString(36).slice(2, 6)}`;
+  const snapshotCacheBySession = new Map();
+  const feedCacheBySession = new Map();
+  const state = {
+    active: false,
+    sessionId: '',
+    selectedSessionId: '',
+    workingDir: '',
+    snapshot: null,
+    loading: false,
+    revision: -1,
+    sessions: [],
+    activeRootSessionId: '',
+    taskMenuOpen: false,
+    selectedNodeId: null,
+    selectedDetail: null,
+    traceOpen: false,
+    addDrawerOpen: false,
+    wrappedDrawerOpen: false,
+    orderLocked: true,
+    feedOpen: false,
+    feedSessionId: '',
+    feedMeta: null,
+    feedData: null,
+    feedSignature: '',
+    feedLoading: false,
+    feedExpandedUsers: new Set(),
+    feedExpandedTools: new Set(),
+    addTab: 'single',
+    teamOptions: null,
+    draftRole: '',
+    draftPrompt: '',
+    draftModelRoute: null,
+    submitting: false,
+    panX: 0,
+    panY: 0,
+    scale: 1,
+    containerWidth: 400,
+    pollTimer: null,
+    feedPollTimer: null,
+    elapsedTimer: null,
+    inFlight: false,
+    feedInFlight: false,
+    feedFirstScrollPending: false,
+    pendingRefresh: false,
+    pendingForce: false,
+  };
+  let snapshotReqGen = 0;
+  let feedGeneration = 0;
+  let contextGeneration = 0;
+  let detailTimer, detailGeneration = 0;
+  let jumping = false;
+  const listeners = new AbortController();
+  const listen = (target, type, fn, options) =>
+    target.addEventListener(type, fn, { ...options, signal: listeners.signal });
+  function clearDetail() {
+    clearTimeout(detailTimer);
+    detailGeneration++;
+    state.selectedDetail = null;
+  }
+  function invalidateContext() {
+    contextGeneration++;
+    snapshotReqGen++;
+    state.inFlight = false;
+    state.pendingRefresh = state.pendingForce = false;
+    setRefreshSpinning(false);
+    lastNodeClick = { id: '', ts: 0 };
+    clearDetail();
+    closeFeedModal();
+    state.activeRootSessionId = '';
+  }
+  let dragSourceId = null;
+
+  function syncLockButtonUi() {
+    if (!lockBtnEl) return;
+    const txt = tr();
+    const unlocked = !state.orderLocked;
+    lockBtnEl.classList.toggle('is-unlocked', unlocked);
+    lockBtnEl.setAttribute('aria-pressed', unlocked ? 'true' : 'false');
+    lockBtnEl.title = unlocked ? txt.lockTipUnlocked : txt.lockTipLocked;
+    lockBtnEl.innerHTML = uiIcon(unlocked ? 'unlock' : 'lock', 13);
+  }
+
+  function orderSessionKey() {
+    return displayedRootSessionId() || state.snapshot?.sessionId || effectiveSessionId() || '';
+  }
+
+  function setRefreshSpinning(spinning) {
+    if (refreshBtnEl) refreshBtnEl.classList.toggle('is-spinning', Boolean(spinning));
+  }
+
+  function cacheSnapshotFor(sid, snapshot, revision) {
+    if (!sid || !snapshot) return;
+    snapshotCacheBySession.set(sid, { snapshot, revision });
+    if (snapshotCacheBySession.size > 24) {
+      const oldest = snapshotCacheBySession.keys().next().value;
+      snapshotCacheBySession.delete(oldest);
+    }
+  }
+
+  function restoreCachedSnapshot(sid) {
+    const hit = sid ? snapshotCacheBySession.get(sid) : null;
+    if (hit && hit.snapshot) {
+      state.snapshot = hit.snapshot;
+      state.revision = hit.revision ?? -1;
+      state.loading = false;
+      return true;
+    }
+    state.snapshot = null;
+    state.revision = -1;
+    return false;
+  }
+
+  function tr() {
+    const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
+    return String(loc || '').toLowerCase().startsWith('en') ? FLOW_TEXT.en : FLOW_TEXT['zh-CN'];
+  }
+
+  function effectiveSessionId() {
+    return state.selectedSessionId || state.sessionId || '';
+  }
+
+  function displayedRootSessionId() {
+    if (state.snapshot?.upstreamSession?.mode === 'parent-view' && state.snapshot?.parentSessionId) {
+      return state.snapshot.parentSessionId;
+    }
+    if (state.activeRootSessionId) return state.activeRootSessionId;
+    return effectiveSessionId();
+  }
+
+  function updateHeaderIndicators() {
+    const txt = tr();
+    const snap = state.snapshot;
+    const waitingCnt = Number(snap?.stats?.waitingWorkers || 0);
+    if (tabAlertDotEl) tabAlertDotEl.hidden = waitingCnt <= 0;
+
+    if (taskLabelEl) {
+      const rootId = displayedRootSessionId();
+      const title = (snap?.upstreamSession?.mode === 'parent-view' && snap?.lead?.title)
+        || snap?.lead?.title
+        || state.sessions.find((s) => s.id === rootId)?.title
+        || txt.currentTask;
+      const maxTitleChars = (state.containerWidth || 400) >= 600 ? 24 : 14;
+      taskLabelEl.textContent = title.length > maxTitleChars ? `${title.slice(0, maxTitleChars)}…` : title;
+      if (taskBtnEl) taskBtnEl.title = title;
+    }
+    if (taskDotEl) {
+      const isRemote = Boolean(snap?.isRemote || displayedRootSessionId().includes('::'));
+      taskDotEl.classList.toggle('remote', isRemote);
+    }
+  }
+
+  function renderTaskPopover() {
+    if (!taskPopEl) return;
+    taskPopEl.hidden = !state.taskMenuOpen;
+    if (taskBtnEl) taskBtnEl.setAttribute('aria-expanded', state.taskMenuOpen ? 'true' : 'false');
+    if (!state.taskMenuOpen) return;
+
+    const txt = tr();
+    const curRootId = displayedRootSessionId();
+    const items = state.sessions;
+
+    taskPopEl.innerHTML = `
+      <div class="flow-pop-head">${esc(txt.switchTaskTitle)}</div>
+      <div class="flow-pop-list">
+        ${items.length > 0 ? items.map((s) => {
+          const childCnt = Number(s.activeChildCount || 0);
+          const badge = childCnt > 0
+            ? `<span class="flow-pop-badge">${esc(txt.collabCountTag(childCnt))}</span>`
+            : ((s.isOrcaLead || s.hasCollab) ? `<span class="flow-pop-badge">${esc(txt.orcaTag)}</span>` : '');
+          return `
+            <button type="button" class="flow-pop-item ${s.id === curRootId ? 'active' : ''}" data-flow-action="pick-session" data-session-id="${esc(s.id)}" data-working-dir="${esc(s.workingDir || '')}">
+              <div class="flow-pop-main">
+                <div class="flow-pop-title">${esc(s.title)}</div>
+                ${badge}
+              </div>
+              <span class="flow-dev-chip ${s.isLocal ? '' : 'remote'}">${esc(s.isLocal ? txt.localDev : (s.deviceName || 'Remote'))}</span>
+            </button>
+          `;
+        }).join('') : `<div class="flow-pop-empty">${esc(txt.emptySessions)}</div>`}
+      </div>
+    `;
+  }
+
+  function statusBadgeLabel(vState, node = null) {
+    const txt = tr();
+    if (vState === 'running') return txt.statusRun;
+    if (vState === 'waiting') return txt.statusWait;
+    if (vState === 'error') return txt.statusErr;
+    if (vState === 'done') return node?.needsWrapUp ? txt.statusWrapUp : txt.statusDone;
+    return txt.statusIdle;
+  }
+
+  function renderMemberCard(node, hasBottomPort, isNarrow) {
+    const txt = tr();
+    const vState = getCalmVisualState(node);
+    const selected = state.selectedNodeId === node.id;
+    const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
+    const isRunning = vState === 'running';
+    const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
+    const relTime = formatFriendlyTime(node.lastActivityAt, txt);
+    const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
+    const kindTag = kindBadgeLabel(node.kind, txt);
+    const sUrl = node.sessionUrl || '';
+    const sId = node.sessionId || '';
+    const unlocked = !state.orderLocked;
+
+    return `
+      <article class="wf-card state-${vState} ${selected ? 'is-selected' : ''} ${node.isCurrentSession ? 'is-current' : ''} ${unlocked ? 'is-reorderable' : ''}" data-flow-card="1" data-flow-action="select-node" data-node-id="${esc(node.id)}" ${unlocked ? 'draggable="true"' : ''} ${sId ? `data-feed-session="${esc(sId)}"` : ''} ${sUrl ? `data-session-url="${esc(sUrl)}"` : ''} ${!unlocked && (sId || sUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
+        ${isRunning ? '<span class="wf-running-bar" aria-hidden="true"></span>' : ''}
+        <span class="wf-port wf-port-top state-${vState}" aria-hidden="true"></span>
+        ${hasBottomPort ? `<span class="wf-port wf-port-bottom state-${vState}" aria-hidden="true"></span>` : ''}
+        <div class="wf-card-head">
+          <div class="wf-card-identity">
+            ${unlocked ? `<span class="wf-drag-grip" aria-hidden="true">${uiIcon('grip', 12)}</span>` : ''}
+            <span class="wf-role-icon state-${vState}">${uiIcon(roleIconName(node), 13)}</span>
+            <h4 class="wf-role-name">${esc(node.role)}</h4>
+          </div>
+          <span class="wf-state-pill state-${vState} ${node.needsWrapUp ? 'is-wrapup' : ''}">
+            ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
+            ${esc(statusBadgeLabel(vState, node))}
+          </span>
+        </div>
+        <div class="wf-card-tags">
+          <span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindTag)}</span>
+          ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
+          ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
+          ${renderModelChip(node.modelDisplay)}
+        </div>
+        <p class="wf-card-summary">${esc(summary)}</p>
+        <div class="wf-card-foot">
+          <div class="wf-foot-meta">
+            ${isRunning
+              ? `<span class="wf-elapsed-live" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>`
+              : (relTime ? `<span>${esc(relTime)}</span>` : '')
+            }
+            <span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>
+          </div>
+          <span class="wf-foot-more">${esc(txt.detailLink)}</span>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderLeadCard(lead, tiers) {
+    const txt = tr();
+    const workers = [...tiers.primaryWorkers, ...tiers.reviewWorkers];
+    const running = workers.filter((w) => w.phase === 'running').length;
+    const waiting = workers.filter((w) => w.phase === 'waiting').length;
+    const wrapUp = workers.filter((w) => w.needsWrapUp).length;
+    const done = workers.filter((w) => !w.needsWrapUp && (w.phase === 'done' || (w.phase === 'idle' && Number(w.reportCount || 0) > 0))).length;
+    const leadVisual = running > 0 ? 'running' : (waiting > 0 ? 'waiting' : 'done');
+    const selected = state.selectedNodeId === lead.id;
+
+    const isEn = String(typeof getLocale === 'function' ? getLocale() : 'zh-CN').toLowerCase().startsWith('en');
+    const parts = [];
+    if (running > 0) parts.push(isEn ? `${running} running` : `${running} 进行中`);
+    if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} 待确认`);
+    if (wrapUp > 0) parts.push(isEn ? `${wrapUp} to wrap up` : `${wrapUp} 待收尾`);
+    if (done > 0) parts.push(isEn ? `${done} delivered` : `${done} 已交付`);
+    const overview = parts.length > 0
+      ? parts.join(' · ')
+      : (lead.cardSummary || lead.shortStatus || (isEn ? `${workers.length} members` : `${workers.length} 位成员`));
+
+    const leadUrl = lead.sessionUrl || '';
+    const leadSid = lead.sessionId || '';
+    return `
+      <article class="wf-lead-card state-${leadVisual} ${selected ? 'is-selected' : ''}" data-flow-action="select-node" data-node-id="${esc(lead.id)}" ${leadSid ? `data-feed-session="${esc(leadSid)}"` : ''} ${leadUrl ? `data-session-url="${esc(leadUrl)}"` : ''} ${state.orderLocked && (leadSid || leadUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
+        <span class="wf-port wf-port-bottom state-${leadVisual}" aria-hidden="true"></span>
+        <div class="wf-lead-top">
+          <span class="wf-role-icon state-${leadVisual}">${uiIcon('lead', 13)}</span>
+          <span class="wf-lead-title">${esc(lead.title || lead.role || txt.currentTask)}</span>
+          <span class="wf-meta-pill">${esc(txt.roundBadge(Math.max(1, Number(lead.roundCount || 1))))}</span>
+          <span class="wf-lead-dot state-${leadVisual}" aria-hidden="true"></span>
+        </div>
+        <div class="wf-lead-sub-row">
+          <div class="wf-lead-sub">${esc(overview)}</div>
+          ${renderModelChip(lead.modelDisplay, 'in-lead')}
+        </div>
+      </article>
+    `;
+  }
+
+  function leadSessionId() {
+    return state.snapshot?.lead?.sessionId || state.snapshot?.sessionId || '';
+  }
+
+  function workerHere(node) {
+    const lead = leadSessionId();
+    return node?.kind === 'worker' && (!lead || lead === state.sessionId);
+  }
+
+  function jumpLabel(node) {
+    const txt = tr();
+    return workerHere(node) ? txt.openProgress : node?.kind === 'worker' ? txt.openLead : txt.btnJump;
+  }
+
+  function jumpAttrs(node, url) {
+    return `data-flow-action="jump-session" data-target-session="${esc(node?.sessionId || '')}" data-url="${esc(url)}"`;
+  }
+
+  function renderSelectedDrawer(tiers) {
+    const txt = tr();
+    if (!state.selectedNodeId) return '';
+    const allNodes = [tiers.lead, ...tiers.primaryWorkers, ...tiers.reviewWorkers].filter(Boolean);
+    const node = allNodes.find((n) => n.id === state.selectedNodeId);
+    if (!node) return '';
+
+    const detail = state.selectedDetail && state.selectedDetail.sessionId === node.sessionId ? state.selectedDetail : null;
+    const vState = node.kind === 'lead'
+      ? (tiers.primaryWorkers.some((w) => w.phase === 'running') ? 'running' : 'done')
+      : getCalmVisualState(node);
+    const summary = detail?.humanSummary || node.humanSummary || node.cardSummary || node.shortStatus || '';
+    const relatedDoc = detail?.relatedDocPath || node.relatedDocPath || null;
+    const rawLogs = detail?.rawLogs || node.rawLogs || [];
+    const sessionUrl = detail?.sessionUrl || node.sessionUrl || '';
+    const reworkNote = node.reworkSummary || '';
+    const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
+
+    return `
+      <div class="flow-drawer" data-flow-stop="1">
+        <div class="flow-drawer-head">
+          <div class="flow-drawer-title-row">
+            <span class="flow-drawer-role">${esc(node.role)}</span>
+            ${node.kind !== 'lead' ? `<span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindBadgeLabel(node.kind, txt))}</span>` : ''}
+            <span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>
+            ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
+            ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
+            ${renderModelChip(detail?.modelDisplay || node.modelDisplay)}
+            <span class="wf-state-pill state-${vState} ${node.needsWrapUp ? 'is-wrapup' : ''}">${esc(node.kind === 'lead' ? txt.statusLead : statusBadgeLabel(vState, node))}</span>
+          </div>
+          <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
+        </div>
+        <div class="flow-drawer-desc">${esc(summary)}</div>
+        ${reworkNote ? `<div class="flow-drawer-note"><strong>${esc(txt.reworkPrefix)}</strong>${esc(reworkNote)}</div>` : ''}
+        <div class="flow-drawer-actions">
+          ${node.kind === 'lead' ? `
+            <button type="button" class="flow-act-btn primary" data-flow-action="open-add">
+              <span>${esc(txt.btnAddMember)}</span>
+            </button>
+          ` : ''}
+          ${sessionUrl ? `
+            <button type="button" class="flow-act-btn ${node.kind === 'lead' ? '' : 'primary'} ${vState === 'waiting' ? 'warn-act' : ''}" ${jumpAttrs(node, sessionUrl)}>
+              <span>${esc(jumpLabel(node))}</span>
+              ${workerHere(node) ? '' : uiIcon('arrow', 12)}
+            </button>
+          ` : ''}
+          ${relatedDoc ? `
+            <button type="button" class="flow-act-btn" data-flow-action="open-doc" data-doc-path="${esc(relatedDoc)}">
+              ${uiIcon('doc', 12)}<span>${esc(txt.btnOpenDoc)}</span>
+            </button>
+          ` : ''}
+        </div>
+        <button type="button" class="flow-trace-toggle" data-flow-action="toggle-trace">
+          ${esc(state.traceOpen ? txt.rawLogsOpen : txt.rawLogsClosed)}
+        </button>
+        <div class="flow-trace-box" ${state.traceOpen ? '' : 'hidden'}>
+          ${rawLogs.length > 0
+            ? rawLogs.map((l) => `<div class="flow-trace-row"><span class="flow-trace-tag">${esc(l.label || 'step')}</span><span>${esc(l.raw || l.text || '')}</span></div>`).join('')
+            : `<div>${esc(txt.noRawLogs)}</div>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWrappedDrawer() {
+    if (!state.wrappedDrawerOpen) return '';
+    const txt = tr();
+    const list = Array.isArray(state.snapshot?.wrappedWorkers) ? state.snapshot.wrappedWorkers : [];
+    return `
+      <div class="flow-drawer flow-wrapped-drawer" data-flow-stop="1">
+        <div class="flow-drawer-head">
+          <div class="flow-drawer-title-row">
+            <span class="flow-drawer-role">${esc(txt.wrappedDrawerTitle(list.length))}</span>
+          </div>
+          <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
+        </div>
+        <div class="wf-wrapped-list">
+          ${list.map((w) => {
+            const rel = formatFriendlyTime(w.lastActivityAt, txt);
+            const kTag = kindBadgeLabel(w.kind, txt);
+            const wRounds = Math.max(1, Number(w.roundCount || 1));
+            return `
+              <div class="wf-wrapped-row" ${w.sessionId ? `data-feed-session="${esc(w.sessionId)}" data-feed-role="${esc(w.role || '')}" data-feed-kind="${esc(w.kind || 'ticket')}"` : ''} ${w.sessionUrl ? `data-session-url="${esc(w.sessionUrl)}"` : ''} ${(w.sessionId || w.sessionUrl) ? `title="${esc(txt.wrappedDblTip)}"` : ''}>
+                <div class="wf-wrapped-main">
+                  <span class="wf-kind-chip kind-${esc(w.kind || 'ticket')}">${esc(kTag)}</span>
+                  ${w.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
+                  <span class="wf-wrapped-title" title="${esc(w.role)}">${esc(w.role)}</span>
+                </div>
+                <div class="wf-wrapped-right">
+                  <span class="wf-meta-pill">${esc(txt.roundBadge(wRounds))}</span>
+                  ${rel ? `<span class="wf-wrapped-time">${esc(rel)}</span>` : ''}
+                  ${w.relatedDocPath ? `
+                    <button type="button" class="wf-wrapped-act" data-flow-action="open-doc" data-doc-path="${esc(w.relatedDocPath)}" title="${esc(w.relatedDocPath)}">${uiIcon('doc', 11)}</button>
+                  ` : ''}
+                  ${w.sessionUrl ? `
+                    <button type="button" class="wf-wrapped-act" ${jumpAttrs(w, w.sessionUrl)} title="${esc(jumpLabel(w))}" aria-label="${esc(jumpLabel(w))}">${uiIcon(workerHere(w) ? 'session' : 'arrow', 11)}</button>
+                  ` : ''}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderFeedModal() {
+    if (!state.feedOpen) return '';
+    const txt = tr();
+    const meta = [state.snapshot?.lead, ...(state.snapshot?.workers || []), ...(state.snapshot?.wrappedWorkers || [])]
+      .find(w => w?.sessionId === state.feedSessionId) || state.feedMeta || {};
+    const data = state.feedData;
+    const role = data?.role || meta.role || txt.currentTask;
+    const feedNode = { ...meta, kind: meta.kind === 'worker' || data?.kind === 'worker' ? 'worker' : meta.kind || data?.kind };
+    const phase = meta.archived || state.feedMeta?.archived || data?.archived ? 'done' : (data?.phase || meta.phase || 'idle');
+    const roundCount = Math.max(1, Number(meta.roundCount || 1), Number(
+      ['lead','session'].includes(meta.kind) ? 1 : data?.roundCount || 1));
+    const vState = getCalmVisualState({ phase, reportCount: data?.items?.length || 0 });
+    const isRunning = vState === 'running';
+    const startedAt = Number(data?.startedAt || meta.startedAt || 0) || Date.now();
+    const modelDisp = data?.modelDisplay || meta.modelDisplay || null;
+    const sessionUrl = data?.sessionUrl || meta.sessionUrl || '';
+    const docPaths = (Array.isArray(data?.docPaths) && data.docPaths.length > 0)
+      ? data.docPaths
+      : (meta.relatedDocPath ? [meta.relatedDocPath] : []);
+    const primaryDoc = docPaths[0] || '';
+    const items = [...state.olderItems, ...(Array.isArray(data?.items) ? data.items : [])];
+    const liveAction = data?.liveAction || txt.feedLiveDefault;
+
+    let bodyHtml = '';
+    if (state.feedLoading && !data) {
+      bodyHtml = `
+        <div class="wf-feed-loading">
+          <div class="flow-skel-line w-60"></div>
+          <div class="flow-skel-line w-40"></div>
+          <span>${esc(txt.feedLoading)}</span>
+        </div>
+      `;
+    } else if (state.feedError && !items.length) {
+      bodyHtml = `
+        <div class="wf-feed-empty wf-feed-error-state">
+          <span>${esc(state.feedError || txt.feedError)}</span>
+          <button type="button" class="wf-feed-retry-btn" data-flow-action="retry-feed">${esc(txt.feedRetryBtn)}</button>
+        </div>
+      `;
+    } else if (items.length === 0) {
+      bodyHtml = `<div class="wf-feed-empty">${esc(txt.feedEmpty)}</div>`;
+    } else {
+      bodyHtml = items.map((it) => {
+        if (it.kind === 'user') {
+          const expanded = state.feedExpandedUsers.has(it.id);
+          const textToShow = expanded ? it.fullText : it.preview;
+          return `
+            <div class="wf-feed-item wf-feed-user">
+              <div class="wf-feed-user-tag">${esc(txt.feedUserLabel)}</div>
+              <div class="wf-feed-user-text ${expanded ? 'is-expanded' : ''}">${esc(textToShow)}</div>
+              ${it.truncated ? `
+                <button type="button" class="wf-feed-expand-btn" data-flow-action="toggle-feed-user" data-item-id="${esc(it.id)}">
+                  ${esc(expanded ? txt.feedCollapsePrompt : txt.feedExpandPrompt)}
+                </button>
+              ` : ''}
+            </div>
+          `;
+        }
+        if (it.kind === 'tools') {
+          const expanded = state.feedExpandedTools.has(it.id);
+          return `
+            <div class="wf-feed-item wf-feed-tools">
+              <button type="button" class="wf-feed-tools-chip ${expanded ? 'is-open' : ''}" data-flow-action="toggle-feed-tools" data-item-id="${esc(it.id)}">
+                ${uiIcon('gear', 12)}
+                <span class="wf-feed-tools-text">${esc(txt.feedToolsSummary(it.count || 1, it.latestShort || ''))}</span>
+                <span class="wf-feed-tools-caret">${expanded ? '▴' : '▾'}</span>
+              </button>
+              ${expanded ? `
+                <div class="wf-feed-tools-list">
+                  ${(it.steps || []).map((st) => `
+                    <div class="wf-feed-tool-step">
+                      <span class="wf-feed-tool-label">${esc(st.label || '')}</span>
+                      <span class="wf-feed-tool-detail">${esc(st.detail || '')}</span>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }
+        if (it.kind === 'error') {
+          return `<div class="wf-feed-item wf-feed-error">${esc(it.text || '')}</div>`;
+        }
+        return `<div class="wf-feed-item wf-feed-assistant">${renderLightMarkdown(it.text || '')}</div>`;
+      }).join('');
+    }
+
+    return `
+      <div class="wf-feed-overlay" data-flow-action="close-feed-backdrop" data-flow-stop="1">
+        <div class="wf-feed-modal" role="dialog" aria-modal="true" aria-label="${esc(role)}" data-flow-stop="1">
+          <div class="wf-feed-head">
+            <div class="wf-feed-head-main">
+              ${meta.archived || state.feedMeta?.archived || data?.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
+              <span class="wf-feed-title">${esc(role)}</span>
+              <span class="wf-state-pill state-${vState}">
+                ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
+                ${esc(statusBadgeLabel(vState))}
+              </span>
+            <span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>
+              ${isRunning ? `<span class="wf-elapsed-live wf-feed-elapsed" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>` : ''}
+              ${renderModelChip(modelDisp)}
+            </div>
+            <button type="button" class="flow-icon-btn" data-flow-action="close-feed" aria-label="Close">${uiIcon('close', 14)}</button>
+          </div>
+          <div class="wf-feed-body" id="wf-feed-scroll-body">
+            ${state.olderCursor ? `<button type="button" class="wf-feed-expand-btn" data-flow-action="older-feed">${esc(txt.older)}</button>` : ''}
+            ${bodyHtml}
+            ${state.feedError && items.length ? `<div class="wf-feed-error-state"><span>${esc(state.feedError)}</span>
+              <button type="button" class="wf-feed-retry-btn" data-flow-action="retry-feed">${esc(txt.feedRetryBtn)}</button></div>` : ''}
+          </div>
+          ${isRunning ? `
+            <div class="wf-feed-live-bar">
+              <span class="wf-live-dot"></span>
+              <span>${esc(liveAction)}</span>
+            </div>
+          ` : ''}
+          <div class="wf-feed-foot">
+            <div class="wf-feed-foot-left">
+              ${primaryDoc ? `
+                <button type="button" class="wf-doc-link-btn wf-feed-doc-btn" data-flow-action="feed-open-doc" data-doc-path="${esc(primaryDoc)}" title="${esc(primaryDoc)}">
+                  ${uiIcon('doc', 12)}<span>${esc(formatShortDocName(primaryDoc, 18))}</span>
+                </button>
+              ` : ''}
+            </div>
+            ${workerHere(feedNode) ? `<span class="wf-feed-owner">${esc(txt.belongsHere)}</span>` : sessionUrl ? `
+              <button type="button" class="flow-act-btn primary wf-feed-jump-btn" ${jumpAttrs(feedNode, sessionUrl)}>
+                <span>${esc(jumpLabel(feedNode))}</span>
+                ${uiIcon('arrow', 12)}
+              </button>
+            ` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAddDrawer() {
+    if (!state.addDrawerOpen) return '';
+    const txt = tr();
+    const opts = state.teamOptions || { presets: [], personalRoles: [], canPickModel: false };
+    const presets = Array.isArray(opts.presets) ? opts.presets : [];
+    const personalRoles = Array.isArray(opts.personalRoles) ? opts.personalRoles : [];
+    const builtinQuick = [
+      { id: 'q-rev', role: '审查', prompt: '只读核查产出质量、边界问题与需求一致性，给出清晰结论。' },
+      { id: 'q-qa', role: '测试', prompt: '独立验证核心流程与异常边界，发现缺陷给出最小复现。' },
+      { id: 'q-copy', role: '文案', prompt: '按目标受众润色正文、标题与摘要，保持自然人话表达。' },
+      { id: 'q-design', role: '视觉设计', prompt: '把关界面层次、明暗对比度与视觉落地细节。' },
+    ];
+    const quickRoles = [...personalRoles, ...builtinQuick.filter((b) => !personalRoles.some((p) => p.role === b.role))].slice(0, 8);
+    const modelLabel = state.draftModelRoute?.model || txt.defaultModelLabel;
+
+    return `
+      <div class="flow-drawer flow-add-drawer" data-flow-stop="1">
+        <div class="flow-drawer-head">
+          <span class="flow-drawer-role">${esc(txt.addDrawerTitle)}</span>
+          <button type="button" class="flow-icon-btn" data-flow-action="close-drawer">${uiIcon('close', 13)}</button>
+        </div>
+        <div class="flow-add-tabs">
+          <button type="button" class="flow-add-tab ${state.addTab === 'single' ? 'active' : ''}" data-flow-action="add-tab-single">${esc(txt.addTabSingle)}</button>
+          <button type="button" class="flow-add-tab ${state.addTab === 'template' ? 'active' : ''}" data-flow-action="add-tab-template">${esc(txt.addTabTemplate)}</button>
+        </div>
+        ${state.addTab === 'single' ? `
+          <div class="flow-add-body">
+            <div class="flow-field">
+              <div class="flow-field-label">${esc(txt.savedRolesLabel)}</div>
+              <div class="flow-quick-chips">
+                ${quickRoles.map((r) => `
+                  <button type="button" class="flow-quick-chip ${state.draftRole === r.role ? 'active' : ''}" data-flow-action="pick-quick-role" data-role="${esc(r.role)}" data-prompt="${esc(r.prompt || '')}">${esc(r.role)}</button>
+                `).join('')}
+              </div>
+            </div>
+            <div class="flow-field">
+              <label class="flow-field-label">${esc(txt.roleNameLabel)}</label>
+              <input class="flow-input" data-flow-field="role" placeholder="${esc(txt.roleNamePlaceholder)}" value="${esc(state.draftRole)}">
+            </div>
+            <div class="flow-field">
+              <label class="flow-field-label">${esc(txt.roleTaskLabel)}</label>
+              <textarea class="flow-textarea" data-flow-field="prompt" rows="2" placeholder="${esc(txt.roleTaskPlaceholder)}">${esc(state.draftPrompt)}</textarea>
+            </div>
+            <div class="flow-add-foot-row">
+              ${opts.canPickModel ? `
+                <button type="button" class="flow-mini-btn" data-flow-action="pick-model" title="${esc(modelLabel)}">${esc(txt.pickModelBtn)} · ${esc(modelLabel.slice(0, 14))}</button>
+              ` : ''}
+              <button type="button" class="flow-mini-btn" data-flow-action="save-personal-role">${esc(txt.saveRoleBtn)}</button>
+            </div>
+            <button type="button" class="flow-act-btn primary" data-flow-action="submit-single" ${state.submitting ? 'disabled' : ''}>
+              ${esc(state.submitting ? txt.submitting : txt.submitSingleBtn)}
+            </button>
+          </div>
+        ` : `
+          <div class="flow-add-body flow-tpl-list">
+            ${presets.map((p) => `
+              <div class="flow-tpl-card">
+                <div class="flow-tpl-head">
+                  <span class="flow-tpl-name">${esc(p.name)}</span>
+                  <button type="button" class="flow-tpl-btn" data-flow-action="launch-preset" data-preset-id="${esc(p.id)}" ${state.submitting ? 'disabled' : ''}>${esc(txt.applyTemplateBtn)}</button>
+                </div>
+                <div class="flow-tpl-desc">${esc(p.description || '')}</div>
+                <div class="flow-tpl-roles">
+                  ${(p.roles || []).map((r) => `<span class="flow-tpl-tag">${esc(r.role)}</span>`).join('')}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function paintWires(tiers) {
+    const world = stageEl.querySelector('.wf-world');
+    const svg = stageEl.querySelector('.wf-wires-svg');
+    if (!world || !svg || !tiers || tiers.empty) return;
+
+    const boxesById = {};
+    world.querySelectorAll('[data-node-id]').forEach((el) => {
+      const id = el.getAttribute('data-node-id');
+      if (id) boxesById[id] = measureRelativeBox(el, world);
+    });
+
+    const w = Math.max(world.scrollWidth, world.offsetWidth, 320);
+    const h = Math.max(world.scrollHeight, world.offsetHeight, 320);
+    svg.setAttribute('width', String(w));
+    svg.setAttribute('height', String(h));
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+
+    const wires = computeOrthogonalWires(tiers, boxesById);
+    svg.innerHTML = wires.map((wire, idx) => {
+      const wid = `${uid}_w_${idx}`;
+      if (wire.tone === 'active') {
+        return `
+          <g class="wf-wire">
+            <path d="${wire.d}" fill="none" stroke="var(--wf-wire-active-soft)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path id="${wid}" d="${wire.d}" fill="none" stroke="var(--accent)" stroke-width="1.75" class="wf-wire-flow" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle r="2.7" fill="var(--accent)">
+              <animateMotion dur="2.6s" begin="${-0.6 - (idx % 3) * 0.55}s" repeatCount="indefinite">
+                <mpath href="#${wid}"/>
+              </animateMotion>
+            </circle>
+          </g>
+        `;
+      }
+      if (wire.tone === 'warn') {
+        return `<path d="${wire.d}" fill="none" stroke="var(--flow-warn-stroke)" stroke-width="1.5" stroke-dasharray="4 4" stroke-opacity="0.72" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
+      if (wire.tone === 'error') {
+        return `<path d="${wire.d}" fill="none" stroke="var(--flow-rev-stroke)" stroke-width="1.5" stroke-dasharray="4 4" stroke-opacity="0.65" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
+      // Calm delivered/idle wire: clean quiet 1.5px neutral solid line, zero blinking!
+      return `<path d="${wire.d}" fill="none" stroke="var(--wf-wire-calm)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }).join('');
+  }
+
+  let currentTiers = null;
+
+  function applyWorldTransform() {
+    const world = stageEl.querySelector('.wf-world');
+    if (world) {
+      world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
+    }
+  }
+
+  function render() {
+    if (!stageEl) return;
+    updateHeaderIndicators();
+    syncLockButtonUi();
+    renderTaskPopover();
+
+    const prevFeedBody = stageEl.querySelector('#wf-feed-scroll-body');
+    const hadFeedBody = Boolean(prevFeedBody);
+    const prevFeedNearBottom = hadFeedBody
+      ? ((prevFeedBody.scrollHeight - prevFeedBody.scrollTop - prevFeedBody.clientHeight) < 48)
+      : true;
+    const prevFeedScrollTop = hadFeedBody ? prevFeedBody.scrollTop : 0;
+
+    const txt = tr();
+    const measuredW = stageEl.clientWidth || state.containerWidth || 400;
+    state.containerWidth = measuredW;
+
+    if (state.loading && !state.snapshot) {
+      stageEl.innerHTML = `
+        <div class="flow-canvas-shell" data-flow-canvas="1">
+          <div class="flow-empty-wrap">
+            <div class="flow-skeleton-card">
+              <div class="flow-skel-line w-60"></div>
+              <div class="flow-skel-line w-40"></div>
+              <div class="flow-empty-desc">${esc(txt.loadingFlow)}</div>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const orderedSnapshot = state.snapshot
+      ? { ...state.snapshot, workers: applySavedWorkerOrder(state.snapshot.workers, orderSessionKey()) }
+      : null;
+    const tiers = buildWorkflowTiers(orderedSnapshot);
+    currentTiers = tiers;
+    const wrappedWorkers = Array.isArray(state.snapshot?.wrappedWorkers) ? state.snapshot.wrappedWorkers : [];
+    const wrappedCount = wrappedWorkers.length;
+    const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.feedOpen);
+
+    if (tiers.empty) {
+      const allWrapped = wrappedCount > 0;
+      const isEnLoc = String(typeof getLocale === 'function' ? getLocale() : 'zh-CN').toLowerCase().startsWith('en');
+      const quickCards = isEnLoc ? QUICK_LAUNCH_CARDS.en : QUICK_LAUNCH_CARDS['zh-CN'];
+      stageEl.innerHTML = `
+        <div class="flow-canvas-shell" data-flow-canvas="1">
+          <div class="flow-empty-wrap">
+            <div class="flow-hero-stage">
+              <div class="flow-hero-badge ${allWrapped ? 'is-calm-done' : ''}">
+                ${uiIcon(allWrapped ? 'check' : 'spark', 22)}
+              </div>
+              <div class="flow-hero-copy">
+                <h3 class="flow-empty-title">${esc(allWrapped ? txt.allWrappedTitle : txt.emptyTitle)}</h3>
+                <p class="flow-empty-desc">${esc(allWrapped ? txt.allWrappedDesc(wrappedCount) : txt.emptyDesc)}</p>
+              </div>
+              <div class="flow-empty-actions">
+                <button type="button" class="flow-hero-btn primary" data-flow-action="open-add">${esc(allWrapped ? txt.launchBtnShort : txt.emptyLaunchBtn)}</button>
+                ${allWrapped
+                  ? `<button type="button" class="flow-hero-btn secondary" data-flow-action="open-wrapped">${esc(txt.viewWrappedBtn(wrappedCount))}</button>`
+                  : `<button type="button" class="flow-hero-btn secondary" data-flow-action="open-task-pop">${esc(txt.emptySwitchBtn)}</button>`
+                }
+              </div>
+              ${!allWrapped ? `
+                <div class="flow-quick-section">
+                  <div class="flow-quick-head">${esc(txt.quickLaunchTitle)}</div>
+                  <div class="flow-quick-grid">
+                    ${quickCards.map((q) => `
+                      <button type="button" class="flow-quick-card" data-flow-action="quick-launch-preset" data-preset-id="${esc(q.id)}" ${state.submitting ? 'disabled' : ''}>
+                        <span class="flow-quick-card-icon">${uiIcon(q.icon, 14)}</span>
+                        <span class="flow-quick-card-name">${esc(q.name)}</span>
+                        <span class="flow-quick-card-sub">${esc(q.sub)}</span>
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+          ${renderWrappedDrawer()}
+          ${renderAddDrawer()}
+          ${renderFeedModal()}
+        </div>
+      `;
+      restoreFeedScroll(hadFeedBody, prevFeedNearBottom, prevFeedScrollTop);
+      return;
+    }
+
+    const primaryCols = resolveColumnCount(measuredW, tiers.primaryWorkers.length);
+    const reviewCols = tiers.hasReviewTier ? resolveColumnCount(measuredW, tiers.reviewWorkers.length) : 1;
+    const isNarrow = measuredW < 460;
+
+    // Split primaryWorkers into explicit visual rows so last row centers cleanly (e.g. 2+1 on 400px!)
+    const primaryRows = [];
+    for (let i = 0; i < tiers.primaryWorkers.length; i += primaryCols) {
+      primaryRows.push(tiers.primaryWorkers.slice(i, i + primaryCols));
+    }
+
+    const widthFor = primaryCols => isNarrow
+      ? (primaryCols === 1 ? 'min(300px, calc(100% - 8px))' : 'calc((100% - 12px) / 2)')
+      : (primaryCols === 3 ? 'minmax(196px, 232px)' : (primaryCols === 2 ? 'minmax(204px, 264px)' : '288px'));
+
+    const upstream = state.snapshot?.upstreamSession || tiers.lead?.upstreamSession || null;
+    const upstreamBarHtml = upstream && upstream.sessionUrl ? `
+      <button type="button" class="wf-upstream-bar" ${jumpAttrs({sessionId: upstream.id}, upstream.sessionUrl)} title="${esc(upstream.title || '')}">
+        <span class="wf-upstream-arrow" aria-hidden="true">↑</span>
+        <span class="wf-upstream-text">${esc(upstream.mode === 'parent-view' ? txt.upstreamParentView : `${txt.upstreamMiddlePrefix}${upstream.title || ''}`)}</span>
+        ${uiIcon('arrow', 11)}
+      </button>
+    ` : '';
+
+    stageEl.innerHTML = `
+      <div class="flow-canvas-shell ${isNarrow ? 'is-narrow' : 'is-wide'}" data-flow-canvas="1">
+        <div class="wf-viewport">
+          <div class="wf-world" style="transform: translate(${state.panX}px, ${state.panY}px) scale(${state.scale})">
+            <svg class="wf-wires-svg" aria-hidden="true"></svg>
+            <div class="wf-tree">
+              <div class="wf-lead-row">
+                ${upstreamBarHtml}
+                ${renderLeadCard(tiers.lead, tiers)}
+              </div>
+              <div class="wf-tier-block">
+                ${primaryRows.map((rowItems, rIdx) => {
+                  const isLastPrimaryRow = rIdx === primaryRows.length - 1;
+                  return `
+                    <div class="wf-card-row cols-${rowItems.length}" style="--wf-card-w: ${widthFor(primaryCols)}">
+                      ${rowItems.map((w) => renderMemberCard(w, tiers.hasReviewTier && isLastPrimaryRow, isNarrow)).join('')}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+              ${tiers.hasReviewTier ? `
+                <div class="wf-tier-block wf-tier-review">
+                  ${Array.from({length: Math.ceil(tiers.reviewWorkers.length / reviewCols)}, (_, i) => {
+                    const row = tiers.reviewWorkers.slice(i * reviewCols, (i + 1) * reviewCols);
+                    return `<div class="wf-card-row cols-${row.length}" style="--wf-card-w: ${widthFor(reviewCols)}">
+                      ${row.map(w => renderMemberCard(w, false, isNarrow)).join('')}
+                    </div>`;
+                  }).join('')}
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+
+        <div class="flow-dock ${hasDrawer ? 'shifted' : ''}">
+          <button type="button" class="flow-dock-btn" data-flow-action="fit-view">${uiIcon('fit', 12)}<span>${esc(txt.fitBtn)}</span></button>
+          <span class="flow-dock-sep"></span>
+          <button type="button" class="flow-dock-btn primary" data-flow-action="open-add">${uiIcon('plus', 12)}<span>${esc(txt.addNodeBtn)}</span></button>
+          ${wrappedCount > 0 ? `
+            <span class="flow-dock-sep"></span>
+            <button type="button" class="flow-dock-btn subtle-wrapped ${state.wrappedDrawerOpen ? 'active' : ''}" data-flow-action="open-wrapped">${esc(txt.dockWrappedBtn(wrappedCount))}</button>
+          ` : ''}
+        </div>
+
+        ${renderSelectedDrawer(tiers)}
+        ${renderWrappedDrawer()}
+        ${renderAddDrawer()}
+        ${renderFeedModal()}
+      </div>
+    `;
+
+    // Measure live DOM boxes and paint zero-crossing orthogonal bus wires
+    paintWires(tiers);
+    requestAnimationFrame(() => paintWires(tiers));
+    syncElapsedTicker(tiers);
+    restoreFeedScroll(hadFeedBody, prevFeedNearBottom, prevFeedScrollTop);
+  }
+
+  function restoreFeedScroll(hadFeedBody, wasNearBottom, prevScrollTop) {
+    if (!state.feedOpen) return;
+    const el = stageEl.querySelector('#wf-feed-scroll-body');
+    if (!el) return;
+    if (state.feedFirstScrollPending && state.feedData) {
+      el.scrollTop = el.scrollHeight;
+      state.feedFirstScrollPending = false;
+    } else if (hadFeedBody) {
+      el.scrollTop = wasNearBottom ? el.scrollHeight : prevScrollTop;
+    }
+  }
+
+  function stopFeedPolling() {
+    feedGeneration++;
+    state.feedInFlight = false;
+    if (state.feedPollTimer) {
+      clearInterval(state.feedPollTimer);
+      state.feedPollTimer = null;
+    }
+  }
+
+  // History pages are user-driven. Keep their cursor and scroll independent of live revisions.
+  async function loadEarlierMessages() {
+    const cursor = state.olderCursor;
+    if (!cursor || state.olderBusy || state.feedInFlight) return;
+    const gen = feedGeneration;
+    state.olderBusy = true;
+    try {
+      const page = await callTool('flow_node_feed', {
+        sessionId: state.feedSessionId, workingDir: state.workingDir || '',
+        locale: getLocale?.() || 'zh-CN', cursor, limit: 40,
+      });
+      if (gen !== feedGeneration) return;
+      if (!Array.isArray(page?.items) || page.sessionId !== state.feedSessionId) throw Error();
+      const prev = stageEl.querySelector('#wf-feed-scroll-body');
+      const offset = prev ? prev.scrollHeight - prev.scrollTop : 0;
+      const seen = new Set([...state.olderItems, ...(state.feedData?.items || [])].map(it => it.id));
+      state.olderItems = [...page.items.filter(it => !seen.has(it.id)), ...state.olderItems];
+      state.olderCursor = page.nextCursor !== cursor ? page.nextCursor : '';
+      render();
+      const next = stageEl.querySelector('#wf-feed-scroll-body');
+      if (next) next.scrollTop = next.scrollHeight - offset;
+    } catch {
+      if (gen === feedGeneration) onToast(tr().feedError);
+    } finally {
+      if (gen === feedGeneration) state.olderBusy = false;
+    }
+  }
+
+  async function refreshFeedModal(force = false) {
+    if (!state.feedOpen || !state.feedSessionId || state.feedInFlight || state.olderBusy) return;
+    const targetSid = state.feedSessionId;
+    const gen = feedGeneration;
+    const valid = () => gen === feedGeneration && state.feedOpen && state.feedSessionId === targetSid;
+    state.feedInFlight = true;
+    try {
+      const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
+      const data = await callTool('flow_node_feed', {
+        sessionId: targetSid,
+        workingDir: state.workingDir || '',
+        locale: loc,
+        limit: 16,
+        knownFeedRevision: force ? -1 : (typeof state.feedRevision === 'number' ? state.feedRevision : -1),
+        ...(force ? { force: true } : {}),
+      });
+      if (!valid()) return;
+      if (data?.sessionId && data.sessionId !== targetSid) throw new Error(tr().feedError);
+      if (data && data.changed === false && state.feedData) {
+        if (typeof data.feedRevision === 'number') state.feedRevision = data.feedRevision;
+        const wasLoading = state.feedLoading || Boolean(state.feedError);
+        state.feedLoading = false;
+        state.feedError = '';
+        if (wasLoading) render();
+        return;
+      }
+      if (Array.isArray(data?.items)) {
+        const nextSig = data.feedSignature || '';
+        const nextRev = typeof data.feedRevision === 'number' ? data.feedRevision : -1;
+        const changed = force || state.feedError || data.offline || nextRev !== state.feedRevision || !state.feedData || !nextSig || nextSig !== state.feedSignature;
+        state.feedLoading = false;
+        state.feedError = '';
+        state.feedRevision = nextRev;
+        feedCacheBySession.set(targetSid, { data, signature: nextSig, feedRevision: nextRev });
+        if (feedCacheBySession.size > 24) {
+          const oldest = feedCacheBySession.keys().next().value;
+          feedCacheBySession.delete(oldest);
+        }
+        if (changed) {
+          if (data.offline) state.feedError = tr().feedError;
+          if (nextRev !== state.feedData?.feedRevision || nextSig !== state.feedSignature || !state.olderItems.length) {
+            state.olderItems = [];
+            state.olderCursor = data.nextCursor;
+          }
+          state.feedData = data;
+          state.feedSignature = nextSig;
+          render();
+        }
+      } else {
+        throw new Error(tr().feedError);
+      }
+    } catch (err) {
+      if (!valid()) return;
+      state.feedLoading = false;
+      state.feedError = (err instanceof Error && err.message) ? err.message : tr().feedError;
+      render();
+    } finally {
+      if (valid()) state.feedInFlight = false;
+    }
+  }
+
+  function openFeedModal(meta) {
+    if (!meta || !meta.sessionId) return;
+    stopFeedPolling();
+    clearDetail();
+    state.selectedNodeId = null;
+    state.selectedDetail = null;
+    state.traceOpen = false;
+    state.addDrawerOpen = false;
+    state.wrappedDrawerOpen = false;
+    state.taskMenuOpen = false;
+    state.feedOpen = true;
+    state.feedSessionId = meta.sessionId;
+    state.feedMeta = meta;
+    const cached = feedCacheBySession.get(meta.sessionId) || null;
+    state.olderItems = [];
+    state.olderBusy = false;
+    state.olderCursor = cached?.data?.nextCursor;
+    state.feedData = cached ? cached.data : null;
+    state.feedSignature = cached ? cached.signature : '';
+    state.feedRevision = cached ? cached.feedRevision : -1;
+    state.feedLoading = !cached;
+    state.feedError = cached?.data.offline ? tr().feedError : '';
+    state.feedFirstScrollPending = true;
+    state.feedExpandedUsers = new Set();
+    state.feedExpandedTools = new Set();
+    render();
+    void refreshFeedModal(false);
+    state.feedPollTimer = setInterval(() => {
+      if (!state.active || !state.feedOpen || state.feedError || document.hidden) return;
+      void refreshFeedModal(false);
+    }, 1500);
+  }
+
+  function closeFeedModal() {
+    if (!state.feedOpen) return;
+    stopFeedPolling();
+    state.olderItems = [];
+    state.feedOpen = false;
+    state.feedSessionId = '';
+    state.feedMeta = null;
+    state.feedData = null;
+    state.feedSignature = '';
+    state.feedRevision = -1;
+    state.feedLoading = false;
+    state.feedError = '';
+    render();
+  }
+
+  function reorderWorkerSlots(sourceId, targetId) {
+    if (!sourceId || !targetId || sourceId === targetId || !state.snapshot?.workers) return;
+    const key = orderSessionKey();
+    const cur = applySavedWorkerOrder(state.snapshot.workers, key).slice();
+    const fromIdx = cur.findIndex((w) => w.id === sourceId);
+    const toIdx = cur.findIndex((w) => w.id === targetId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const [moved] = cur.splice(fromIdx, 1);
+    cur.splice(toIdx, 0, moved);
+    writeSavedOrder(key, cur.map((w) => w.id));
+    state.snapshot = { ...state.snapshot, workers: cur };
+    render();
+  }
+
+  function stopElapsedTicker() {
+    if (state.elapsedTimer) {
+      clearInterval(state.elapsedTimer);
+      state.elapsedTimer = null;
+    }
+  }
+
+  function syncElapsedTicker(tiers) {
+    const hasRunning = Boolean(
+      state.active
+      && (
+        (state.feedOpen && (state.feedData?.phase || state.feedMeta?.phase) === 'running')
+        || (tiers && !tiers.empty && [...tiers.primaryWorkers, ...tiers.reviewWorkers].some((w) => w.phase === 'running'))
+      )
+    );
+    if (!hasRunning) {
+      stopElapsedTicker();
+      return;
+    }
+    if (state.elapsedTimer) return;
+    state.elapsedTimer = setInterval(() => {
+      if (!state.active || document.hidden) return;
+      const els = stageEl.querySelectorAll('.wf-elapsed-live[data-started-at]');
+      if (els.length === 0) {
+        stopElapsedTicker();
+        return;
+      }
+      const txt = tr();
+      els.forEach((el) => {
+        const ts = Number(el.getAttribute('data-started-at') || 0);
+        if (ts > 0) el.textContent = formatElapsedDuration(ts, txt);
+      });
+    }, 1000);
+  }
+
+  // Re-layout & redraw wires seamlessly whenever the sidebar is resized (400px <-> 720px)
+  let resizeObserver = null;
+  if (typeof ResizeObserver !== 'undefined' && stageEl) {
+    resizeObserver = new ResizeObserver((entries) => {
+      const nextW = Math.round(entries[0]?.contentRect?.width || 0);
+      if (nextW > 0 && Math.abs(nextW - state.containerWidth) >= 4) {
+        state.containerWidth = nextW;
+        if (state.active) render();
+      } else if (state.active && currentTiers && !currentTiers.empty) {
+        paintWires(currentTiers);
+      }
+    });
+    resizeObserver.observe(stageEl);
+  }
+
+  async function refreshSnapshot(force = false) {
+    const sid = effectiveSessionId();
+    if (state.inFlight) {
+      state.pendingRefresh = true;
+      if (force) state.pendingForce = true;
+      return;
+    }
+    const reqGen = ++snapshotReqGen;
+    state.inFlight = true;
+    state.pendingRefresh = false;
+    state.pendingForce = false;
+    if (force) setRefreshSpinning(true);
+    if (!state.snapshot) {
+      state.loading = true;
+      render();
+    }
+    try {
+      const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
+      const data = await callTool('flow_snapshot', {
+        sessionId: sid,
+        workingDir: state.workingDir || '',
+        knownRevision: force ? -1 : state.revision,
+        knownForegroundSeq: getForegroundSeq?.() ?? 0,
+        forceRefresh: force,
+        locale: loc,
+      });
+      if (reqGen !== snapshotReqGen || (sid && effectiveSessionId() !== sid)) return;
+      if (data?.foregroundSession && typeof onForegroundSession === 'function') {
+        onForegroundSession(data.foregroundSession);
+      }
+      if (reqGen !== snapshotReqGen) return;
+      if (sid && effectiveSessionId() !== sid) return;
+      if (!sid && data?.sessionId && !state.sessionId) {
+        state.sessionId = data.sessionId;
+      }
+      if (data && data.changed !== false && (data.lead !== undefined || Array.isArray(data.workers))) {
+        const activeSid = effectiveSessionId() || data.sessionId || '';
+        state.snapshot = data;
+        state.revision = typeof data.revision === 'number' ? data.revision : state.revision + 1;
+        if (activeSid) cacheSnapshotFor(activeSid, state.snapshot, state.revision);
+        render();
+      }
+    } catch {
+      if (reqGen === snapshotReqGen && !state.snapshot) { state.loading = false; render(); }
+    } finally {
+      if (reqGen !== snapshotReqGen) return;
+      state.loading = false;
+      state.inFlight = false;
+      if (force) setRefreshSpinning(false);
+      if (state.pendingRefresh && state.active) {
+        const nextForce = state.pendingForce;
+        state.pendingRefresh = false;
+        state.pendingForce = false;
+        void refreshSnapshot(nextForce);
+      }
+    }
+  }
+
+  async function refreshSessions() {
+    const gen = contextGeneration;
+    try {
+      const data = await callTool('flow_sessions', { limit: 40, sessionId: effectiveSessionId() });
+      if (gen === contextGeneration && data && Array.isArray(data.sessions)) {
+        state.sessions = data.sessions;
+        if (typeof data.activeRootSessionId === 'string') {
+          state.activeRootSessionId = data.activeRootSessionId;
+        }
+        renderTaskPopover();
+        updateHeaderIndicators();
+      }
+    } catch {}
+  }
+
+  async function loadTeamOptions() {
+    try {
+      const data = await callTool('flow_team_options', { sessionId: effectiveSessionId() });
+      if (data) {
+        state.teamOptions = data;
+        render();
+      }
+    } catch {}
+  }
+
+  async function loadSelectedWorkerDetail(node) {
+    const gen = detailGeneration;
+    if (!node || !node.sessionId || node.kind === 'lead') return;
+    try {
+      const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
+      const data = await callTool('flow_worker_detail', {
+        sessionId: node.sessionId,
+        workingDir: state.workingDir || '',
+        locale: loc,
+      });
+      if (data && gen === detailGeneration && state.selectedNodeId === node.id) {
+        state.selectedDetail = data;
+        render();
+      }
+    } catch {}
+  }
+
+  let checkingForeground = false;
+  async function checkForegroundWhileBusy() {
+    if (checkingForeground) return;
+    const gen = contextGeneration;
+    checkingForeground = true;
+    try {
+      const data = await callTool('studio_read', { op: 'pollOpenFile', payload: { foregroundOnly: true } });
+      if (gen === contextGeneration && state.active && data?.foregroundSession) onForegroundSession?.(data.foregroundSession);
+    } catch { /* The next visible tick retries. */ }
+    finally { checkingForeground = false; }
+  }
+
+  function startPolling() {
+    stopPolling();
+    state.pollTimer = setInterval(() => {
+      if (!state.active || document.hidden) return;
+      if (state.inFlight) void checkForegroundWhileBusy();
+      else void refreshSnapshot(false);
+    }, 700);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  // Smooth pan & zoom
+  let dragging = false;
+  let sx = 0, sy = 0, ox = 0, oy = 0;
+
+  listen(stageEl, 'pointerdown', (e) => {
+    const shell = e.target.closest('[data-flow-canvas="1"]');
+    if (!shell) return;
+    if (e.target.closest('[draggable="true"], [data-flow-action], [data-flow-stop], .flow-dock, .flow-drawer, .wf-feed-overlay, .flow-empty-card')) return;
+    dragging = true;
+    sx = e.clientX;
+    sy = e.clientY;
+    ox = state.panX;
+    oy = state.panY;
+    shell.classList.add('dragging');
+  });
+
+  listen(window, 'pointermove', (e) => {
+    if (!dragging) return;
+    state.panX = ox + (e.clientX - sx);
+    state.panY = oy + (e.clientY - sy);
+    applyWorldTransform();
+  });
+
+  listen(window, 'pointerup', () => {
+    if (!dragging) return;
+    dragging = false;
+    const shell = stageEl.querySelector('[data-flow-canvas="1"]');
+    if (shell) shell.classList.remove('dragging');
+  });
+
+  listen(stageEl, 'wheel', (e) => {
+    if (!state.active || !e.target.closest('[data-flow-canvas="1"]')) return;
+    if (e.target.closest('.flow-drawer, .wf-feed-modal')) return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 0.08 : -0.08;
+    state.scale = Math.max(0.68, Math.min(1.45, Number((state.scale + step).toFixed(2))));
+    applyWorldTransform();
+  }, { passive: false });
+
+  listen(stageEl, 'input', (e) => {
+    const f = e.target.getAttribute('data-flow-field');
+    if (f === 'role') state.draftRole = e.target.value;
+    if (f === 'prompt') state.draftPrompt = e.target.value;
+  });
+
+  // Slot-only drag & drop reordering when order lock is unlocked (strictly preserves orthogonal grid)
+  listen(stageEl, 'dragstart', (e) => {
+    if (state.orderLocked) return;
+    const card = e.target.closest('[data-flow-card="1"][data-node-id]');
+    if (!card) return;
+    dragSourceId = card.getAttribute('data-node-id') || null;
+    if (!dragSourceId) return;
+    card.classList.add('is-dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      try { e.dataTransfer.setData('text/plain', dragSourceId); } catch {}
+    }
+  });
+
+  listen(stageEl, 'dragover', (e) => {
+    if (state.orderLocked || !dragSourceId) return;
+    const targetCard = e.target.closest('[data-flow-card="1"][data-node-id]');
+    if (!targetCard) return;
+    const tid = targetCard.getAttribute('data-node-id');
+    if (!tid || tid === dragSourceId) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    stageEl.querySelectorAll('.wf-card.is-drop-target').forEach((el) => {
+      if (el !== targetCard) el.classList.remove('is-drop-target');
+    });
+    targetCard.classList.add('is-drop-target');
+  });
+
+  listen(stageEl, 'dragleave', (e) => {
+    const targetCard = e.target.closest('[data-flow-card="1"][data-node-id]');
+    if (targetCard && !targetCard.contains(e.relatedTarget)) {
+      targetCard.classList.remove('is-drop-target');
+    }
+  });
+
+  listen(stageEl, 'drop', (e) => {
+    if (state.orderLocked) return;
+    const targetCard = e.target.closest('[data-flow-card="1"][data-node-id]');
+    const srcId = dragSourceId || e.dataTransfer?.getData('text/plain') || '';
+    const tid = targetCard?.getAttribute('data-node-id') || '';
+    stageEl.querySelectorAll('.wf-card.is-drop-target, .wf-card.is-dragging').forEach((el) => {
+      el.classList.remove('is-drop-target', 'is-dragging');
+    });
+    dragSourceId = null;
+    if (!targetCard || !srcId || !tid || srcId === tid) return;
+    e.preventDefault();
+    e.stopPropagation();
+    reorderWorkerSlots(srcId, tid);
+  });
+
+  listen(stageEl, 'dragend', () => {
+    dragSourceId = null;
+    stageEl.querySelectorAll('.wf-card.is-drop-target, .wf-card.is-dragging').forEach((el) => {
+      el.classList.remove('is-drop-target', 'is-dragging');
+    });
+  });
+
+  let lastNodeClick = { id: '', ts: 0 };
+
+  function findNodeMetaById(nid) {
+    const all = [state.snapshot?.lead, ...(state.snapshot?.workers || [])].filter(Boolean);
+    return all.find((n) => n.id === nid) || null;
+  }
+
+  async function handleAction(el) {
+    const act = el.getAttribute('data-flow-action');
+    const txt = tr();
+    if (act !== 'select-node') {
+      lastNodeClick = { id: '', ts: 0 };
+    }
+
+    if (act === 'close-feed' || act === 'close-feed-backdrop') {
+      closeFeedModal();
+      return;
+    }
+
+    if (act === 'older-feed') {
+      await loadEarlierMessages();
+      return;
+    }
+
+    if (act === 'retry-feed') {
+      state.feedError = '';
+      state.feedLoading = true;
+      render();
+      void refreshFeedModal(true);
+      return;
+    }
+
+    if (act === 'toggle-feed-user') {
+      const iid = el.getAttribute('data-item-id') || '';
+      if (iid) {
+        if (state.feedExpandedUsers.has(iid)) state.feedExpandedUsers.delete(iid);
+        else state.feedExpandedUsers.add(iid);
+        render();
+      }
+      return;
+    }
+
+    if (act === 'toggle-feed-tools') {
+      const iid = el.getAttribute('data-item-id') || '';
+      if (iid) {
+        if (state.feedExpandedTools.has(iid)) state.feedExpandedTools.delete(iid);
+        else state.feedExpandedTools.add(iid);
+        render();
+      }
+      return;
+    }
+
+    if (act === 'feed-open-doc') {
+      const docPath = el.getAttribute('data-doc-path') || '';
+      closeFeedModal();
+      if (docPath && typeof onOpenDoc === 'function') onOpenDoc(docPath);
+      return;
+    }
+
+    if (act === 'select-node') {
+      if (!state.orderLocked) return;
+      const nid = el.getAttribute('data-node-id');
+      const feedSid = el.getAttribute('data-feed-session') || '';
+      const now = Date.now();
+      if (nid && feedSid && lastNodeClick.id === nid && (now - lastNodeClick.ts) <= 360) {
+        lastNodeClick = { id: '', ts: 0 };
+        const found = findNodeMetaById(nid);
+        openFeedModal({
+          sessionId: feedSid,
+          role: found?.role || txt.currentTask,
+          kind: found?.kind || 'worker',
+          phase: found?.phase || 'idle',
+          roundCount: Math.max(1, Number(found?.roundCount || found?.dispatchCount || 1)),
+          modelDisplay: found?.modelDisplay || null,
+          startedAt: found?.startedAt || found?.lastActivityAt || 0,
+          sessionUrl: found?.sessionUrl || el.getAttribute('data-session-url') || '',
+          relatedDocPath: found?.relatedDocPath || null,
+        });
+        return;
+      }
+      lastNodeClick = { id: nid || '', ts: now };
+      state.selectedNodeId = state.selectedNodeId === nid ? null : nid;
+      state.addDrawerOpen = false;
+      state.wrappedDrawerOpen = false;
+      state.traceOpen = false;
+      state.selectedDetail = null;
+      render();
+      if (state.selectedNodeId) {
+        const found = findNodeMetaById(state.selectedNodeId);
+        if (found) {
+          clearDetail();
+          detailTimer = setTimeout(() => {
+            if (state.selectedNodeId === found.id) void loadSelectedWorkerDetail(found);
+          }, 365);
+        }
+      }
+      return;
+    }
+
+    if (act === 'close-drawer') {
+      state.selectedNodeId = null;
+      state.addDrawerOpen = false;
+      state.wrappedDrawerOpen = false;
+      state.traceOpen = false;
+      render();
+      return;
+    }
+
+    if (act === 'open-wrapped') {
+      state.wrappedDrawerOpen = !state.wrappedDrawerOpen;
+      state.selectedNodeId = null;
+      state.addDrawerOpen = false;
+      state.traceOpen = false;
+      render();
+      return;
+    }
+
+    if (act === 'toggle-trace') {
+      state.traceOpen = !state.traceOpen;
+      render();
+      return;
+    }
+
+    if (act === 'fit-view') {
+      state.panX = 0;
+      state.panY = 0;
+      state.scale = 1;
+      applyWorldTransform();
+      onToast(txt.centeredToast);
+      return;
+    }
+
+    if (act === 'open-add') {
+      state.addDrawerOpen = true;
+      state.selectedNodeId = null;
+      state.wrappedDrawerOpen = false;
+      render();
+      if (!state.teamOptions) void loadTeamOptions();
+      return;
+    }
+
+    if (act === 'open-task-pop') {
+      state.taskMenuOpen = true;
+      renderTaskPopover();
+      void refreshSessions();
+      return;
+    }
+
+    if (act === 'add-tab-single') {
+      state.addTab = 'single';
+      render();
+      return;
+    }
+
+    if (act === 'add-tab-template') {
+      state.addTab = 'template';
+      render();
+      return;
+    }
+
+    if (act === 'pick-quick-role') {
+      state.draftRole = el.getAttribute('data-role') || '';
+      state.draftPrompt = el.getAttribute('data-prompt') || '';
+      render();
+      return;
+    }
+
+    if (act === 'pick-model') {
+      try {
+        const res = await callTool('flow_pick_model', { initial: state.draftModelRoute || undefined });
+        if (res?.ok) {
+          state.draftModelRoute = res.cleared ? null : (res.route || null);
+          render();
+        }
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    if (act === 'save-personal-role') {
+      const role = state.draftRole.trim();
+      if (!role) return;
+      try {
+        const res = await callTool('flow_save_presets', {
+          saveRole: {
+            id: `role-${Date.now()}`,
+            role,
+            prompt: state.draftPrompt.trim(),
+            modelRoute: state.draftModelRoute || null,
+          },
+        });
+        if (res?.personalRoles && state.teamOptions) {
+          state.teamOptions.personalRoles = res.personalRoles;
+        }
+        onToast(txt.roleSavedToast);
+        render();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    if (act === 'submit-single') {
+      const role = state.draftRole.trim();
+      if (!role || state.submitting) return;
+      state.submitting = true;
+      render();
+      try {
+        await callTool('flow_launch_team', {
+          requestKey: `studio-add-${Date.now()}`,
+          sourceSessionId: effectiveSessionId(),
+          presetName: role,
+          roles: [{
+            role,
+            prompt: state.draftPrompt.trim(),
+            modelRoute: state.draftModelRoute || null,
+          }],
+        });
+        state.addDrawerOpen = false;
+        state.draftRole = '';
+        state.draftPrompt = '';
+        state.draftModelRoute = null;
+        onToast(txt.launchedToast);
+        void refreshSnapshot(true);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        state.submitting = false;
+        render();
+      }
+      return;
+    }
+
+    if (act === 'launch-preset' || act === 'quick-launch-preset') {
+      const pid = el.getAttribute('data-preset-id');
+      const isEnLoc = String(typeof getLocale === 'function' ? getLocale() : 'zh-CN').toLowerCase().startsWith('en');
+      const fallbackCards = isEnLoc ? QUICK_LAUNCH_CARDS.en : QUICK_LAUNCH_CARDS['zh-CN'];
+      const preset = (state.teamOptions?.presets || []).find((p) => p.id === pid)
+        || fallbackCards.find((p) => p.id === pid);
+      if (!preset || state.submitting) return;
+      state.submitting = true;
+      render();
+      try {
+        await callTool('flow_launch_team', {
+          requestKey: `studio-tpl-${Date.now()}`,
+          sourceSessionId: effectiveSessionId(),
+          presetName: preset.name,
+          roles: preset.roles || [],
+        });
+        state.addDrawerOpen = false;
+        onToast(txt.launchedToast);
+        void refreshSnapshot(true);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        state.submitting = false;
+        render();
+      }
+      return;
+    }
+
+    if (act === 'jump-session') {
+      if (jumping) return;
+      const url = el.getAttribute('data-url') || '';
+      const link = /^cindy:\/\/session\/([a-z0-9_-]{1,128})(?:\?([^#]*))?$/i.exec(url);
+      const device = new URLSearchParams(link?.[2]).get('device') || '';
+      const raw = el.getAttribute('data-target-session') || link?.[1] || '';
+      if (!raw) { onToast(txt.noSessionUrl); return; }
+      const sid = device && !raw.includes('::') ? device + '::' + raw : raw;
+      const upstream = state.snapshot?.upstreamSession;
+      const target = [state.snapshot?.lead, ...(state.snapshot?.workers || []), ...(state.snapshot?.wrappedWorkers || []), state.feedMeta]
+        .find(w => w?.sessionId === raw || w?.sessionId === sid) ||
+        { kind: 'lead', role: upstream?.title || txt.currentTask };
+      const meta = { ...target, sessionId: sid, sessionUrl: url };
+      const showFeed = archived => {
+        if (archived) meta.archived = true;
+        if (!state.feedOpen || state.feedSessionId !== sid) openFeedModal(meta);
+        else if (archived) { state.feedMeta = meta; render(); }
+      };
+      if (workerHere(meta)) { showFeed(false); return; }
+      const context = contextGeneration;
+      const feed = feedGeneration;
+      const node = state.selectedNodeId;
+      const wrapped = state.wrappedDrawerOpen;
+      const current = () => context === contextGeneration && feed === feedGeneration &&
+        node === state.selectedNodeId && wrapped === state.wrappedDrawerOpen;
+      jumping = true;
+      el.disabled = true;
+      el.setAttribute('aria-busy', 'true');
+      try {
+        const res = await callTool('flow_open_session', {
+          sessionId: sid, sessionUrl: url, kind: meta.kind || 'ticket', archived: !!meta.archived,
+          leadSessionId: leadSessionId(), locale: getLocale?.() || 'zh-CN',
+        });
+        if (!current()) return;
+        if (res?.opened === true) {
+          clearDetail();
+          state.selectedNodeId = null;
+          state.wrappedDrawerOpen = false;
+          if (state.feedOpen) closeFeedModal();
+          else render();
+          onToast(res.message || txt.opened);
+        } else if (res?.fallback === 'openLink') {
+          const receipt = await openLink(res.sessionUrl || url);
+          if (!current()) return;
+          if (receipt?.isError) throw Error();
+          // Old SDK only acknowledges the link request. Keep the conversation accessible.
+          showFeed(false);
+          onToast(txt.linkSent);
+        } else {
+          showFeed(res?.reason === 'archived');
+          onToast(res?.message || txt.jumpFailed);
+        }
+      } catch {
+        if (current()) {
+          showFeed(false);
+          onToast(txt.jumpFailed);
+        }
+      } finally {
+        jumping = false;
+        el.disabled = false;
+        el.removeAttribute('aria-busy');
+      }
+      return;
+    }
+
+    if (act === 'open-doc') {
+      const docPath = el.getAttribute('data-doc-path') || '';
+      if (docPath && typeof onOpenDoc === 'function') {
+        onOpenDoc(docPath);
+      }
+    }
+  }
+
+  listen(stageEl, 'dblclick', (e) => {
+    if (!state.orderLocked) return;
+    // Ignore double-clicks on direct document buttons or action buttons so they never trigger modal
+    if (e.target.closest('.wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
+    const targetEl = e.target.closest('[data-feed-session]');
+    if (!targetEl) return;
+    const feedSid = targetEl.getAttribute('data-feed-session') || '';
+    if (!feedSid) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const nid = targetEl.getAttribute('data-node-id') || '';
+    const found = nid ? findNodeMetaById(nid) : null;
+    const wrappedHit = !found
+      ? (state.snapshot?.wrappedWorkers || []).find((w) => w.sessionId === feedSid)
+      : null;
+    const src = found || wrappedHit || {};
+    openFeedModal({
+      sessionId: feedSid,
+      role: src.role || targetEl.getAttribute('data-feed-role') || tr().currentTask,
+      kind: src.kind || targetEl.getAttribute('data-feed-kind') || 'ticket',
+      phase: src.phase || 'done',
+      roundCount: Math.max(1, Number(src.roundCount || src.dispatchCount || 1)),
+      modelDisplay: src.modelDisplay || null,
+      startedAt: src.startedAt || src.lastActivityAt || 0,
+      sessionUrl: src.sessionUrl || targetEl.getAttribute('data-session-url') || '',
+      relatedDocPath: src.relatedDocPath || null,
+    });
+  });
+
+  listen(stageEl, 'click', (e) => {
+    const actEl = e.target.closest('[data-flow-action]');
+    if (actEl && actEl.getAttribute('data-flow-action') === 'close-feed-backdrop' && e.target !== actEl) {
+      return;
+    }
+    if (!actEl) {
+      if (state.taskMenuOpen) {
+        state.taskMenuOpen = false;
+        renderTaskPopover();
+      } else if (!e.target.closest('.flow-drawer, .flow-dock, .flow-empty-card')) {
+        if (state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen) {
+          state.selectedNodeId = null;
+          state.addDrawerOpen = false;
+          state.wrappedDrawerOpen = false;
+          state.traceOpen = false;
+          render();
+        }
+      }
+      return;
+    }
+    e.stopPropagation();
+    void handleAction(actEl);
+  });
+
+  if (lockBtnEl) {
+    listen(lockBtnEl, 'click', (e) => {
+      e.stopPropagation();
+      state.orderLocked = !state.orderLocked;
+      if (!state.orderLocked) {
+        state.selectedNodeId = null;
+        state.addDrawerOpen = false;
+        state.wrappedDrawerOpen = false;
+        closeFeedModal();
+      }
+      syncLockButtonUi();
+      render();
+      const txt = tr();
+      onToast(state.orderLocked ? txt.orderLockedToast : txt.orderUnlockedToast);
+    });
+  }
+
+  if (taskBtnEl) {
+    listen(taskBtnEl, 'click', (e) => {
+      e.stopPropagation();
+      state.taskMenuOpen = !state.taskMenuOpen;
+      renderTaskPopover();
+      if (state.taskMenuOpen) void refreshSessions();
+    });
+  }
+
+  if (taskPopEl) {
+    listen(taskPopEl, 'click', (e) => {
+      const pick = e.target.closest('[data-flow-action="pick-session"]');
+      if (!pick) return;
+      e.stopPropagation();
+      const nextSid = pick.getAttribute('data-session-id') || '';
+      const nextDir = pick.getAttribute('data-working-dir') || '';
+      state.selectedSessionId = nextSid;
+      state.workingDir = nextDir;
+      state.taskMenuOpen = false;
+      state.selectedNodeId = null;
+      state.wrappedDrawerOpen = false;
+      state.addDrawerOpen = false;
+      state.panX = 0;
+      state.panY = 0;
+      state.scale = 1;
+      invalidateContext();
+      const hadCache = restoreCachedSnapshot(nextSid);
+      render();
+      void refreshSnapshot(!hadCache);
+    });
+  }
+
+  listen(document, 'click', (e) => {
+    if (state.taskMenuOpen && !e.target.closest('#flow-task-btn, #flow-task-popover')) {
+      state.taskMenuOpen = false;
+      renderTaskPopover();
+    }
+  });
+
+  function onGlobalKeydown(e) {
+    if (!state.active || e.key !== 'Escape') return;
+    lastNodeClick = { id: '', ts: 0 };
+    if (state.feedOpen) {
+      e.preventDefault();
+      closeFeedModal();
+      return;
+    }
+    if (state.taskMenuOpen) {
+      e.preventDefault();
+      state.taskMenuOpen = false;
+      renderTaskPopover();
+      return;
+    }
+    if (state.wrappedDrawerOpen) {
+      e.preventDefault();
+      state.wrappedDrawerOpen = false;
+      render();
+      return;
+    }
+    if (state.addDrawerOpen) {
+      e.preventDefault();
+      state.addDrawerOpen = false;
+      render();
+      return;
+    }
+    if (state.selectedNodeId) {
+      e.preventDefault();
+      state.selectedNodeId = null;
+      state.traceOpen = false;
+      render();
+    }
+  }
+  listen(document, 'keydown', onGlobalKeydown);
+
+  function onVisibilityOrFocus() {
+    if (!state.active || document.hidden) return;
+    void refreshSnapshot(false);
+  }
+  listen(document, 'visibilitychange', onVisibilityOrFocus);
+  listen(window, 'focus', onVisibilityOrFocus);
+
+  return {
+    setActive(isActive) {
+      state.active = Boolean(isActive);
+      stageEl.hidden = !state.active;
+      if (!state.active) {
+        state.taskMenuOpen = false;
+        renderTaskPopover();
+        stopPolling();
+        invalidateContext();
+        stopElapsedTicker();
+        return;
+      }
+      render();
+      void refreshSnapshot(false);
+      startPolling();
+    },
+    setContext(sessionId, workingDir) {
+      const nextSid = typeof sessionId === 'string' ? sessionId.trim() : '';
+      const nextDir = typeof workingDir === 'string' ? workingDir.trim() : '';
+      const changed = nextSid && nextSid !== state.sessionId;
+      state.sessionId = nextSid;
+      if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
+      if (changed) {
+        state.selectedSessionId = '';
+        state.activeRootSessionId = '';
+        state.taskMenuOpen = false;
+        renderTaskPopover();
+        state.selectedNodeId = null;
+        state.selectedDetail = null;
+        state.addDrawerOpen = false;
+        state.wrappedDrawerOpen = false;
+        state.panX = 0;
+        state.panY = 0;
+        state.scale = 1;
+        invalidateContext();
+        const hadCache = restoreCachedSnapshot(nextSid);
+        if (state.active) {
+          render();
+          void refreshSnapshot(!hadCache);
+        }
+      }
+      updateHeaderIndicators();
+    },
+    followForegroundSession(sessionId, workingDir = '') {
+      const nextSid = typeof sessionId === 'string' ? sessionId.trim() : '';
+      const nextDir = typeof workingDir === 'string' ? workingDir.trim() : '';
+      if (!nextSid) return;
+      const hadOverride = Boolean(state.selectedSessionId);
+      const changed = nextSid !== state.sessionId || hadOverride;
+      state.sessionId = nextSid;
+      state.selectedSessionId = '';
+      state.activeRootSessionId = '';
+      if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
+      if (changed) {
+        state.selectedNodeId = null;
+        state.selectedDetail = null;
+        state.addDrawerOpen = false;
+        state.wrappedDrawerOpen = false;
+        state.taskMenuOpen = false;
+        renderTaskPopover();
+        state.panX = 0;
+        state.panY = 0;
+        state.scale = 1;
+        invalidateContext();
+        const hadCache = restoreCachedSnapshot(nextSid);
+        if (state.active) {
+          render();
+          void refreshSnapshot(!hadCache);
+        }
+      }
+      updateHeaderIndicators();
+    },
+    refresh(force = true) {
+      return refreshSnapshot(force);
+    },
+    injectSnapshotForTest(snapshot, opts = {}) {
+      state.snapshot = snapshot;
+      state.revision = snapshot?.revision ?? 1;
+      state.loading = false;
+      if (opts.selectedNodeId !== undefined) state.selectedNodeId = opts.selectedNodeId;
+      if (opts.wrappedDrawerOpen !== undefined) state.wrappedDrawerOpen = Boolean(opts.wrappedDrawerOpen);
+      if (opts.taskMenuOpen !== undefined) state.taskMenuOpen = Boolean(opts.taskMenuOpen);
+      if (opts.activeRootSessionId !== undefined) state.activeRootSessionId = opts.activeRootSessionId;
+      if (opts.sessions) state.sessions = opts.sessions;
+      render();
+    },
+    dispose() {
+      state.active = false;
+      listeners.abort();
+      invalidateContext();
+      stopPolling();
+      stopFeedPolling();
+      stopElapsedTicker();
+      document.removeEventListener('keydown', onGlobalKeydown);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      if (resizeObserver) resizeObserver.disconnect();
+    },
+  };
+}
