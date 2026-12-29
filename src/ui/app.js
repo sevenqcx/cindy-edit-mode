@@ -23,7 +23,7 @@ import {
   renderTxtReadView,
 } from './richFormatViews.js';
 
-const app = new App({ name: '编辑模式', version: '3.9.3' }, {}, { autoResize: false });
+const app = new App({ name: '协同编辑台', version: '3.9.4' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -4798,7 +4798,7 @@ function pickDefaultDoc(docs) {
   return org.current[0]?.primary || org.archived[0]?.primary || pool[0] || null;
 }
 
-// Drag & Drop latest documents directly into Edit Mode
+// Drag & Drop latest documents directly into 协同编辑台
 function arrayBufferToBase64(buf) {
   const bytes = new Uint8Array(buf);
   let binary = '';
@@ -4968,7 +4968,7 @@ async function loadDocuments(preferredPath = null, preserveMode = null) {
   const gen = ++loadGeneration;
   if (!state.workingDir) {
     clearActiveDocumentState();
-    renderEmpty('未找到工作目录', '请在已绑定本地目录的 Cindy 任务中打开编辑模式。');
+    renderEmpty('未找到工作目录', '请在已绑定本地目录的 Cindy 任务中打开协同编辑台。');
     return;
   }
   state.isRestoring = true;
@@ -5128,7 +5128,7 @@ async function ensureWorkspace() {
       }
     } else {
       clearActiveDocumentState();
-      renderEmpty('未检测到本地工作目录', '请在绑定了本地项目目录的任务中打开编辑模式。');
+      renderEmpty('未检测到本地工作目录', '请在绑定了本地项目目录的任务中打开协同编辑台。');
     }
   } catch (err) {
     if (gen !== loadGeneration) return;
@@ -5260,7 +5260,7 @@ function syncHostContext() {
         resetSessionState();
         state.sessionId = null;
         state.workingDir = null;
-        renderEmpty('当前对话暂无文档', '请在已绑定本地目录的 Cindy 对话中打开编辑模式。');
+        renderEmpty('当前对话暂无文档', '请在已绑定本地目录的 Cindy 对话中打开协同编辑台。');
       }, 1100);
     }
     return;
@@ -5517,7 +5517,7 @@ async function boot() {
   } catch (err) {
     if (state.studioTab === 'doc') {
       clearActiveDocumentState();
-      renderEmpty('连接未完成', err instanceof Error ? err.message : '请重新打开编辑模式');
+      renderEmpty('连接未完成', err instanceof Error ? err.message : '请重新打开协同编辑台');
     }
   }
 }

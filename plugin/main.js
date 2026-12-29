@@ -3740,7 +3740,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           initialPath: initialPath || null,
           initialTab: initialPath ? "doc" : args.tab === "doc" || args.tab === "files" ? "doc" : "flow"
         };
-        const label = payload.initialPath ? `Sidecar Studio opened for ${payload.initialPath}.` : "Sidecar Studio opened.";
+        const label = payload.initialPath ? `\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\uFF1A${payload.initialPath}` : "\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\u3002";
         await replyOk(callId, { opened: true, initialPath: payload.initialPath, initialTab: payload.initialTab }, label, {
           _meta: { studioInit: payload }
         });

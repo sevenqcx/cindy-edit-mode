@@ -2,13 +2,13 @@
   "schemaVersion": 3,
   "minCindyVersion": "0.1.168",
   "id": "sidecar-studio",
-  "name": "Edit Mode",
-  "description": "Unified right-sidebar studio combining a vertical live workflow pipeline canvas (with flowing pipes, rework loops, and in-panel team launch) with multi-format document editing for Word (.docx), Markdown (.md), TXT/SRT subtitles, HTML previews, and read-only PDF review.",
-  "whenToUse": "Open Edit Mode in the right sidebar to monitor live multi-agent workflow stages or read, format, edit Word, Markdown, TXT, SRT subtitles, HTML pages, review PDFs with text selection, apply silent surgical AI edits, or batch-stash revisions.",
-  "version": "3.9.3",
+  "name": "协同编辑台",
+  "description": "全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
+  "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
+  "version": "3.9.4",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "本次从 v2.8.0 升级至 v3.9.3，将右侧边栏升级为「工作流 + 文档」全局常驻工作台：\n1. 新增右侧全局常驻工作台：单入口合体「工作流」与「文档」，切换任务或伙伴对话时自动跟随同步，不关闭面板。\n2. 新增竖向实时多智能体工作流画布：支持流光管道与返修回环展示、按状态分组、全状态常显「第 N 轮」、解锁拖拽换序、已收尾记录抽屉，以及画布内添加成员与一键套用团队模板。\n3. 支持双击任意节点原地弹出实时对话进展窗并加载更早对话，无需跳离主会话；保留单击详情抽屉与关联文档直达。\n4. 接入桌面端原生直达会话能力，已归档或常驻协同成员自动在弹窗内兜底查看，并准确识别子工单的上级主控方向（无下游派单的工单自动归入所属主会话并标出当前位置）。\n5. 升级「瓷白翡翠」品牌图标；并在划词 AI 局部改稿与暂存批量改稿发送前新增明确的发送范围告知，将「附带近期对话上下文」设为默认关闭的独立可选开关。\n升级提示：从 v2.8.0 升级至本版本时，Cindy 会请求一次权限确认，用于开启工作流状态监听、任务协作与查看/打开关联任务。",
+  "releaseNotes": "正式更名为「协同编辑台」，同步更新市场展示名称、右侧栏标题、说明文档与界面提示文案；原有插件配置、数据与快捷入口无缝延续。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -45,7 +45,7 @@
   "tools": [
     {
       "name": "open_studio",
-      "description": "Open Edit Mode for a Word (.docx), Markdown (.md), TXT (.txt), SRT (.srt), HTML (.html/.htm), or PDF (.pdf) document in the workspace.",
+      "description": "打开右侧边栏协同编辑台，可选直接定位并打开当前工作区内的 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）、HTML（.html/.htm）或 PDF（.pdf）文档。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -318,7 +318,7 @@
       "views": [
         {
           "id": "studio",
-          "title": "工作台",
+          "title": "协同编辑台",
           "resourceUri": "ui://sidecar-studio/v1",
           "scope": "global"
         }
@@ -326,7 +326,7 @@
       "contributions": [
         {
           "id": "titlebar-editor",
-          "title": "工作流与文档",
+          "title": "协同编辑台",
           "position": "window.titlebar",
           "view": "studio",
           "icon": "workflow",
@@ -336,7 +336,7 @@
       "commands": [
         {
           "id": "open-studio",
-          "title": "打开工作流与文档",
+          "title": "打开协同编辑台",
           "view": "studio",
           "shortcut": "Mod+Alt+Shift+E"
         }

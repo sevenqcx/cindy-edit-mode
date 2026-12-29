@@ -595,8 +595,8 @@ cindy.onHostMessage(async (msg) => {
         initialTab: initialPath ? 'doc' : (args.tab === 'doc' || args.tab === 'files' ? 'doc' : 'flow'),
       };
       const label = payload.initialPath
-        ? `Sidecar Studio opened for ${payload.initialPath}.`
-        : 'Sidecar Studio opened.';
+        ? `已打开协同编辑台：${payload.initialPath}`
+        : '已打开协同编辑台。';
       await replyOk(callId, { opened: true, initialPath: payload.initialPath, initialTab: payload.initialTab }, label, {
         _meta: { studioInit: payload },
       });
@@ -1501,7 +1501,7 @@ async function handleFileOpenerEvent(msg) {
     return;
   }
 
-  // Never log or send targetPath over network; validate locally and hand off to Edit Mode only.
+  // Never log or send targetPath over network; validate locally and hand off to 协同编辑台 only.
   try {
     await hydrateSessionStoreFromKv();
     const checkTimeout = Math.max(1500, Math.min(4000, deadline - Date.now() - 1200));
@@ -1515,7 +1515,7 @@ async function handleFileOpenerEvent(msg) {
       return;
     }
 
-    // Authorize target file for active sessions so Edit Mode can open it immediately.
+    // Authorize target file for active sessions so 协同编辑台 can open it immediately.
     const scopes = new Set();
     if (lastActiveUiScopeKey) scopes.add(lastActiveUiScopeKey);
     for (const sid of activeConsumerSessions) {
@@ -1527,7 +1527,7 @@ async function handleFileOpenerEvent(msg) {
       getOrCreateSet(autoFilesByScope, sk).add(checked.path);
     }
 
-    // Only claim ok:true when an active Edit Mode sidebar view actually accepts and opens the file
+    // Only claim ok:true when an active 协同编辑台 sidebar view actually accepts and opens the file
     // before the deadline; otherwise reply ok:false promptly so Cindy falls back to the OS default app.
     if (!hasActiveUiClient()) {
       await sendResult(false);

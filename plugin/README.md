@@ -1,6 +1,6 @@
-# Edit Mode
+# 协同编辑台
 
-A persistent global right-sidebar studio for Cindy combining a **live multi-agent workflow canvas** with a **minimalist editorial multi-format document editor**—supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), HTML reports (`.html`/`.htm`), and read-only PDF review (`.pdf`) without leaving your conversation.
+**协同编辑台** (formerly 「编辑模式」) is a persistent global right-sidebar studio for Cindy combining a **live multi-agent workflow canvas** with a **minimalist editorial multi-format document editor**—supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), HTML reports (`.html`/`.htm`), and read-only PDF review (`.pdf`) without leaving your conversation.
 
 ## Key Features
 
@@ -26,18 +26,18 @@ A persistent global right-sidebar studio for Cindy combining a **live multi-agen
 
 ## How to Use
 
-1. Click the Edit Mode icon in Cindy's top-right titlebar or press `Cmd/Ctrl + Alt + Shift + E` (Edit Mode also registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.html` or `.pdf`).
+1. Click the 协同编辑台 icon in Cindy's top-right titlebar or press `Cmd/Ctrl + Alt + Shift + E` (it also registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.html` or `.pdf`).
 2. Toggle between **Workflow** and **Document** at the top:
    - In **Workflow**, **click** a node for its summary and linked doc, **double-click** for the live progress modal and earlier history, or toggle the lock button next to Refresh to reorder cards.
    - In **Document**, double-click any paragraph for local manual editing, or highlight text to review the pre-send notice, optionally check "Include recent chat context", and trigger an AI rewrite.
 
 ## Permissions & Data Handling
 
-- **Local Operation & No Plugin Backend**: Routine document viewing, manual editing, local disk sync, and workflow canvas rendering run locally. Edit Mode operates no developer-hosted or independent third-party servers and never silently uploads files in the background.
+- **Local Operation & No Plugin Backend**: Routine document viewing, manual editing, local disk sync, and workflow canvas rendering run locally. 协同编辑台 operates no developer-hosted or independent third-party servers and never silently uploads files in the background.
 - **What `studio_ai_edit` (in `main.js`) Sends & Who Receives It**:
   - Only when you explicitly trigger an inline AI rewrite or batch-stash AI rewrite does `studio_ai_edit` send your **selected text, nearby surrounding context, and revision instruction** to **Cindy's built-in fast text channel (`cindy.text.oneshot`)**.
   - **Recipient & Remote Models**: Requests are received by the **Cindy host and routed to the text model service configured on your Cindy account**, which may use a remote cloud model provider.
   - **Optional Recent Chat Context (Default OFF)**: Recent messages from the active conversation are included **only** when you explicitly check/enable **"Include recent chat context"** (`includeSessionContext`). When unchecked (the default), chat history is not sent.
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send notice and an independent opt-in checkbox for recent chat context directly above the submit button; nothing is sent until you explicitly submit.
-  - Installing or upgrading from v2.8.0 to v3.9.3 prompts explicit Cindy host permission confirmation for workflow observation, task collaboration, viewing/opening related tasks, and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.
+  - Installing or upgrading from v2.8.0 to v3.9.4 prompts explicit Cindy host permission confirmation for workflow observation, task collaboration, viewing/opening related tasks, and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.

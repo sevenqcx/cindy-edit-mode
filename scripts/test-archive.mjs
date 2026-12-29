@@ -639,7 +639,14 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.9.3');
+  assert.equal(manifest.version, '3.9.4');
+  assert.equal(manifest.name, '协同编辑台');
+  assert.equal(manifest.id, 'sidecar-studio');
+  assert.equal(manifest.command, 'edit');
+  const zhLocale = JSON.parse(fs.readFileSync(new URL('../plugin/locales/zh-CN.json', import.meta.url), 'utf8'));
+  const enLocale = JSON.parse(fs.readFileSync(new URL('../plugin/locales/en.json', import.meta.url), 'utf8'));
+  assert.equal(zhLocale.name, '协同编辑台');
+  assert.equal(enLocale.name, '协同编辑台');
   assert.deepEqual(manifest.fileOpener?.extensions, ['.docx', '.md', '.txt', '.srt']);
   assert.equal(manifest.mcpApps?.ui?.resources?.[0]?.assetRoot, 'ui');
 
@@ -716,7 +723,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
     return undefined;
   };
 
-  // Case A: no active Edit Mode UI open -> promptly replies ok:false for OS fallback
+  // Case A: no active 协同编辑台 UI open -> promptly replies ok:false for OS fallback
   for (const fn of listeners) {
     fn({
       type: 'event',
@@ -729,7 +736,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   const rNoUi = await waitForSent((m) => m.type === 'file-open-result' && m.requestId === 'req-no-ui');
   assert.deepEqual(JSON.parse(JSON.stringify(rNoUi)), { type: 'file-open-result', requestId: 'req-no-ui', ok: false });
 
-  // Case B: active Edit Mode UI running -> registers file, UI polls/consumes, replies ok:true before deadline
+  // Case B: active 协同编辑台 UI running -> registers file, UI polls/consumes, replies ok:true before deadline
   for (const fn of listeners) {
     await fn({
       type: 'tool-call',
