@@ -502,12 +502,12 @@ function isRealHumanUserMessage(msg) {
 
 function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = {}) {
   if (!node || node.kind === 'lead') return false;
-  // Iron Rule 0: a newer dispatch has been sent without a newer report back -> NEVER wrapped up
-  if (Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)) {
+  // Iron Rule 0: a newer dispatch has been sent without a newer report back -> NEVER wrapped up (unless already archived)
+  if (!node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)) {
     return false;
   }
   // Rule 1: actively running, queued, waiting, errored, blocked, needs_fix, pending interactions, or currently viewed -> NEVER wrapped up
-  if (node.phase === 'running' || Number(node.queuedCount || 0) > 0) return false;
+  if (node.phase === 'running' || (!node.archived && Number(node.queuedCount || 0) > 0)) return false;
   if (Array.isArray(node.pendingInteractions) && node.pendingInteractions.length > 0) return false;
   if (
     node.phase === 'waiting'
@@ -528,7 +528,7 @@ function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = 
 
   // Rule 3: Independent tickets & unarchived non-canonical-companion sessions (e.g. follow-up send_to_session to an active ticket/clone)
   const isIndependentSession = node.kind === 'ticket'
-    || (node.kind === 'session' && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion);
+    || (node.kind === 'session' && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion);
   if (isIndependentSession) {
     if (!node.archived) return false;
     // Archived ticket: only keep briefly if finished AFTER the latest real user message AND within 3 minutes
@@ -582,7 +582,7 @@ function findCanonical(index, scope, botId, name) {
     const parsed = parseScopedSessionId(s.id);
     if ((parsed.deviceId || s.deviceId || null) !== scope.deviceId) continue;
     const ids = [s.companion?.id, s.botId, s.companionId, typeof s.companion === 'string' && s.companion].filter(Boolean);
-    const names = [s.companion?.name, s.companionName, s.title];
+    const names = [s.companion?.name, s.companionName, s.title, s.rawTitle];
     if (botId && ids.length ? ids.includes(botId) : name && names.some(n => companionKey(n) === companionKey(name))) {
       matches.set(s.id, s);
     }
@@ -645,7 +645,9 @@ function detectUpstreamParent(messages, digest, self, historyHasMore, scope, ind
     if (!SESSION_SEGMENT.test(parsed.rawSessionId)) return null;
     const parentScopedId = scopeSessionId(parsed.deviceId || scope.deviceId, parsed.rawSessionId);
     if (parentScopedId === scope.scopedId) return null;
-    const title = label || index?.get(parentScopedId)?.title || '';
+    const idxEntry = index?.get(parentScopedId);
+    const liveCompTitle = idxEntry && isCompanionRoot(idxEntry) ? (idxEntry.companionName || idxEntry.title || '') : '';
+    const title = liveCompTitle || label || idxEntry?.title || '';
     return { parentRawSid: parsed.rawSessionId, parentScopedId,
       title: clipChars(sanitizeHumanText(title, 36) || String(title), 32) };
   };
@@ -920,7 +922,7 @@ export function createFlowEngine(deps = {}) {
         const ints = Array.isArray(item.interactions)
           ? item.interactions.map((x) => `${x.ref}:${x.kind}:${x.title || ''}`).join(',')
           : '';
-        return `${item.id}|${item.status || ''}|${item.activity?.phase || ''}|${ints}`;
+        return `${item.id}|${item.name || ''}|${item.status || ''}|${item.activity?.phase || ''}|${ints}`;
       })
       .sort()
       .join('||');
@@ -963,6 +965,49 @@ export function createFlowEngine(deps = {}) {
       }
     }
     return null;
+  }
+
+  function resolveCompanionDisplayName(...metas) {
+    let hasRoot = false;
+    const ids = [];
+    for (const m of metas) {
+      if (!m || typeof m !== 'object') continue;
+      if (isCompanionRoot(m)) hasRoot = true;
+      for (const cand of [
+        m.companion?.id,
+        m.companionId,
+        m.botId,
+        typeof m.companion === 'string' ? m.companion : '',
+      ]) {
+        if (typeof cand === 'string' && cand.trim() && !ids.includes(cand.trim())) {
+          ids.push(cand.trim());
+        }
+      }
+    }
+    if (!hasRoot) return '';
+    const comp = ids.length > 0 ? findCompanionMatch(ids, []) : null;
+    if (comp && comp.name) return comp.name;
+    for (const m of metas) {
+      if (!m || typeof m !== 'object') continue;
+      const cand = (typeof m.companion?.name === 'string' && m.companion.name.trim())
+        || (typeof m.companionName === 'string' && m.companionName.trim())
+        || (typeof m.botName === 'string' && m.botName.trim())
+        || '';
+      if (cand) return cand;
+    }
+    return '';
+  }
+
+  function syncCompanionNamesIntoIndex(indexMap) {
+    if (!indexMap || indexMap.size === 0) return;
+    for (const entry of indexMap.values()) {
+      if (!entry || !isCompanionRoot(entry)) continue;
+      const liveName = resolveCompanionDisplayName(entry);
+      if (liveName) {
+        entry.companionName = liveName;
+        entry.title = liveName;
+      }
+    }
   }
 
   function formatPendingInteractionsForCompanion(comp) {
@@ -1026,6 +1071,7 @@ export function createFlowEngine(deps = {}) {
         }
         companionsState.map = nextMap;
         companionsState.lastListAt = getNow();
+        syncCompanionNamesIntoIndex(sessionIndexCache.map);
         const nextSig = buildCompanionsSignature(normalized);
         if (nextSig !== companionsState.lastSignature) {
           const hadBefore = Boolean(companionsState.lastSignature);
@@ -1252,18 +1298,20 @@ export function createFlowEngine(deps = {}) {
             const rawId = parsed.rawSessionId;
             if (!rawId) continue;
             const status = String(s.status || '').toLowerCase();
+            const liveCompName = resolveCompanionDisplayName(s);
             const entry = {
               id: scopeSessionId(devId, rawId),
               queuedCount: Number(s.queuedCount || s.queued_count || 0),
               rawId,
-              title: s.title || '',
+              rawTitle: s.title || '',
+              title: liveCompName || s.title || '',
               status,
               archived: status === 'archived' || s.archived === true,
               phase: s.phase || '',
               source: s.source || '',
               companion: s.companion || null,
               companionId: s.companionId || s.botId || '',
-              companionName: s.companionName || s.botName || '',
+              companionName: liveCompName || s.companionName || s.botName || s.companion?.name || '',
               creatorBotId: s.creator_bot_id || s.creatorBotId || '',
               orcaRole: s.orcaRole || '',
               taskKind: s.task_kind || s.taskKind || '',
@@ -1530,6 +1578,7 @@ export function createFlowEngine(deps = {}) {
     const nodesMap = new Map();
     const events = [];
 
+    const leadCompanionName = resolveCompanionDisplayName(leadIndex, leadDigest);
     const leadNode = {
       id: scopedLeadId,
       sessionId: scopedLeadId,
@@ -1537,7 +1586,7 @@ export function createFlowEngine(deps = {}) {
       kind: 'lead',
       stage: 0,
       role: String(locale || '').toLowerCase().startsWith('en') ? 'Lead' : '主控',
-      title: leadDigest?.title || leadIndex?.title || (String(locale || '').toLowerCase().startsWith('en') ? 'Current Task' : '当前任务'),
+      title: leadCompanionName || leadDigest?.title || leadIndex?.title || (String(locale || '').toLowerCase().startsWith('en') ? 'Current Task' : '当前任务'),
       phase: normalizePhase(leadDigest?.phase || leadIndex?.phase, leadLive),
       modelDisplay: formatModelDisplay(
         leadDigest?.current_route?.model || leadDigest?.currentRoute?.model || leadDigest?.model || leadIndex?.model || ''
@@ -2098,34 +2147,43 @@ export function createFlowEngine(deps = {}) {
         if (dgTs > node.lastActivityAt) node.lastActivityAt = dgTs;
       }
 
+      const nodeCompanionName = resolveCompanionDisplayName(idxMeta, dg);
+      if (nodeCompanionName) {
+        node.isCanonicalCompanion = true;
+        node.title = nodeCompanionName;
+        const cleanCompRole = sanitizeHumanText(nodeCompanionName, 22) || nodeCompanionName;
+        node.role = clipChars(cleanCompRole, 18);
+        node.stage = classifyNodeStage(node);
+      }
+
       if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = 'worker';
       const rawStateSource = dg?.phase || idxMeta?.phase || '';
       if (dg || liveSt || rawStateSource) {
-        node.phase = normalizePhase(rawStateSource, liveSt);
-        if ((node.kind === 'ticket' || node.kind === 'session') && node.archived && node.phase === 'idle') {
+        node.phase = normalizePhase(rawStateSource, node.archived ? null : liveSt);
+        if (node.archived && (node.phase === 'idle' || node.phase === 'running')) {
           node.phase = 'done';
         }
-        if (node.syntheticPhase === 'waiting' && node.phase === 'idle') {
+        if (!node.archived && node.syntheticPhase === 'waiting' && node.phase === 'idle') {
           node.phase = 'waiting';
         } else if (node.syntheticPhase === 'error' && (node.phase === 'idle' || node.phase === 'done') && !liveSt) {
           node.phase = 'error';
         } else if (node.reportCount > 0 && node.phase === 'idle') {
           node.phase = 'done';
         }
-      } else if (node.archived && (node.kind === 'ticket' || node.kind === 'session')) {
+      } else if (node.archived && (node.kind === 'ticket' || node.kind === 'session' || node.kind === 'worker')) {
         node.phase = node.syntheticPhase === 'error' ? 'error' : 'done';
       } else {
         node.phase = node.syntheticPhase || (node.reportCount > 0 ? 'done' : 'idle');
       }
 
-      const awaitingFollowUp = Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0);
+      const awaitingFollowUp = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0);
       if (awaitingFollowUp && node.reportCount && ['idle', 'done'].includes(node.phase)) {
         node.phase = 'running';
       }
-      if (liveTool && liveTool.inFlight) {
+      if (!node.archived && liveTool && liveTool.inFlight) {
         node.liveToolHuman = liveTool.human;
         if (node.phase === 'idle' || node.phase === 'done') node.phase = 'running';
-      } else if (histAct?.latestTool && node.phase === 'running') {
+      } else if (!node.archived && histAct?.latestTool && node.phase === 'running') {
         node.liveToolHuman = histAct.latestTool.human;
       }
 
@@ -2160,10 +2218,12 @@ export function createFlowEngine(deps = {}) {
         [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
       );
       let nodePendingInteractions = [];
-      if (directComp && directComp.interactions.length > 0) {
-        nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
-      } else if (leadComp && leadComp.interactions.length > 0 && node.phase === 'waiting') {
-        nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
+      if (!node.archived) {
+        if (directComp && directComp.interactions.length > 0) {
+          nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
+        } else if (leadComp && leadComp.interactions.length > 0 && node.phase === 'waiting') {
+          nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
+        }
       }
       node.pendingInteractions = nodePendingInteractions;
       if (nodePendingInteractions.length > 0 && node.phase !== 'error') {
@@ -2406,6 +2466,8 @@ export function createFlowEngine(deps = {}) {
     }
 
     if (msg.name === 'did-session-archived') {
+      liveTaskState.delete(sid);
+      liveToolActivity.delete(sid);
       digestCache.delete(sid);
       invalidateIndex();
       bumpFeedRevision(sid);
@@ -2413,10 +2475,19 @@ export function createFlowEngine(deps = {}) {
       return;
     }
     if (msg.name === 'did-task-state-changed') {
+      const stateArchived = Boolean(
+        data.state && typeof data.state === 'object'
+        && (data.state.archived === true || ['archived', 'deleted'].includes(String(data.state.status || '').toLowerCase()))
+      );
       if (data.state && typeof data.state === "object" && ('archived' in data.state || 'status' in data.state || 'deleted' in data.state)) invalidateIndex();
-      liveTaskState.set(sid, { state: data.state || null, updatedAt: getNow() });
+      if (stateArchived) {
+        liveTaskState.delete(sid);
+        liveToolActivity.delete(sid);
+      } else {
+        liveTaskState.set(sid, { state: data.state || null, updatedAt: getNow() });
+      }
       digestCache.delete(sid);
-      const ph = normalizePhase('', { state: data.state });
+      const ph = stateArchived ? 'done' : normalizePhase('', { state: data.state });
       if (ph !== 'running') {
         const prev = liveToolActivity.get(sid);
         if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: getNow() });
@@ -2530,6 +2601,7 @@ export function createFlowEngine(deps = {}) {
       fetchSessionIndexMap(forceRefresh),
       ensureCompanionsWatch().catch(() => {}),
     ]);
+    syncCompanionNamesIntoIndex(sessionIndexMap);
     if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
     if (!shouldSyncHist && needsLivePoll) {
       cache.revision = ++serial;
@@ -2698,9 +2770,10 @@ export function createFlowEngine(deps = {}) {
     if (upstream) {
       const pIdx = sessionIndexMap.get(upstream.parentScopedId) || null;
       const pDg = (upstream.title || pIdx?.title) ? null : await fetchDigest(upstream.parentScopedId, false);
+      const pCompName = resolveCompanionDisplayName(pIdx, pDg);
       upstreamSession = {
         id: upstream.parentScopedId,
-        title: upstream.title || pIdx?.title || pDg?.title || '主会话',
+        title: pCompName || upstream.title || pIdx?.title || pDg?.title || '主会话',
         sessionUrl: buildSessionUrl(upstream.parentScopedId, scope.deviceId, pIdx?.sessionUrl, pDg?.sessionUrl),
         mode: 'middle-tier',
       };
@@ -2737,21 +2810,24 @@ export function createFlowEngine(deps = {}) {
       fetchWorkerActivity(scope.scopedId, true, false, workingDir),
     ]);
 
+    const idxMeta = sessionIndexCache.map.get(scope.scopedId) || null;
+    const isArchived = Boolean(idxMeta?.archived || String(digest?.status || '').toLowerCase() === 'archived' || digest?.archived === true);
     const localRaw = !scope.isRemote ? scope.rawSessionId : null;
     const liveSt = localRaw ? liveTaskState.get(localRaw) : null;
     const liveTool = localRaw ? liveToolActivity.get(localRaw) : null;
-    const phase = normalizePhase(digest?.phase, liveSt);
+    let phase = normalizePhase(digest?.phase, isArchived ? null : liveSt);
+    if (isArchived && (phase === 'running' || phase === 'idle')) phase = 'done';
 
     const pseudoNode = {
       kind: 'worker',
       phase,
-      liveToolHuman: liveTool?.inFlight ? liveTool.human : (act?.latestTool?.human || null),
+      liveToolHuman: isArchived ? null : (liveTool?.inFlight ? liveTool.human : (act?.latestTool?.human || null)),
       latestOutputRaw: act?.latestAssistant || '',
       errorText: act?.latestError || (typeof digest?.error === 'string' ? digest.error : ''),
     };
 
-    const pendingQuestion = extractPendingQuestion(digest, liveSt);
-    const pendingInteractions = resolvePendingInteractionsForSession(scope.scopedId, {
+    const pendingQuestion = isArchived ? '' : extractPendingQuestion(digest, liveSt);
+    const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, {
       role: digest?.title || '',
       title: digest?.title || '',
     });
@@ -2760,6 +2836,7 @@ export function createFlowEngine(deps = {}) {
       ok: true,
       payload: {
         sessionId: scope.scopedId,
+        archived: isArchived,
         phase: pendingInteractions.length > 0 && phase !== 'error' ? 'waiting' : phase,
         modelDisplay: formatModelDisplay(digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || ''),
         shortStatus: buildNodeShortStatus(pseudoNode, locale),
@@ -2923,15 +3000,20 @@ export function createFlowEngine(deps = {}) {
     }
 
     // Only 1 lightweight get_chat_history call — NEVER force get_task_digest when cache/index exists!
-    const histRes = await hostCall('cindy_helper', 'get_chat_history', {
-      session_ids: [scope.scopedId],
-      roles: ['user', 'assistant', 'tool_use', 'error'],
-      order: 'desc',
-      ...(cursor ? { cursor } : {}),
-      limit,
-      include_rewound: false,
-      include_full_history: false,
-    }).catch(() => ({ ok: false, data: null }));
+    const [histRes] = await Promise.all([
+      hostCall('cindy_helper', 'get_chat_history', {
+        session_ids: [scope.scopedId],
+        roles: ['user', 'assistant', 'tool_use', 'error'],
+        order: 'desc',
+        ...(cursor ? { cursor } : {}),
+        limit,
+        include_rewound: false,
+        include_full_history: false,
+      }).catch(() => ({ ok: false, data: null })),
+      (companionsState.lastListAt === 0 && hasCompanionsApi() && !companionsState.denied)
+        ? ensureCompanionsWatch().catch(() => {})
+        : Promise.resolve(),
+    ]);
 
     if (!histRes.ok || !Array.isArray(histRes.data?.messages)) {
       if (scope.isRemote && !cursor && cached?.variant === variant) {
@@ -2945,15 +3027,18 @@ export function createFlowEngine(deps = {}) {
 
     const idxMeta = sessionIndexCache.map.get(scope.scopedId) || null;
     const digest = digestCache.get(scope.scopedId)?.data || null;
+    const isArchived = Boolean(idxMeta?.archived || String(digest?.status || '').toLowerCase() === 'archived' || digest?.archived === true);
 
     const localRaw = !scope.isRemote ? scope.rawSessionId : null;
     const liveSt = localRaw ? (liveTaskState.get(localRaw) || null) : null;
     const liveTool = localRaw ? (liveToolActivity.get(localRaw) || null) : null;
 
-    let phase = normalizePhase(digest?.phase || idxMeta?.phase, liveSt);
-    if (liveTool?.inFlight && (phase === 'idle' || phase === 'done')) phase = 'running';
+    let phase = normalizePhase(digest?.phase || idxMeta?.phase, isArchived ? null : liveSt);
+    if (!isArchived && liveTool?.inFlight && (phase === 'idle' || phase === 'done')) phase = 'running';
+    if (isArchived && (phase === 'running' || phase === 'idle')) phase = 'done';
 
-    const rawTitle = digest?.title || idxMeta?.title || '';
+    const liveCompName = resolveCompanionDisplayName(idxMeta, digest);
+    const rawTitle = liveCompName || digest?.title || idxMeta?.title || '';
     const parsedT = parseWorkerTitle(rawTitle);
     const kind = (digest?.orcaRole === 'lead' || idxMeta?.orcaRole === 'lead')
       ? 'lead'
@@ -3041,14 +3126,14 @@ export function createFlowEngine(deps = {}) {
     }
 
     const startedAt = latestUserTs || earliestTs || parseTimestampMs(digest?.lastActivityAt || idxMeta?.lastActivityAt || '') || 0;
-    const liveAction = phase === 'running'
+    const liveAction = !isArchived && phase === 'running'
       ? (liveTool?.inFlight ? liveTool.human.detail : (isEn ? 'Generating response…' : '正在生成回复…'))
       : '';
     // Catch equal-length edits and changes to older feed items, including remote history.
     let contentStamp = 0;
     for (const ch of JSON.stringify(items)) contentStamp = ((contentStamp * 31) + ch.charCodeAt(0)) | 0;
-    const pendingQuestion = extractPendingQuestion(digest, liveSt);
-    const pendingInteractions = resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
+    const pendingQuestion = isArchived ? '' : extractPendingQuestion(digest, liveSt);
+    const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
     const effectivePhase = pendingInteractions.length > 0 && phase !== 'error' ? 'waiting' : phase;
     const feedSignature = [
       role, modelDisplay?.name, userRoundCount, sessionUrl,
@@ -3066,7 +3151,7 @@ export function createFlowEngine(deps = {}) {
       feedRevision: currentRev,
       sessionId: scope.scopedId,
       nextCursor: histRes.data.hasMore !== false && typeof histRes.data.nextCursor === 'string' ? histRes.data.nextCursor : '',
-      archived: Boolean(idxMeta?.archived || digest?.status === 'archived'),
+      archived: isArchived,
       title: rawTitle || role,
       role,
       kind: digest || idxMeta ? kind : '',
@@ -3101,115 +3186,123 @@ export function createFlowEngine(deps = {}) {
     const currentScope = parseScopedSessionId(currentSessionId);
 
     let devices = [{ deviceId: 'local', deviceName: '本机', local: true, available: true }];
-    try {
-      const dRes = await hostCall('cindy_helper', 'list_history_devices', {});
-      if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
-        const local = dRes.data.devices.find(d => d.local && d.deviceId && d.deviceId !== 'local');
-        if (local) localDeviceId = local.deviceId;
-        devices = dRes.data.devices.map((d) => ({
-          deviceId: d.deviceId,
-          deviceName: d.deviceName || d.deviceId,
-          local: Boolean(d.local),
-          available: d.available !== false,
-        }));
-      }
-    } catch {}
+    const [dRes, sRes] = await Promise.all([
+      hostCall('cindy_helper', 'list_history_devices', {}).catch(() => ({ ok: false, data: null })),
+      hostCall('cindy_helper', 'list_sessions', {
+        device: 'all',
+        time_field: 'activity',
+        order: 'desc',
+        include_deleted: false,
+        limit: Math.max(limit, 40),
+      }).catch(() => ({ ok: false, data: null })),
+      ensureCompanionsWatch().catch(() => {}),
+    ]);
+
+    if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
+      const local = dRes.data.devices.find(d => d.local && d.deviceId && d.deviceId !== 'local');
+      if (local) localDeviceId = local.deviceId;
+      devices = dRes.data.devices.map((d) => ({
+        deviceId: d.deviceId,
+        deviceName: d.deviceName || d.deviceId,
+        local: Boolean(d.local),
+        available: d.available !== false,
+      }));
+    }
 
     const probeIndex = new Map();
     const rootCandidates = [];
     const secondaryCandidates = [];
     const seen = new Set();
 
-    try {
-      const sRes = await hostCall('cindy_helper', 'list_sessions', {
-        device: 'all',
-        time_field: 'activity',
-        order: 'desc',
-        include_deleted: false,
-        limit: Math.max(limit, 40),
-      });
-      if (sRes.ok && sRes.data) {
-        const groups = Array.isArray(sRes.data.groups)
-          ? sRes.data.groups
-          : (Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: 'local', deviceName: '本机', local: true, sessions: sRes.data.sessions }] : []);
-        for (const grp of groups) {
-          if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
-          const isLocal = Boolean(grp.local);
-          if (isLocal && grp.deviceId && grp.deviceId !== 'local') localDeviceId = grp.deviceId;
-          const devName = grp.deviceName || (isLocal ? '本机' : grp.deviceId);
-          const devIdForScope = isLocal ? null : (grp.deviceId || null);
+    if (sRes.ok && sRes.data) {
+      const groups = Array.isArray(sRes.data.groups)
+        ? sRes.data.groups
+        : (Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: 'local', deviceName: '本机', local: true, sessions: sRes.data.sessions }] : []);
+      for (const grp of groups) {
+        if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+        const isLocal = Boolean(grp.local);
+        if (isLocal && grp.deviceId && grp.deviceId !== 'local') localDeviceId = grp.deviceId;
+        const devName = grp.deviceName || (isLocal ? '本机' : grp.deviceId);
+        const devIdForScope = isLocal ? null : (grp.deviceId || null);
 
-          for (const s of grp.sessions) {
-            if (!s || !s.id) continue;
-            const scopedId = scopeSessionId(devIdForScope || parseScopedSessionId(s.id).deviceId, s.id);
-            if (seen.has(scopedId)) continue;
-            seen.add(scopedId);
-            probeIndex.set(scopedId, { ...s, id: scopedId, deviceId: devIdForScope });
+        for (const s of grp.sessions) {
+          if (!s || !s.id) continue;
+          const scopedId = scopeSessionId(devIdForScope || parseScopedSessionId(s.id).deviceId, s.id);
+          if (seen.has(scopedId)) continue;
+          seen.add(scopedId);
+          const liveCompName = resolveCompanionDisplayName(s);
+          probeIndex.set(scopedId, {
+            ...s,
+            id: scopedId,
+            deviceId: devIdForScope,
+            rawTitle: s.title || '',
+            title: liveCompName || s.title || '',
+            companionName: liveCompName || s.companionName || s.botName || s.companion?.name || '',
+          });
 
-            const status = String(s.status || '').toLowerCase();
-            const source = String(s.source || '').toLowerCase();
-            const titleStr = String(s.title || '').trim();
-            // Layer 1 hard exclusions: schedulers, plugin pages, Orca workers, archived sessions
-            if (
-              source === 'scheduler'
-              || source === 'plugin-page'
-              || status === 'archived' || status === 'deleted'
-              || s.archived === true
-              || /^\[Schedule\]/i.test(titleStr)
-            ) {
-              continue;
-            }
+          const status = String(s.status || '').toLowerCase();
+          const source = String(s.source || '').toLowerCase();
+          const titleStr = String(liveCompName || s.title || '').trim();
+          // Layer 1 hard exclusions: schedulers, plugin pages, Orca workers, archived sessions
+          if (
+            source === 'scheduler'
+            || source === 'plugin-page'
+            || status === 'archived' || status === 'deleted'
+            || s.archived === true
+            || /^\[Schedule\]/i.test(titleStr)
+          ) {
+            continue;
+          }
 
-            const parsed = parseScopedSessionId(s.id);
-            const rawId = parsed.rawSessionId;
-            const explicitParentRaw = s.parentSessionId || s.parent_session_id || s.leadSessionId || '';
-            const explicitParent = explicitParentRaw
-              ? scopeSessionId(parsed.deviceId || devIdForScope, explicitParentRaw)
-              : '';
-            if (explicitParent) {
-              childToParentMap.set(scopedId, explicitParent);
-              if (isLocal) linkWorkerToLead(rawId, explicitParent);
-            }
+          const parsed = parseScopedSessionId(s.id);
+          const rawId = parsed.rawSessionId;
+          const explicitParentRaw = s.parentSessionId || s.parent_session_id || s.leadSessionId || '';
+          const explicitParent = explicitParentRaw
+            ? scopeSessionId(parsed.deviceId || devIdForScope, explicitParentRaw)
+            : '';
+          if (explicitParent) {
+            childToParentMap.set(scopedId, explicitParent);
+            if (isLocal) linkWorkerToLead(rawId, explicitParent);
+          }
 
-            const isKnownChild = Boolean(
-              explicitParent
-              || (isLocal && workerToLeads.has(rawId))
-              || childToParentMap.has(scopedId)
-            );
-            const isCanonicalCompanion = isCompanionRoot(s);
-            const isOrcaLead = s.orcaRole === 'lead';
-            const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
+          const isKnownChild = Boolean(
+            explicitParent
+            || (isLocal && workerToLeads.has(rawId))
+            || childToParentMap.has(scopedId)
+          );
+          const isCanonicalCompanion = isCompanionRoot(s);
+          const isOrcaLead = s.orcaRole === 'lead';
+          const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
 
-            // Secondary (Tier-2) dispatched child ticket: no userSendAt and neither Orca Lead nor canonical companion, or already linked to a parent
-            if (isOrcaMember(s) || (!isOrcaLead && !isCanonicalCompanion && (isKnownChild || !hasUserSend))) {
-              secondaryCandidates.push({
-                id: s.id,
-                scopedId,
-                rawId,
-                deviceIdForScope: parsed.deviceId || devIdForScope,
-                isLocal,
-                explicitParent,
-              });
-              continue;
-            }
-
-            rootCandidates.push({
-              id: scopedId,
+          // Secondary (Tier-2) dispatched child ticket: no userSendAt and neither Orca Lead nor canonical companion, or already linked to a parent
+          if (isOrcaMember(s) || (!isOrcaLead && !isCanonicalCompanion && (isKnownChild || !hasUserSend))) {
+            secondaryCandidates.push({
+              id: s.id,
               scopedId,
               rawId,
-              title: s.title || s.id,
-              isOrcaLead,
+              deviceIdForScope: parsed.deviceId || devIdForScope,
               isLocal,
-              deviceId: grp.deviceId || 'local',
-              deviceName: devName,
-              workingDir: s.workingDir || '',
-              lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ''),
-              sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl),
+              explicitParent,
             });
+            continue;
           }
+
+          rootCandidates.push({
+            id: scopedId,
+            scopedId,
+            rawId,
+            title: liveCompName || s.title || s.id,
+            isOrcaLead,
+            isLocal,
+            deviceId: grp.deviceId || 'local',
+            deviceName: devName,
+            workingDir: s.workingDir || '',
+            lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ''),
+            sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl),
+          });
         }
       }
-    } catch {}
+    }
 
     // Reverse-resolve active tickets with bounded concurrency. Failed probes can retry.
     const toProbe = [];

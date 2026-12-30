@@ -457,6 +457,7 @@ function kindBadgeLabel(kind, txt) {
 
 function getCalmVisualState(node) {
   if (!node) return 'done';
+  if (node.archived && node.phase === 'running') return 'done';
   if (node.phase === 'running') return 'running';
   if (node.phase === 'waiting') return 'waiting';
   if (node.phase === 'error') return 'error';
@@ -770,7 +771,7 @@ export function createFlowViewController({
             return {
               ...w,
               pendingInteractions: nextInts,
-              phase: nextInts.length === 0 && w.phase === 'waiting' ? 'running' : w.phase,
+              phase: nextInts.length === 0 && w.phase === 'waiting' ? (w.archived ? 'done' : 'running') : w.phase,
             };
           }
           return w;
@@ -788,7 +789,7 @@ export function createFlowViewController({
       state.feedData = {
         ...state.feedData,
         pendingInteractions: nextFeedInts,
-        phase: nextFeedInts.length === 0 && state.feedData.phase === 'waiting' ? 'running' : state.feedData.phase,
+        phase: nextFeedInts.length === 0 && state.feedData.phase === 'waiting' ? (state.feedData.archived ? 'done' : 'running') : state.feedData.phase,
       };
     }
   }

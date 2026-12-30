@@ -5,7 +5,7 @@ import { sanitizeHumanText } from '../src/flow/humanizer.js';
 
 // 1. Manifest contract for v3.10.0 agent.companions + app-only interaction tools
 const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-assert.equal(manifest.version, '3.10.0');
+assert.equal(manifest.version, '3.10.1');
 assert.equal(manifest.name, '协同编辑台');
 assert.deepEqual(manifest.agent, { observe: true, tasks: true, targets: true, companions: true, hostTools: ['history'] });
 assert.deepEqual(manifest.mcpApps.ui.tools.flow_interaction_detail.visibility, ['app']);
@@ -317,4 +317,4 @@ assert.ok(builtHtml.includes('open-approval'), 'Built UI must wire corner seal c
 assert.ok(builtHtml.includes('wf-approval-card'), 'Built UI must include in-place approval card');
 assert.ok(builtHtml.includes('flow_interaction_detail') && builtHtml.includes('flow_interaction_answer'), 'Built UI must invoke companion interaction tools');
 
-console.log('3.10.0 COMPANION APPROVAL PASSED: manifest, queue-ID cleanup, legacy fallback, watch/heartbeat, detail/answer & all error codes');
+console.log('3.10.1 COMPANION APPROVAL PASSED: manifest, queue-ID cleanup, legacy fallback, watch/heartbeat, detail/answer & all error codes');
