@@ -378,7 +378,7 @@ function hasSharedProjectTopic(docA, fpA, docB, fpB, titleSim) {
       commonPrefix++;
     }
     if (commonPrefix >= 4) return true;
-    // Also match when one filename contains the other's book title token (e.g. 中原过来人_v3 vs 1204-MV《中原过来人》)
+    // Also match when one filename contains the other's book title token (e.g. 示例短片_v3 vs 1204-MV《示例短片》)
     for (const b of booksA) {
       if (stemB.includes(b)) return true;
     }

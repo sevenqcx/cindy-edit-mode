@@ -6,7 +6,7 @@ function setup() {
   const task=(id,extra={})=>({id,kind:'task',title:id,phase:'completed',section:'inbox',status:'active',
     lastActivityAt:'2026-12-30T02:20:00Z',userSendAt:100,source:'desktop',...extra});
   const rows=[
-    task('main',{title:'定制原生体验：rhTV-ai',attention:true,unread:true}),
+    task('main',{title:'定制插件会话：DemoApp',attention:true,unread:true}),
     task('zh',{kind:'companion',source:'bot',companion:{id:'bot',role:'canonical'},phase:'idle',section:null}),
     task('owned',{ownerBotId:'bot'}),
     task('closed',{parentSessionId:'main',section:null}),
@@ -49,7 +49,7 @@ function setup() {
     }
     throw Error(tool);
   }};
-  const engine=createFlowEngine({isVisible:id=>id===f.visible,cindy:{host,companions:{list:async()=>({companions:[{id:'bot',name:'知微 📖',interactions:f.interactions||[]}]})}},
+  const engine=createFlowEngine({isVisible:id=>id===f.visible,cindy:{host,companions:{list:async()=>({companions:[{id:'bot',name:'文稿伙伴 📖',interactions:f.interactions||[]}]})}},
     fetch:async(_,args)=>{if(args?.body)kv=JSON.parse(args.body);return Response.json(kv);}});
   engine.updateForegroundSession('fg','');
   f.engine=engine;
@@ -76,7 +76,7 @@ function setup() {
   for (const phase of ['running','waiting_interaction','queued']){
     f.get('owned').phase=phase;
     const first=(await f.menu())[0];
-    assert.equal(first.title,'知微 📖');
+    assert.equal(first.title,'文稿伙伴 📖');
     assert.equal(first.activeChildCount,1);
     assert((await f.run('read')).links.some(([a,b])=>a==='global-zh' && b==='global-owned'));
   }
@@ -346,7 +346,7 @@ console.log('Cascade regression PASS: archived opening links, ownership changes,
 for (const fgMode of ['empty', 'same', 'visible', 'isCurrent']) {
   for (const source of ['desktop', 'plugin', 'mobile']) {
     const f = setup();
-    const bridge = f.task('bridge', { title: '总控桥', source, unread: true, attention: true, isCurrent: fgMode === 'isCurrent' });
+    const bridge = f.task('bridge', { title: '工具桥接', source, unread: true, attention: true, isCurrent: fgMode === 'isCurrent' });
     f.rows.push(bridge);
     for (let i = 0; i < 10; i++) {
       f.rows.push(f.task('hist' + i, { status: 'archived', section: 'archived', parentSessionId: 'bridge', userSendAt: null }));
@@ -392,7 +392,7 @@ for (const fgMode of ['empty', 'same', 'visible', 'isCurrent']) {
             return ok({ count: changed.length, changed });
           }
           throw Error(tool);
-        } }, companions: { list: async () => ({ companions: [{ id: 'bot', name: '知微 📖', interactions: [] }] }) } },
+        } }, companions: { list: async () => ({ companions: [{ id: 'bot', name: '文稿伙伴 📖', interactions: [] }] }) } },
         fetch: async () => Response.json({}),
       });
       await bare.handleFlowOverview({ action: 'read', force: true });
@@ -444,8 +444,8 @@ console.log('v3.17.2 complete linkage PASS: empty/same/visible/isCurrent foregro
 // still hard-block with zero writes.
 {
   const f = setup();
-  const bridge = f.task('bridge', { title: '总控桥', source: 'desktop', unread: true, attention: true });
-  const liveDoneChild = f.task('doneChild', { title: '开发总控桥 v2.0.3', parentSessionId: 'bridge', userSendAt: null, section: 'inbox', unread: true, attention: true });
+  const bridge = f.task('bridge', { title: '工具桥接', source: 'desktop', unread: true, attention: true });
+  const liveDoneChild = f.task('doneChild', { title: '开发工具桥接 v2.0.3', parentSessionId: 'bridge', userSendAt: null, section: 'inbox', unread: true, attention: true });
   f.rows.push(bridge, liveDoneChild);
   // Two archived Orca leads + one stale-archived lead (status=active in list_sessions, absent from list_tasks(view=all))
   f.rows.push(

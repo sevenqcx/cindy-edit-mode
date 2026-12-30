@@ -12,20 +12,20 @@ main_js = (root / 'plugin/main.js').read_text()
 
 HOST_FIXTURE = r"""
 (() => {
-  const leadSid = '738774e9-ab1c-4273-a57d-adf15a66c1e0';
-  const vfxSid = 'e476af63-7272-48a1-81c0-f3a235300773';
-  const editorSid = 'ae2e9782-14b2-4bf5-b207-015cae82a897';
-  const aigcSid = 'fe6bd066-ca24-40a3-8a11-25d72171aa44';
-  const archSid = 'd1b211f7-a204-47ca-b48b-70de93744893';
+  const leadSid = 'pg000000-0000-4000-8000-000000000001';
+  const vfxSid = 'pg000000-0000-4000-8000-000000000002';
+  const editorSid = 'pg000000-0000-4000-8000-000000000003';
+  const aigcSid = 'pg000000-0000-4000-8000-000000000004';
+  const archSid = 'pg000000-0000-4000-8000-000000000005';
   const nowMs = Date.now();
   const ago = m => new Date(nowMs - m * 60000).toISOString();
 
   const allSessions = [
     {
-      id: leadSid, title: '中原过来人', status: 'active', source: 'bot',
-      companion: { id: 'bot_zy', role: 'canonical' }, orcaRole: 'lead',
-      createdAt: '2026-12-12T06:35:53Z', lastActivityAt: ago(1),
-      messageCount: 6205, userSendAt: ago(2), queuedCount: 0,
+      id: leadSid, title: '影视后期总控', status: 'active', source: 'bot',
+      companion: { id: 'bot_demo', role: 'canonical' }, orcaRole: 'lead',
+      createdAt: '2026-12-12T06:00:00Z', lastActivityAt: ago(1),
+      messageCount: 620, userSendAt: ago(2), queuedCount: 0,
     },
     {
       id: editorSid, title: 'Worker · 剪辑师 · editor', status: 'active', source: 'desktop',
@@ -89,8 +89,8 @@ HOST_FIXTURE = r"""
     },
     ui: { async updateContribution() { return { ok: true }; } },
     companions: {
-      async list() { return { ok: true, companions: [{ id: 'bot_zy', name: '中原过来人', interactions: [] }] }; },
-      async watch() { return { subscriptionId: 'sub-zy' }; },
+      async list() { return { ok: true, companions: [{ id: 'bot_demo', name: '影视后期总控', interactions: [] }] }; },
+      async watch() { return { subscriptionId: 'sub-demo' }; },
     },
     host: {
       async call(server, tool, args = {}) {
@@ -112,8 +112,8 @@ HOST_FIXTURE = r"""
               ok: true,
               tasks: [
                 {
-                  id: leadSid, kind: 'companion', title: '中原过来人', phase: 'running', section: 'working',
-                  status: 'active', source: 'bot', companion: { id: 'bot_zy', role: 'canonical' },
+                  id: leadSid, kind: 'companion', title: '影视后期总控', phase: 'running', section: 'working',
+                  status: 'active', source: 'bot', companion: { id: 'bot_demo', role: 'canonical' },
                   orcaRole: 'lead', lastActivityAt: ago(1), userSendAt: ago(2), queuedCount: 0,
                 },
               ],
@@ -143,7 +143,7 @@ HOST_FIXTURE = r"""
             return {
               structuredContent: {
                 ok: true,
-                messages: [{ id: 'm-latest', role: 'user', createdAt: ago(2), content: '排查工牌问题' }],
+                messages: [{ id: 'm-latest', role: 'user', createdAt: ago(2), content: '核对片尾字幕节奏' }],
                 hasMore: true, nextCursor: 'lead-older',
               },
             };
@@ -201,7 +201,7 @@ export class App {
     return {
       locale: 'zh-CN',
       theme: 'light',
-      cindy: { context: { sessionId: '738774e9-ab1c-4273-a57d-adf15a66c1e0', workingDir: '/workspace' } },
+      cindy: { context: { sessionId: 'pg000000-0000-4000-8000-000000000001', workingDir: '/workspace' } },
     };
   }
   async connect() {}
@@ -218,11 +218,11 @@ export class App {
 """
 
 def main():
-    lead_sid = '738774e9-ab1c-4273-a57d-adf15a66c1e0'
-    vfx_sid = 'e476af63-7272-48a1-81c0-f3a235300773'
-    editor_sid = 'ae2e9782-14b2-4bf5-b207-015cae82a897'
-    aigc_sid = 'fe6bd066-ca24-40a3-8a11-25d72171aa44'
-    arch_sid = 'd1b211f7-a204-47ca-b48b-70de93744893'
+    lead_sid = 'pg000000-0000-4000-8000-000000000001'
+    vfx_sid = 'pg000000-0000-4000-8000-000000000002'
+    editor_sid = 'pg000000-0000-4000-8000-000000000003'
+    aigc_sid = 'pg000000-0000-4000-8000-000000000004'
+    arch_sid = 'pg000000-0000-4000-8000-000000000005'
     origin = 'https://paginated.test'
 
     with sync_playwright() as pw:

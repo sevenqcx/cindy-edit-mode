@@ -390,44 +390,44 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // 9. Same project folder cross-iteration evolution merges script versions without merging unrelated same-prefix docs
 {
   const v3 = makeDoc({
-    name: '中原过来人_纯净歌词与制作脚本_v3_20261208.md',
-    folder: '20261207 中原银行-MV 中原过来人/1.工程文件',
+    name: '示例短片_纯净歌词与制作脚本_v3_20261208.md',
+    folder: '20261207 示例客户-MV 示例短片/1.工程文件',
     kind: 'markdown',
     mtimeMs: NOW,
   });
   const v2 = makeDoc({
-    name: '中原过来人_脚本台词改词对照_v2_20261207.docx',
-    folder: '20261207 中原银行-MV 中原过来人/1.工程文件',
+    name: '示例短片_脚本台词改词对照_v2_20261207.docx',
+    folder: '20261207 示例客户-MV 示例短片/1.工程文件',
     kind: 'docx',
     mtimeMs: NOW - DAY,
   });
   const checklist = makeDoc({
-    name: '中原过来人_甲方提供图片素材清单_v1_20261208.docx',
-    folder: '20261207 中原银行-MV 中原过来人/1.工程文件',
+    name: '示例短片_甲方提供图片素材清单_v1_20261208.docx',
+    folder: '20261207 示例客户-MV 示例短片/1.工程文件',
     kind: 'docx',
     mtimeMs: NOW - 2 * HOUR,
   });
   const shared = Array.from({ length: 120 }, (_, i) => `歌词段落${i}`);
   const fpV3 = {
-    docTitle: '《中原过来人》纯净歌词（v3 定稿）与制作脚本',
-    titleNorm: '中原过来人纯净歌词v3定稿与制作脚本',
+    docTitle: '《示例短片》纯净歌词（v3 定稿）与制作脚本',
+    titleNorm: '示例短片纯净歌词v3定稿与制作脚本',
     charCount: 1800,
     ngrams: new Set([...shared, ...Array.from({ length: 240 }, (_, i) => `新增镜头${i}`)]),
-    titleNgrams: new Set(['中原', '原过', '过来', '来人']),
+    titleNgrams: new Set(['示例', '例短', '短片']),
   };
   const fpV2 = {
-    docTitle: '中原银行 MV《中原过来人》改词双栏对照与说明',
-    titleNorm: '中原银行mv中原过来人改词双栏对照与说明',
+    docTitle: '示例客户 MV《示例短片》改词双栏对照与说明',
+    titleNorm: '示例客户mv示例短片改词双栏对照与说明',
     charCount: 1900,
     ngrams: new Set([...shared, ...Array.from({ length: 260 }, (_, i) => `对照说明${i}`)]),
-    titleNgrams: new Set(['中原', '原过', '过来', '来人']),
+    titleNgrams: new Set(['示例', '例短', '短片']),
   };
   const fpChecklist = {
-    docTitle: '《中原过来人》甲方素材清单',
-    titleNorm: '中原过来人甲方素材清单',
+    docTitle: '《示例短片》甲方素材清单',
+    titleNorm: '示例短片甲方素材清单',
     charCount: 600,
     ngrams: new Set(Array.from({ length: 200 }, (_, i) => `照片要求${i}`)),
-    titleNgrams: new Set(['中原', '原过', '过来', '来人']),
+    titleNgrams: new Set(['示例', '例短', '短片']),
   };
   const edgeV3V2 = evaluateFingerprintPair(v3, fpV3, v2, fpV2);
   const edgeV3Checklist = evaluateFingerprintPair(v3, fpV3, checklist, fpChecklist);

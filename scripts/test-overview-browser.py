@@ -20,7 +20,7 @@ host=r"""()=>{
   const meta = [
     ['main','城市记忆 · 纪录片','running','核对本集的字幕与人名'],
     ['second','非遗口述史','completed',''],
-    ['third','豫东风物','completed',''],
+    ['third','城市风光','completed',''],
     ['job','字幕校对','running','核对时间码，统一采访人姓名'],
     ['qa','独立验收','running','检查字幕断句与画面同步'],
     ['film','古城夜游 · 宣传片','running','整理两版开场，等待选定'],
@@ -32,7 +32,7 @@ host=r"""()=>{
   meta.push({id:'quiet',kind:'companion',companion:{id:'quiet',role:'canonical'},title:'闲置伙伴',
     phase:'idle',isCurrent:true,status:'active',source:'desktop',lastActivityAt:new Date(Date.now()-3600000).toISOString()});
   window.meta=meta;
-  Object.assign(byId('film'),{kind:'companion',companion:{id:'comp-film',role:'canonical',name:'知微'}});
+  Object.assign(byId('film'),{kind:'companion',companion:{id:'comp-film',role:'canonical',name:'文稿伙伴'}});
   Object.assign(byId('approve'),{waiting:true,companion:{id:'comp-1',role:'clone'}});
   Object.assign(byId('qa'),{orcaRole:'worker',parentSessionId:'job'});
   window.finish=()=>{
@@ -166,7 +166,7 @@ def run(browser,width,theme):
     assert '待拍板' in f.locator('[data-toggle-node-id=global-film]').inner_text()
     assert f.locator('[data-node-id=global-main] .wf-kind-chip').inner_text()=='总控'
     partner=f.locator('[data-node-id=global-film]')
-    assert partner.locator('.wf-role-name').inner_text()=='知微'
+    assert partner.locator('.wf-role-name').inner_text()=='文稿伙伴'
     assert partner.locator('.wf-kind-chip').inner_text()=='伙伴'
     iris='rgb(214, 195, 255)' if theme=='dark' else 'rgb(96, 66, 162)'
     for sel in ['.wf-kind-chip','.wf-role-icon']:
@@ -328,7 +328,7 @@ def run(browser,width,theme):
     chip.click()
     rows.nth(2).locator('.wf-wrapped-title').dblclick()
     f.locator('.wf-feed-modal').wait_for()
-    assert '豫东风物' in f.locator('.wf-feed-title').inner_text()
+    assert '城市风光' in f.locator('.wf-feed-title').inner_text()
     assert not queue_panel.count()
     f.locator('[data-flow-action=close-feed]').click()
     f.locator('#wf-scope button').first.click()
@@ -348,7 +348,7 @@ def run(browser,width,theme):
     f.locator('[data-node-id=job] button.wf-merge-label').click()
     assert f.locator('.flow-drawer').count()==1
     assert style_signature(queue_panel)==wrapped
-    assert rows.locator('.wf-wrapped-title').all_inner_texts()==['城市记忆 · 纪录片','非遗口述史','豫东风物']
+    assert rows.locator('.wf-wrapped-title').all_inner_texts()==['城市记忆 · 纪录片','非遗口述史','城市风光']
     assert f.evaluate('writes.length===0')
     f.locator('[data-flow-action=merge-cancel]').first.click()
     f.locator('[data-flow-action=merge-back]').click()
@@ -370,7 +370,7 @@ def run(browser,width,theme):
     confirm=f.locator('[data-flow-action=merge-complete]')
     confirm.wait_for()
     assert f.evaluate('writes.length===1')
-    assert queue_panel.locator(':scope > .wf-wrapped-row .wf-wrapped-title').all_inner_texts()==['非遗口述史','豫东风物']
+    assert queue_panel.locator(':scope > .wf-wrapped-row .wf-wrapped-title').all_inner_texts()==['非遗口述史','城市风光']
     if width==1040:
         for change in ['worker','split']:
             f.evaluate('''change=>{
@@ -505,7 +505,7 @@ def worker_names(browser,width,theme):
     page=browser.new_page(viewport={'width':width,'height':810},color_scheme=theme)
     page.set_default_timeout(4500)
     page.route('**/*',shared['route'])
-    labels=['jianying','opendesign','openmotion','rhtv-ai']
+    labels=['jianying','opendesign','openmotion','demo-app']
     names=['开发 · '+label for label in labels]
     def open_panel():
         page.set_content('<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe src="https://studio.test/studio.html"></iframe>')
@@ -543,7 +543,7 @@ def worker_names(browser,width,theme):
         assert f.locator('.flow-drawer-role').inner_text()==names[-1]
         f.locator('[data-flow-action=close-drawer]').click()
         el.dblclick()
-        f.wait_for_function("document.querySelector('.wf-feed-title')?.innerText==='开发 · rhtv-ai'")
+        f.wait_for_function("document.querySelector('.wf-feed-title')?.innerText==='开发 · demo-app'")
         f.locator('[data-flow-action=close-feed]').click()
     f.locator('[data-node-id=global-jianying] .wf-role-name').click()
     f.locator('.wf-drawer-dismiss-btn').click()

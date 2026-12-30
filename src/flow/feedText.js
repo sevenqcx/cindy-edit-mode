@@ -61,7 +61,7 @@ export function sentence(input,limit=62) {
       .replace(/^(?:\[?\s*(?:HTTP\s+)?[45]\d\d\]?|Error|错误|异常)\s*[:：-]\s*/i,'')
       .replace(/(?:\[•••\]|[#*\x60>]|^\s*(?:[-•+]|[0-9]+[.)、])\s*)/g,' ')
       .replace(/\s+/g,' ').trim()
-      .replace(/^(?:(?:好的|收到|明白了?|没问题|辛苦了|大七|感谢|任务已完成|已完成交付|结论|结果如下|核心结论|最终结论|汇报如下|sure|thank you|thanks|done\b|summary\b|result\b)[,，。.!！:：\s]*)+/i,'')
+      .replace(/^(?:(?:好的|收到|明白了?|没问题|辛苦了|感谢|任务已完成|已完成交付|结论|结果如下|核心结论|最终结论|汇报如下|sure|thank you|thanks|done\b|summary\b|result\b)[,，。.!！:：\s]*)+/i,'')
       .replace(/^[\s，,：:；;、。-]+/,'').trim();
     if (!line || /^(?:[\[{}]|npm |node |git |curl |python3? |at \w+|Traceback)/i.test(line)) continue;
     for (const part of line.split(/[。！？!?]|[.](?=\s|$)/)) {

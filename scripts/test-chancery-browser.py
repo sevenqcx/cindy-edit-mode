@@ -160,12 +160,12 @@ def run(browser, theme):
           };
           const base={kind:'task',status:'active',phase:'completed',section:'inbox',userSendAt:100,
             unread:true,attention:true,queuedCount:0,lastActivityAt:new Date().toISOString()};
-          meta.push({...base,id:'bridge',title:'总控桥',source:'desktop'});
+          meta.push({...base,id:'bridge',title:'工具桥接',source:'desktop'});
           for(let i=0;i<10;i++) meta.push({...base,id:'bHist'+i,title:'历史'+i,status:'archived',section:'archived',parentSessionId:'bridge',userSendAt:null});
           meta.push({...base,id:'bLead',title:'旧团队',status:'archived',section:'archived',orcaRole:'lead',userSendAt:null,openingFrom:'bridge'});
           meta.push({id:'bWorker',title:'Worker · dev · old',status:'active',source:'desktop',orcaRole:'worker',queuedCount:0,
             lastActivityAt:base.lastActivityAt,openingFrom:'bLead',digest:{phase:'finished'}});
-          meta.push({...base,id:'rhPlugin',title:'定制原生体验：rhTV-ai',source:'plugin',isCurrent:true});
+          meta.push({...base,id:'rhPlugin',title:'定制插件会话：DemoApp',source:'plugin',isCurrent:true});
           meta.push({...base,id:'mobTask',title:'手机端待办',source:'mobile'});
           meta.push({...base,id:'busyInbox',title:'有在跑子单',source:'desktop'},
             {...base,id:'busyChild',title:'运行中子单',phase:'running',section:'working',userSendAt:null,parentSessionId:'busyInbox'});

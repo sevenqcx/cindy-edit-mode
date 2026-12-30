@@ -65,7 +65,7 @@ assert.deepEqual((await run(dispatch(),[job],'running','root')).map(n=>n.session
 
 import {workerName,parseWorkerTitle} from '../src/flow/workerName.js';
 import {classifyNodeStage} from '../src/flow/humanizer.js';
-const labels=['jianying','opendesign','openmotion','rhtv-ai'];
+const labels=['editor','designer','motion','demo-app'];
 const specs=labels.map(label=>({role:'developer',label}));
 const names=labels.map(label=>'开发 · '+label);
 const indexed=labels.map((label,i)=>({...job,id:'worker-'+i,parentSessionId:'root',

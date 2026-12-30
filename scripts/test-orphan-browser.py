@@ -129,8 +129,8 @@ with sync_playwright() as pw:
       meta.length=0; writes.length=0; queue.length=0;
       const row=(id,extra={})=>({id,title:id,kind:'task',phase:'completed',section:'inbox',
         createdAt:50,lastActivityAt:1000,userSendAt:100,status:'active',source:'desktop',queuedCount:0,...extra});
-      meta.push(row('rh',{title:'定制原生体验：rhTV-ai',unread:true,attention:true}),
-        row('zh',{createdAt:10,title:'知微 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
+      meta.push(row('rh',{title:'定制插件会话：DemoApp',unread:true,attention:true}),
+        row('zh',{createdAt:10,title:'文稿伙伴 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
         row('deliver',{title:'独立待办',ownerBotId:'bot',phase:'running'}),row('done',{parentSessionId:'rh',section:null}),row('leaf',{parentSessionId:'done',section:null}),
         row('quiet',{kind:'companion',section:null,phase:'idle',companion:{id:'quiet',role:'canonical'}}),
         row('temp',{phase:'running',section:'working'}),
@@ -143,7 +143,7 @@ with sync_playwright() as pw:
         row('stilllive',{userSendAt:null,phase:'running',parentSessionId:'archivedroot'}),
         row('askagain',{userSendAt:null,phase:'waiting',parentSessionId:'archivedroot'}));
       window.find=id=>meta.find(x=>x.id===id);
-      cindy.companions.list=async()=>({companions:[{id:'bot',name:'知微 📖',interactions:[]}]});
+      cindy.companions.list=async()=>({companions:[{id:'bot',name:'文稿伙伴 📖',interactions:[]}]});
       window.reads=0;
       cindy.host.call=async (_,name,args)=>{
         const id=args.session_id||args.session_ids?.[0],t=find(id);

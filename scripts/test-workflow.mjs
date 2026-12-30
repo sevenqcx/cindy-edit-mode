@@ -3294,7 +3294,7 @@ import {
   const sessions = [
     { id: compRootSid, title: '主伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-chief' }, status: 'active', userSendAt: '2026-12-30T14:55:00Z', lastActivityAt: '2026-12-30T14:56:00Z' },
     // Dispatched L2 coordinator that upgraded to orcaRole='lead' AND user later typed inside it (userSendAt is non-empty!)
-    { id: l2ChimedSid, title: '二级协同（大七插话过）', orcaRole: 'lead', status: 'active', phase: 'done', userSendAt: '2026-12-30T14:40:00Z', lastActivityAt: '2026-12-30T14:45:00Z' },
+    { id: l2ChimedSid, title: '二级协同（用户插话过）', orcaRole: 'lead', status: 'active', phase: 'done', userSendAt: '2026-12-30T14:40:00Z', lastActivityAt: '2026-12-30T14:45:00Z' },
     { id: l3MemberSid, title: 'Worker · 核查员 · check', orcaRole: 'worker', status: 'active', phase: 'running', lastActivityAt: '2026-12-30T14:59:00Z' },
     // Genuine human-initiated top-level Orca Lead (userSendAt non-empty, plain human opening message)
     { id: humanLeadSid, phase:'running', title: '真人直开顶级团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:30:00Z', lastActivityAt: '2026-12-30T14:50:00Z' },
@@ -3334,7 +3334,7 @@ import {
                     id: 'l3-first',
                     role: 'user',
                     createdAt: '2026-12-30T13:05:00Z',
-                    agentMeta: { origin: { kind: 'orca', senderSessionId: l2ChimedSid, senderLabel: '二级协同（大七插话过）' } },
+                    agentMeta: { origin: { kind: 'orca', senderSessionId: l2ChimedSid, senderLabel: '二级协同（用户插话过）' } },
                     content: '[From Orca Lead] 推进核查。',
                   }],
                   hasMore: false,
@@ -3745,11 +3745,11 @@ import {
 // 44. v3.17.4: Paginated active Orca workers beyond rank #150 (crowded by archived history),
 // targeted get_task_digest backfill, and Chancery overview resident-worker completeness.
 {
-  const leadSid = '738774e9-ab1c-4273-a57d-adf15a66c1e0';
-  const vfxSid = 'e476af63-7272-48a1-81c0-f3a235300773';
-  const editorSid = 'ae2e9782-14b2-4bf5-b207-015cae82a897';
-  const aigcSid = 'fe6bd066-ca24-40a3-8a11-25d72171aa44';
-  const archivedPainterSid = 'd1b211f7-a204-47ca-b48b-70de93744893';
+  const leadSid = 'pg000000-0000-4000-8000-000000000001';
+  const vfxSid = 'pg000000-0000-4000-8000-000000000002';
+  const editorSid = 'pg000000-0000-4000-8000-000000000003';
+  const aigcSid = 'pg000000-0000-4000-8000-000000000004';
+  const archivedPainterSid = 'pg000000-0000-4000-8000-000000000005';
   const nowMs = Date.parse('2026-12-30T09:30:00Z');
   const isoAgoMin = (m) => new Date(nowMs - m * 60 * 1000).toISOString();
 
@@ -3758,10 +3758,10 @@ import {
   // #178 aigc_director (active, idle, 5 days ago -> rank #179!), #179 gpt_painter (archived, done).
   const allSessions = [
     {
-      id: leadSid, title: '中原过来人', status: 'active', source: 'bot',
-      companion: { id: 'bot_zy', role: 'canonical' }, orcaRole: 'lead',
-      createdAt: '2026-12-12T06:35:53Z', lastActivityAt: isoAgoMin(1),
-      messageCount: 6205, userSendAt: isoAgoMin(2), queuedCount: 0,
+      id: leadSid, title: '影视后期总控', status: 'active', source: 'bot',
+      companion: { id: 'bot_demo', role: 'canonical' }, orcaRole: 'lead',
+      createdAt: '2026-12-12T06:00:00Z', lastActivityAt: isoAgoMin(1),
+      messageCount: 620, userSendAt: isoAgoMin(2), queuedCount: 0,
     },
     {
       id: editorSid, title: 'Worker · 剪辑师 · editor', status: 'active', source: 'desktop',
@@ -3807,7 +3807,7 @@ import {
   const engine = createFlowEngine({
     now: () => nowMs,
     cindy: {
-      companions: { list: async () => ({ companions: [{ id: 'bot_zy', name: '中原过来人', interactions: [] }] }) },
+      companions: { list: async () => ({ companions: [{ id: 'bot_demo', name: '影视后期总控', interactions: [] }] }) },
       host: {
         async call(_, tool, args) {
           if (tool === 'list_sessions') {
@@ -3823,7 +3823,7 @@ import {
               structuredContent: {
                 ok: true,
                 tasks: [
-                  { id: leadSid, kind: 'companion', title: '中原过来人', phase: leadPhase, section: leadPhase === 'running' ? 'working' : null, status: 'active', source: 'bot', companion: { id: 'bot_zy', role: 'canonical' }, orcaRole: 'lead', lastActivityAt: isoAgoMin(1), userSendAt: isoAgoMin(2), queuedCount: 0 },
+                  { id: leadSid, kind: 'companion', title: '影视后期总控', phase: leadPhase, section: leadPhase === 'running' ? 'working' : null, status: 'active', source: 'bot', companion: { id: 'bot_demo', role: 'canonical' }, orcaRole: 'lead', lastActivityAt: isoAgoMin(1), userSendAt: isoAgoMin(2), queuedCount: 0 },
                 ],
               },
             };
@@ -3858,7 +3858,7 @@ import {
                 structuredContent: {
                   ok: true,
                   messages: [
-                    { id: 'm-latest', role: 'user', createdAt: isoAgoMin(2), content: '继续盯一下工牌模糊问题' },
+                    { id: 'm-latest', role: 'user', createdAt: isoAgoMin(2), content: '继续核对片尾字幕节奏' },
                   ],
                   hasMore: true,
                   nextCursor: 'lead-older',
