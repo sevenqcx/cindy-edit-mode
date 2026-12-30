@@ -1,6 +1,6 @@
 import {baseline} from './cardActivity.js';
-import {cascadeLineage, verifyTicket, protectedEntry, parentIds, batchReceipt, MAX_COMPLETIONS} from './cascade.js';
-import { excluded, listed, ownerId, groupOwners, scheduled, actionable, projectBranches } from './inbox.js';
+import {cascadeLineage, verifyTicket, protectedEntry, isPinnedEntry, parentIds, batchReceipt, MAX_COMPLETIONS} from './cascade.js';
+import { excluded, listed, ownerId, groupOwners, scheduled, actionable, projectBranches, allowedTaskSource } from './inbox.js';
 import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
 import { safeOrphanIdentity, safeOrphanRuntime, completionReceipt, isFinishedNode } from './completion.js';
@@ -332,84 +332,193 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
   // does not include all historical hand-offs. Walk both live and opening
   // links before any write, including ancestry missing from the task list.
   async function blockActiveAncestors(index,active) {
+    const waitingAncestors=new Set([...active].filter(id=>{
+      const r=index.get(id);
+      return r && (phase(r.phase)==='waiting' || hasPendingSignal(r) || pending(r).length);
+    }));
     let frontier=[...active];
     while (frontier.length) {
-      const parents=await limited(frontier,async id=>{
+      const pairs=await limited(frontier,async id=>{
         const row=index.get(id);
         if (!row || partnerName(row)) return [];
         const history=await must('get_chat_history',{session_ids:[id],roles:['user'],order:'asc',
           limit:1,include_rewound:false,include_full_history:false});
         if (!Array.isArray(history.messages)) throw Error('Missing dispatch history');
-        return [row.parentSessionId,row.inferredLead,dispatchSource(history.messages[0])];
+        const isWaiting=waitingAncestors.has(id);
+        return [row.parentSessionId,row.inferredLead,dispatchSource(history.messages[0])]
+          .filter(Boolean).map(parent=>({parent,isWaiting}));
       });
       frontier=[];
-      for (const parent of parents.flat()) {
-        if (!parent || !index.has(parent) || active.has(parent)) continue;
+      for (const {parent,isWaiting} of pairs.flat()) {
+        if (!index.has(parent)) continue;
+        if (isWaiting) waitingAncestors.add(parent);
+        if (active.has(parent)) continue;
         active.add(parent);
         frontier.push(parent);
       }
     }
+    return waitingAncestors;
   }
+
+  const reject = (reason, code = 'UNVERIFIED') => Object.assign(Error(reason || code), { code, reason: reason || code });
+  const hasPendingSignal = (x, depth = 0) => {
+    if (!x || typeof x !== 'object' || depth > 4) return false;
+    return !!(x.waiting || x.pendingQuestion || x.pending_question || x.pendingApproval ||
+      x.pending_approval || x.pendingApprovals?.length || x.pending_approvals?.length ||
+      x.pendingInteractions?.length || x.pending_interactions?.length || x.section === 'needs_attention' ||
+      (x.attention && !x.unread) ||
+      [x.activity, x.state].some(n => hasPendingSignal(n, depth + 1)));
+  };
+  const hasRunningSignal = (x, depth = 0) => {
+    if (!x || typeof x !== 'object' || depth > 4) return false;
+    return !!(x.running || x.active || x.currentTurnActive || x.current_turn_active ||
+      x.toolInFlight || x.tool_in_flight || Number(x.queuedCount || x.queued_count || 0) !== 0 ||
+      x.section === 'working' || ['running','queued'].includes(phase(x.phase || x.activity?.phase)) ||
+      [x.activity, x.state].some(n => hasRunningSignal(n, depth + 1)));
+  };
 
   async function safePlan(target, lastId = '', single = false) {
     const epoch=generation();
-    if (!local(foreground())) throw Error('Missing foreground');
+    if (!single && !local(foreground())) throw reject('STALE');
     const {index,view,active,evidence} = await collect(true);
-    await blockActiveAncestors(index,active);
+    const waitingAncestors = await blockActiveAncestors(index,active);
     const merge = view.merges.find(m => m.target === target && m.done);
-    if (!single && !merge) throw Error();
+    if (!single && !merge) throw reject('STALE');
     const selected=single ? cached?.view.nodes.find(n=>n.sessionId===target) : null;
     const inbox=selected?.inbox===true;
     const cascade=single && selected?.kind==='session' && !selected.ownerId && !selected.ticketOrigin;
     const lineage=cascade ? await cascadeLineage(index,evidence,limited,must,dispatchSource) : null;
-    if (lineage?.parents.has(target)) throw Error('Root changed');
+    if (lineage?.parents.has(target)) throw reject('STALE');
     const verifiedParent=new Map();
-    const eligible=(id,t)=>local(id) && id!==foreground() && !protectedRoot({id}) &&
-      !protectedEntry(t) && !completionConflict(t) && !ownerBlocked(t);
-    const protect=t=>inbox ? inboxProtected(t) : protectedRoot(t);
+    const eligible=(id,t)=>{
+      const allowCurrent=single && id===target;
+      return local(id) && (allowCurrent || id!==foreground()) &&
+        !protectedRoot({id},{allowCurrent}) &&
+        !protectedEntry(t,{allowCurrent}) &&
+        !completionConflict(t) && !ownerBlocked(t);
+    };
+    const protect=t=>inbox ? inboxProtected(t) : protectedRoot(t,{allowCurrent:single && t?.id===target});
     if (single) {
       const item=index.get(target);
-      if (!item || scheduled(item) || excluded(item) || partnerName(item) || protect(item) || item.source!=='desktop') throw Error();
+      if (!item) throw reject('STALE');
+      if (isPinnedEntry(item)) throw reject('PINNED');
+      if (scheduled(item) || excluded(item) || partnerName(item) || protect(item) || !allowedTaskSource(item.source))
+        throw reject(ownerBlocked(item) ? 'PENDING_APPROVAL' : 'PROTECTED');
       if (inbox && (item.section!=='inbox' || item.kind!=='task' || ownerId(item)!==selected.ownerId ||
-          item.attention && !item.unread)) throw Error();
+          item.attention && !item.unread)) {
+        throw reject(item.attention && !item.unread ? 'PENDING_APPROVAL' : 'STALE');
+      }
       if (item.parentSessionId || (selected?.kind==='ticket' && !selected.ownedTask)) {
         const sender=await firstDispatch(target,true);
-        if (!local(sender) || sender===target || (item.parentSessionId && sender!==item.parentSessionId)) throw Error();
+        if (!local(sender) || sender===target || (item.parentSessionId && sender!==item.parentSessionId)) throw reject('PROTECTED');
       }
     }
-    if (!index.get(target)?.lastActivityAt) throw Error('Missing activity');
-    const checked = new Set();
+    if (!index.get(target)?.lastActivityAt) throw reject('STALE');
+    const checked = new Set(), verifiedWorkers = new Set();
+    let denyReason = '';
+    const note = r => { if (!denyReason && r) denyReason = r; };
     const safe = async (id,path=new Set()) => {
-      if (path.has(id) || (cascade && checked.size+path.size>=MAX_COMPLETIONS && !checked.has(id))) return false;
-      if (checked.has(id)) return true;
+      const isChild = id !== target;
       const t = index.get(id);
-      if (!t || active.has(id) || t.errored || t.waiting || pending(t).length || ownerBlocked(t)) return false;
+      const archivedWorker = cascade && isChild && t && workerSession(t) && lineage.bridges.has(verifiedParent.get(id));
+      if (path.has(id)) { note(isChild ? 'CHILD_CONFLICT' : 'UNVERIFIED'); return false; }
+      if (archivedWorker) {
+        if (verifiedWorkers.has(id)) return true;
+        if (active.has(id) || t.errored || t.waiting || pending(t).length || ownerBlocked(t) || isPinnedEntry(t) || completionConflict(t)) {
+          note(t.waiting || pending(t).length || ownerBlocked(t) ? 'PENDING_APPROVAL' :
+            isPinnedEntry(t) ? 'PINNED' : active.has(id) || hasRunningSignal(t) ? 'ACTIVE_CHILDREN' : 'CHILD_CONFLICT');
+          return false;
+        }
+        const d = await must('get_task_digest',{session_id:id});
+        const q = await must('list_session_queue',{session_id:id});
+        if (d.session_id!==id || !available(d) || phase(d.phase)!=='done' || ownerBlocked(d) || isPinnedEntry(d) ||
+            completionConflict(d) || q.session_id!==id || q.active!==false || q.queued_count!==0 || !Array.isArray(q.queue) ||
+            q.queue.length || q.queue_block || q.queue_stall || q.queue_paused || q.graceful_stop_state ||
+            !['idle','done'].includes(phase(q.phase)) || d.device || d.tool_in_flight || d.currentTurnActive ||
+            d.active || d.running || d.pending_question!==null || d.queue_block || d.shared_task ||
+            d.pending_approval || d.pendingApproval || d.pending_approvals?.length || d.error || d.queued_count!==0 ||
+            (d.activity?.phase && phase(d.activity.phase)!=='done') || d.queue_paused) {
+          note(isPinnedEntry(d) ? 'PINNED' : hasPendingSignal(d) || ownerBlocked(d) ? 'PENDING_APPROVAL' :
+            q.active || q.queued_count || hasRunningSignal(d) ? 'ACTIVE_CHILDREN' : 'CHILD_CONFLICT');
+          return false;
+        }
+        const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
+        const hasDescendant = children.some(available) ||
+          [...index.values()].some(c=>c.parentSessionId===id || c.inferredLead===id) ||
+          (lineage.children.get(id)?.size > 0);
+        if (hasDescendant) { note('ACTIVE_CHILDREN'); return false; }
+        verifiedWorkers.add(id);
+        return true;
+      }
+      if (cascade && checked.size+path.size>=MAX_COMPLETIONS && !checked.has(id)) { note('CHILD_CONFLICT'); return false; }
+      if (checked.has(id)) return true;
+      if (!t || active.has(id) || t.errored || t.waiting || pending(t).length || ownerBlocked(t)) {
+        if (!t) note('STALE');
+        else if (t.waiting || pending(t).length || ownerBlocked(t) || waitingAncestors.has(id)) note('PENDING_APPROVAL');
+        else if (active.has(id) || hasRunningSignal(t)) {
+          note(isChild || (!hasRunningSignal(t) && !live(phase(t.phase))) ? 'ACTIVE_CHILDREN' : 'RUNNING');
+        }
+        else note(isChild ? 'CHILD_CONFLICT' : 'UNVERIFIED');
+        return false;
+      }
       if (cascade) {
         const session=evidence.get(id);
-        if (!session || session.status!=='active' || session.source!=='desktop' ||
+        if (!session || session.status!=='active' || !allowedTaskSource(session.source) ||
             !t.verified || t.kind!=='task' || !t.lastActivityAt || !eligible(id,t) ||
-            !eligible(id,session) || (t.attention && !t.unread)) return false;
+            !eligible(id,session) || (t.attention && !t.unread)) {
+          if (isPinnedEntry(t) || isPinnedEntry(session)) note('PINNED');
+          else if (hasPendingSignal(t) || hasPendingSignal(session)) note('PENDING_APPROVAL');
+          else if (hasRunningSignal(t) || hasRunningSignal(session)) note(isChild ? 'ACTIVE_CHILDREN' : 'RUNNING');
+          else note(isChild ? 'CHILD_CONFLICT' : 'PROTECTED');
+          return false;
+        }
       }
       const d = await must('get_task_digest',{session_id:id});
-      if (cascade && (!eligible(id,d) || parentIds(d).some(x=>x!==verifiedParent.get(id)))) return false;
+      if (cascade && (!eligible(id,d) || parentIds(d).some(x=>x!==verifiedParent.get(id)))) {
+        if (isPinnedEntry(d)) note('PINNED');
+        else if (hasPendingSignal(d) || ownerBlocked(d)) note('PENDING_APPROVAL');
+        else if (hasRunningSignal(d)) note(isChild ? 'ACTIVE_CHILDREN' : 'RUNNING');
+        else note(isChild ? 'CHILD_CONFLICT' : 'PROTECTED');
+        return false;
+      }
       // Worker metadata has no phase. Require both a quiet live queue and a
       // fresh, explicitly finished digest. Idle alone never proves completion.
       if (workerSession(t) && !t.phase) {
-        if (!['idle','done'].includes(t.workerPhase) || phase(d.phase)!=='done') return false;
+        if (!['idle','done'].includes(t.workerPhase) || phase(d.phase)!=='done') {
+          note(isChild ? 'ACTIVE_CHILDREN' : 'RUNNING');
+          return false;
+        }
         t.phase='done';
       }
-      if (ownerBlocked(d) || d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
-      if (single && id===target && (workerSession(d) || partnerName(d))) return false;
+      const allowCurrent = single && id === target;
+      if (ownerBlocked(d) || isPinnedEntry(d) || (!allowCurrent && (d.isCurrent || d.is_current)) || completionConflict(d) || completionConflict(t)) {
+        if (isPinnedEntry(d) || isPinnedEntry(t)) note('PINNED');
+        else if (ownerBlocked(d) || hasPendingSignal(d) || hasPendingSignal(t)) note('PENDING_APPROVAL');
+        else if (hasRunningSignal(d) || hasRunningSignal(t)) note(isChild ? 'ACTIVE_CHILDREN' : 'RUNNING');
+        else note(isChild ? 'CHILD_CONFLICT' : 'UNVERIFIED');
+        return false;
+      }
+      if (single && id===target && (workerSession(d) || partnerName(d))) { note('PROTECTED'); return false; }
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
-          pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
+          pendingInteractions:n.pendingInteractions || n.pending_interactions}))) {
+        if (hasPendingSignal(d) || hasPendingSignal(t)) note('PENDING_APPROVAL');
+        else if (hasRunningSignal(d) || hasRunningSignal(t)) note(isChild ? 'ACTIVE_CHILDREN' : 'RUNNING');
+        else note(isChild ? 'CHILD_CONFLICT' : 'UNVERIFIED');
+        return false;
+      }
       if (inbox || (cascade && (id!==target || lineage.children.has(id)))) {
         const q=await must('list_session_queue',{session_id:id});
         if ((cascade && !eligible(id,{...q,phase:undefined})) || q.session_id!==id || q.active!==false || q.queued_count!==0 || !Array.isArray(q.queue) ||
             q.queue.length || q.queue_block || q.queue_stall || q.queue_paused || q.graceful_stop_state ||
             !['idle','done'].includes(phase(q.phase)) || d.device || d.tool_in_flight || d.currentTurnActive ||
             d.active || d.running || d.pending_question!==null || d.queue_block || d.shared_task ||
-            d.pending_approval || d.pendingApproval || d.pending_approvals?.length) return false;
+            d.pending_approval || d.pendingApproval || d.pending_approvals?.length) {
+          if (hasPendingSignal(d) || hasPendingSignal(q)) note('PENDING_APPROVAL');
+          else if (q.active || q.queued_count || q.queue?.length || hasRunningSignal(d) || hasRunningSignal(q)) note(isChild ? 'ACTIVE_CHILDREN' : 'RUNNING');
+          else note(isChild ? 'CHILD_CONFLICT' : 'PROTECTED');
+          return false;
+        }
       }
       const history=await must('get_chat_history',{session_ids:[id],roles:['user'],order:'desc',limit:1,
         include_rewound:false,include_full_history:false});
@@ -417,13 +526,16 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       const msg=history.messages[0], origin=msg?.agentMeta?.origin;
       const outcome=msg?.agentMeta?.receipt_status || origin?.receipt_status || origin?.dispatchReceipt?.status ||
         msg?.agentMeta?.dispatchReceipt?.status || msg?.content?.receipt_status;
-      if (outcome && !['done','passed','succeeded'].includes(outcome)) return false;
+      if (outcome && !['done','passed','succeeded'].includes(outcome)) { note(isChild ? 'CHILD_CONFLICT' : 'UNVERIFIED'); return false; }
       if (d.session_id !== id || !available(d) || d.error || d.queued_count !== 0 ||
-          (d.activity?.phase && phase(d.activity.phase)!=='done') || d.queue_paused) return false;
+          (d.activity?.phase && phase(d.activity.phase)!=='done') || d.queue_paused) {
+        note(isChild ? 'CHILD_CONFLICT' : 'RUNNING');
+        return false;
+      }
       if (cascade && id!==target) {
         const messages=await list('get_chat_history','messages',{session_ids:[id],roles:['user'],
           order:'asc',limit:100,include_rewound:false,include_full_history:false});
-        if (!await verifyTicket(id,verifiedParent.get(id),t,messages,dispatchSource,lineage.reportsTo)) return false;
+        if (!await verifyTicket(id,verifiedParent.get(id),t,messages,dispatchSource,lineage.reportsTo)) { note('CHILD_CONFLICT'); return false; }
       }
       const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
       // A child outside the verified group must be checked, even when it was hidden on the canvas.
@@ -433,20 +545,34 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
         for (const [from,to] of cached.view.links) {
           if (from!==key(id)) continue;
           const child=cached.view.nodes.find(n=>n.id===to);
-          if (!child?.sessionId || child.phase!=='done') return false;
+          if (!child?.sessionId || child.phase!=='done') {
+            note(child?.phase==='waiting' || child?.pendingInteractions?.length ? 'PENDING_APPROVAL' : 'ACTIVE_CHILDREN');
+            return false;
+          }
           descendants.add(child.sessionId);
         }
       }
       for (const c of children.filter(available)) {
-        if (cascade && (!eligible(c.id,c) || parentIds(c).some(p=>p!==id))) return false;
-        if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c) || ownerBlocked(c)) return false;
+        if (cascade && (!eligible(c.id,c) || parentIds(c).some(p=>p!==id))) {
+          if (isPinnedEntry(c)) note('PINNED');
+          else if (hasPendingSignal(c)) note('PENDING_APPROVAL');
+          else if (hasRunningSignal(c)) note('ACTIVE_CHILDREN');
+          else note('CHILD_CONFLICT');
+          return false;
+        }
+        if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c) || ownerBlocked(c)) {
+          if (hasPendingSignal(c) || ownerBlocked(c)) note('PENDING_APPROVAL');
+          else if (hasRunningSignal(c) || ['running','queued'].includes(phase(c.phase))) note('ACTIVE_CHILDREN');
+          else note('CHILD_CONFLICT');
+          return false;
+        }
         descendants.add(c.id);
       }
       for (const child of descendants) {
         if (cascade) {
           const origins=lineage.parents.get(child);
           const direct=lineage.direct.get(child);
-          if (origins?.size!==1 || !origins.has(id) || direct?.size!==1) return false;
+          if (origins?.size!==1 || !origins.has(id) || direct?.size!==1) { note('CHILD_CONFLICT'); return false; }
           verifiedParent.set(child,[...direct][0]);
         }
         if (!await safe(child,new Set([...path,id]))) return false;
@@ -454,13 +580,14 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       checked.add(id);
       return true;
     };
-    if (!await safe(target)) throw Error();
+    if (!await safe(target)) throw reject(denyReason || 'UNVERIFIED');
     const choices = [];
     const ordered=single ? [{source:target,title:index.get(target).title}] : merge.rows.slice().sort((a,b)=>Number(a.source===lastId)-Number(b.source===lastId));
     for (const {source:id,title} of ordered) {
       const t = index.get(id);
-      if (!t.lastActivityAt || !t.title || id===foreground() || t.isCurrent || t.pinned || (!single && t.parentSessionId) || workerSession(t) ||
-          protect(t) || t.source !== 'desktop' || !await safe(id)) continue;
+      const allowCurrent = single && id === target;
+      if (!t.lastActivityAt || !t.title || (!allowCurrent && (id===foreground() || t.isCurrent)) || isPinnedEntry(t) || (!single && t.parentSessionId) || workerSession(t) ||
+          protect(t) || !allowedTaskSource(t.source) || !await safe(id)) continue;
       choices.push({id,title,stamp:t.lastActivityAt});
     }
     if (lastId) {
@@ -478,57 +605,74 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       if (cascade) await lineage.recheck(finalRows);
       for (const id of checked) {
         const s=finalIndex.get(id);
-        if (cascade && (!s || !eligible(id,s) || s.status!=='active' || s.source!=='desktop' ||
-            JSON.stringify(parentIds(s))!==JSON.stringify(parentIds(evidence.get(id))))) throw Error('Protected descendant');
-        if (!s || ownerBlocked(s) || (single && id===target && (partnerName(s) || protect(s) || s.isCurrent)) ||
-            s.pinned || completionConflict(s) || s.lastActivityAt!==index.get(id).sessionStamp ||
-            s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
+        if (cascade && (!s || !eligible(id,s) || s.status!=='active' || !allowedTaskSource(s.source) ||
+            JSON.stringify(parentIds(s))!==JSON.stringify(parentIds(evidence.get(id))))) {
+          throw reject(isPinnedEntry(s) ? 'PINNED' : 'STALE');
+        }
+        if (!s || ownerBlocked(s) || (single && id===target && (partnerName(s) || protect(s))) ||
+            isPinnedEntry(s) || completionConflict(s) || s.lastActivityAt!==index.get(id).sessionStamp ||
+            s.parentSessionId!==index.get(id).parentSessionId) {
+          throw reject(isPinnedEntry(s) ? 'PINNED' : 'STALE');
+        }
+      }
+      for (const id of verifiedWorkers) {
+        const s=finalIndex.get(id);
+        if (s && (ownerBlocked(s) || isPinnedEntry(s) || completionConflict(s) ||
+            s.lastActivityAt!==index.get(id).sessionStamp || s.parentSessionId!==index.get(id).parentSessionId)) {
+          throw reject('ACTIVE_CHILDREN');
+        }
       }
       for (const s of finalIndex.values()) {
-        if (parentIds(s).some(parent=>checked.has(parent) || connectedBridges.has(parent)) && !checked.has(s.id)) throw Error('New child');
-        if (inbox && workerSession(s) && !s.parentSessionId && !checked.has(s.id)) {
+        if (parentIds(s).some(parent=>checked.has(parent) || connectedBridges.has(parent)) && !checked.has(s.id) && !verifiedWorkers.has(s.id))
+          throw reject('ACTIVE_CHILDREN');
+        if (inbox && workerSession(s) && !s.parentSessionId && !checked.has(s.id) && !verifiedWorkers.has(s.id)) {
           const prior=index.get(s.id);
-          if (!prior?.inferredLead || checked.has(prior.inferredLead) ||
-              prior.sessionStamp!==s.lastActivityAt) throw Error('Unverified worker');
+          if (!prior?.inferredLead || checked.has(prior.inferredLead) || connectedBridges.has(prior.inferredLead))
+            throw reject('ACTIVE_CHILDREN');
+          if (prior.sessionStamp!==s.lastActivityAt && await firstDispatch(s.id,true)!==prior.inferredLead)
+            throw reject('STALE');
         }
       }
       const children=await list('list_tasks','tasks',{view:'all',origin_session_id:lastId,limit:100});
       if (children.some(c=>available(c) && (!checked.has(c.id) || phase(c.phase)!=='done' ||
-          completionConflict(c)))) throw Error('Children changed');
+          completionConflict(c)))) throw reject('ACTIVE_CHILDREN');
     }
     if (inbox) {
       const rows=await list('list_tasks','tasks',{view:'all',limit:100});
       for (const child of rows) {
         if (checked.has(child.id) && (ownerBlocked(child) || phase(child.phase)!=='done' || completionConflict(child) ||
-            child.lastActivityAt!==index.get(child.id).lastActivityAt)) throw Error('Subtree changed');
+            child.lastActivityAt!==index.get(child.id).lastActivityAt)) throw reject('STALE');
       }
       if (cascade) {
         for (const id of checked) {
           const match=rows.filter(t=>t.id===id);
           if (match.length!==1 || !eligible(id,match[0]) || match[0].kind!=='task' ||
               match[0].section!==index.get(id).section || match[0].attention && !match[0].unread)
-            throw Error('Changed descendant');
+            throw reject(isPinnedEntry(match[0]) ? 'PINNED' : 'STALE');
         }
-        if (rows.some(t=>!checked.has(t.id) && parentIds(t).some(x=>checked.has(x)))) throw Error('New task');
+        if (rows.some(t=>!checked.has(t.id) && parentIds(t).some(x=>checked.has(x)))) throw reject('ACTIVE_CHILDREN');
       }
       const matches=rows.filter(t=>t.id===target), t=matches[0];
       if (matches.length!==1 || t.kind!=='task' || t.section!=='inbox' || excluded(t) ||
-          t.isCurrent || t.pinned || t.lastActivityAt!==index.get(target).lastActivityAt ||
+          isPinnedEntry(t) || t.lastActivityAt!==index.get(target).lastActivityAt ||
           ownerId(t)!==selected.ownerId || phase(t.phase)!=='done' || completionConflict(t) ||
-          protect(t) || (t.attention && !t.unread)) throw Error('Inbox changed');
+          protect(t) || (t.attention && !t.unread)) throw reject(isPinnedEntry(t) ? 'PINNED' : 'STALE');
     }
-    if (generation()!==epoch) throw Error('Session state changed');
+    if (generation()!==epoch) throw reject('STALE');
     // Set insertion is postorder: every verified child precedes its parent.
     const ids=cascade ? [...checked] : [target];
     return {target,choices,stamp:index.get(target).lastActivityAt,ids,
-      proof:ids.map(id=>[id,verifiedParent.get(id),index.get(id).lastActivityAt,index.get(id).sessionStamp])};
+      proof:[
+        ...ids.map(id=>[id,verifiedParent.get(id),index.get(id).lastActivityAt,index.get(id).sessionStamp]),
+        ...[...verifiedWorkers].sort().map(id=>['worker',id,verifiedParent.get(id),index.get(id).sessionStamp])
+      ]};
   }
 
   async function dismissOrphan(node) {
     const target=node.sessionId, epoch=generation();
     const blocked={code:'UNVERIFIED'};
     const args={session_id:target};
-    const current=()=>local(foreground()) && foreground()!==target && generation()===epoch;
+    const current=()=>foreground()!==target && generation()===epoch;
     if (!current() || node.groupedApproval || node.pendingInteractions?.length ||
         node.isCoordinating || cached.view.links.some(pair=>pair.includes(node.id))) return blocked;
     // Use the unfiltered host indexes, including quiet parents and hidden
@@ -621,7 +765,7 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
   async function handle(args = {}) {
     const {action,target,id} = args;
     const reply = payload => ({ok:true,payload});
-    const fail = () => reply({code:'UNVERIFIED'});
+    const fail = reason => reply(reason ? {code:'UNVERIFIED',reason} : {code:'UNVERIFIED'});
     if (action==='activity') return reply(activity && cached && Array.isArray(args.ids)
       ? activity.updates(cached.view.nodes,args.ids) : []);
     if (action === 'read') {
@@ -658,7 +802,7 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       if (updating) await updating;
       if (action === 'dismiss') {
         const node=cached?.view.nodes.find(n=>n.sessionId===target);
-        if (!node || cached.view.partial || !node.lastActivityAt || String(node.lastActivityAt)!==id) return fail();
+        if (!node || cached.view.partial || !node.lastActivityAt || String(node.lastActivityAt)!==id) return fail('STALE');
         if (['error','stopped','interrupted'].includes(node.phase) &&
             ['ticket','session','worker'].includes(node.kind)) {
           const result=await dismissOrphan(node);
@@ -669,21 +813,43 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
           }
           return reply(result);
         }
-        if (node.phase!=='done' || !['ticket','session'].includes(node.kind)) return fail();
-        if (node.current || target===foreground()) return reply({code:'CURRENT'});
-        if (node.section!==undefined && !node.inbox) return fail();
+        if (node.kind==='partner') return fail('PROTECTED');
+        if (node.phase!=='done') {
+          let hasWaitingChild = false;
+          if (node.isCoordinating && cached?.view?.links?.length) {
+            const seen = new Set([node.id]);
+            for (const cur of seen) {
+              for (const [from, to] of cached.view.links) if (from === cur && !seen.has(to)) seen.add(to);
+            }
+            seen.delete(node.id);
+            for (const child of cached.view.nodes) {
+              if (seen.has(child.id) && (child.phase === 'waiting' || child.pendingInteractions?.length || child.groupedApproval)) {
+                hasWaitingChild = true;
+                break;
+              }
+            }
+          }
+          const reason = node.phase==='waiting' || node.pendingInteractions?.length || node.groupedApproval || hasWaitingChild
+            ? 'PENDING_APPROVAL'
+            : node.isCoordinating ? 'ACTIVE_CHILDREN' : 'RUNNING';
+          return fail(reason);
+        }
+        if (!['ticket','session'].includes(node.kind)) return fail('PROTECTED');
+        if (node.section!==undefined && !node.inbox) return fail('PROTECTED');
         const epoch=generation(), started=now();
         const plan=await safePlan(target,target,true);
-        if (plan.choices.length!==1 || generation()!==epoch || foreground()===target ||
-            (node.inbox ? inboxProtected : protectedRoot)(plan.choices[0]) || stampMs(plan.stamp)!==node.lastActivityAt) return fail();
+        if (plan.choices.length!==1 || generation()!==epoch ||
+            (node.inbox ? inboxProtected : t=>protectedRoot(t,{allowCurrent:true}))(plan.choices[0]) ||
+            stampMs(plan.stamp)!==node.lastActivityAt) return fail('STALE');
         const ids=plan.ids;
         if (ids.length>1) {
           const fresh=await safePlan(target,target,true);
           if (JSON.stringify(fresh)!==JSON.stringify(plan) || generation()!==epoch ||
               ids.length>MAX_COMPLETIONS || ids.at(-1)!==target ||
-              ids.some(id=>id===foreground() || protectedRoot({id}))) return fail();
+              ids.slice(0,-1).some(cid=>cid===foreground() || protectedRoot({id:cid})) ||
+              protectedRoot({id:target},{allowCurrent:true})) return fail('STALE');
         }
-        if (now()-started>25000) return fail();
+        if (now()-started>25000) return fail('STALE');
         cached=null;
         try {
           const raw=await write('complete_sessions',{session_ids:ids});
@@ -731,7 +897,9 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       const result = raw?.structuredContent || JSON.parse(raw?.content?.[0]?.text || '{}');
       return !raw?.isError && result.ok!==false && result.cancelled===true
         ? reply({changed:true}) : fail();
-    } catch { return fail(); }
+    } catch (err) {
+      return err?.code ? reply({code:err.code,...(err.reason?{reason:err.reason}:{})}) : fail();
+    }
     finally { busy=false; if (action!=='dismiss') cached=null; }
   }
   return handle;

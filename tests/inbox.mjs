@@ -49,9 +49,10 @@ function setup() {
     }
     throw Error(tool);
   }};
-  const engine=createFlowEngine({cindy:{host,companions:{list:async()=>({companions:[{id:'bot',name:'知微 📖',interactions:f.interactions||[]}]})}},
+  const engine=createFlowEngine({isVisible:id=>id===f.visible,cindy:{host,companions:{list:async()=>({companions:[{id:'bot',name:'知微 📖',interactions:f.interactions||[]}]})}},
     fetch:async(_,args)=>{if(args?.body)kv=JSON.parse(args.body);return Response.json(kv);}});
   engine.updateForegroundSession('fg','');
+  f.engine=engine;
   f.run=async(action,opts={})=>(await engine.handleFlowOverview({action,force:true,...opts})).payload;
   f.menu=async()=>(await engine.handleFlowSessions({sessionId:'fg'})).payload.sessions;
   f.dismiss=id=>f.run('dismiss',{target:id,id:String(Date.parse(get(id).lastActivityAt))});
@@ -131,19 +132,23 @@ for(const conflict of [{activity:{reviewStatus:'rejected'}},{state:{pendingQuest
     assert.deepEqual(f.writes,[],JSON.stringify({id,conflict}));
   }
 }
-for(const risk of ['current','live','queue','canonical','approval','snooze','owner','approvalUnknown']) {
+for(const risk of ['live','queue','canonical','approval','snooze','owner','approvalUnknown','pinned']) {
   const f=setup();
   f.get('zh').phase='running';
-  if(risk==='current')f.get('main').isCurrent=true;
   if(risk==='live')f.get('closed').phase='running';
   if(risk==='queue')f.queue={main:{queued_count:1}};
   if(risk==='approval')f.interactions=[{ref:'q',kind:'permission'}];
   if(risk==='snooze')f.change=()=>{f.get('main').section='snoozed';};
   if(risk==='owner')f.change=()=>{f.get('owned').ownerBotId='other';};
   if(risk==='approvalUnknown')f.get('owned').ownerBotId='missing';
+  if(risk==='pinned')f.get('main').pinned=true;
   await f.run('read');
-  await f.dismiss(risk==='canonical'?'zh':['approval','owner','approvalUnknown'].includes(risk)?'owned':'main');
+  const res=await f.dismiss(risk==='canonical'?'zh':['approval','owner','approvalUnknown'].includes(risk)?'owned':'main');
   assert.deepEqual(f.writes,[],risk);
+  if(risk==='pinned')assert.equal(res.reason,'PINNED');
+  if(risk==='live')assert.equal(res.reason,'ACTIVE_CHILDREN');
+  if(risk==='queue')assert.equal(res.reason,'RUNNING');
+  if(risk==='approval')assert.equal(res.reason,'PENDING_APPROVAL');
 }
 for (const mode of ['first','late','grandchild','owner']) {
   const f=setup();
@@ -334,3 +339,101 @@ for (const risk of ['done','failed','blocked','unknown','foreign','working','con
   assert.deepEqual(f.batches,risk==='done'?[['leaf','closed','main']]:[],risk);
 }
 console.log('Cascade regression PASS: archived opening links, ownership changes, child receipts, working veto');
+
+// v3.17.2: Complete linkage from Chancery (empty foreground or foreground === target)
+// and right-sidebar Global across desktop/plugin/mobile sources, 10 archived children
+// including archived Orca leads with finished residual workers, and unrelated busy workers.
+for (const fgMode of ['empty', 'same', 'visible', 'isCurrent']) {
+  for (const source of ['desktop', 'plugin', 'mobile']) {
+    const f = setup();
+    const bridge = f.task('bridge', { title: '总控桥', source, unread: true, attention: true, isCurrent: fgMode === 'isCurrent' });
+    f.rows.push(bridge);
+    for (let i = 0; i < 10; i++) {
+      f.rows.push(f.task('hist' + i, { status: 'archived', section: 'archived', parentSessionId: 'bridge', userSendAt: null }));
+    }
+    // Archived Orca lead under bridge still has a finished active Orca worker (exact Cindy runtime shape).
+    f.rows.push(f.task('histLead', { status: 'archived', section: 'archived', orcaRole: 'lead', userSendAt: null }));
+    const residualWorker = f.task('histWorker', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+    f.rows.push(residualWorker);
+    // An unrelated running worker under another lead ticks lastActivityAt during verification.
+    const unrelatedWorker = f.task('otherWorker', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+    f.rows.push(unrelatedWorker);
+    f.messages = {
+      histLead: [assigned('bridge')],
+      histWorker: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'histLead' } } }],
+      otherWorker: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'working' } } }],
+    };
+    f.queue = {
+      histWorker: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+      otherWorker: { active: true, phase: 'running', queued_count: 0, queue: [] },
+    };
+    f.digest = {
+      bridge: { phase: 'finished', isCurrent: fgMode === 'isCurrent' },
+      histWorker: { phase: 'finished' },
+    };
+    f.change = () => { unrelatedWorker.lastActivityAt = '2026-12-30T02:20:05Z'; };
+    if (fgMode === 'empty') {
+      const bare = createFlowEngine({
+        isVisible: id => fgMode === 'visible' && id === 'bridge',
+        cindy: { host: { call: async (_, tool, a) => {
+          const id = a.session_id || a.session_ids?.[0], t = f.get(id);
+          const ok = data => ({ structuredContent: { ok: true, ...data } });
+          if (tool === 'list_sessions') return ok({ sessions: f.rows.map(({ phase, section, ownerBotId, ...r }) => r) });
+          if (tool === 'list_tasks') return ok({ tasks: f.rows.filter(r => !r.orcaRole && r.status !== 'archived' && (!a.origin_session_id || r.parentSessionId === a.origin_session_id)) });
+          if (tool === 'get_chat_history') {
+            const msgs = f.messages[id] || [];
+            return ok({ messages: (a.order === 'asc' ? msgs : msgs.slice().reverse()).slice(0, a.limit) });
+          }
+          if (tool === 'list_session_queue') return ok({ session_id: id, active: false, queued_count: 0, queue: [], phase: t?.phase || 'completed', ...f.queue[id] });
+          if (tool === 'get_task_digest') { f.change?.(); return ok({ session_id: id, phase: 'finished', queued_count: 0, pending_question: null, ...f.digest[id] }); }
+          if (tool === 'complete_sessions') {
+            f.batches.push(a.session_ids);
+            const changed = a.session_ids.map(sid => { const r = f.get(sid); r.section = 'archived'; r.status = 'archived'; return { session_id: sid, mode: 'archived' }; });
+            return ok({ count: changed.length, changed });
+          }
+          throw Error(tool);
+        } }, companions: { list: async () => ({ companions: [{ id: 'bot', name: '知微 📖', interactions: [] }] }) } },
+        fetch: async () => Response.json({}),
+      });
+      await bare.handleFlowOverview({ action: 'read', force: true });
+      const res = (await bare.handleFlowOverview({ action: 'dismiss', target: 'bridge', id: String(Date.parse(bridge.lastActivityAt)) })).payload;
+      assert.equal(res.mode, 'archived', fgMode + ':' + source);
+      assert.deepEqual(f.batches, [['bridge']], fgMode + ':' + source);
+    } else {
+      if (fgMode === 'same') f.engine.updateForegroundSession('bridge', '');
+      if (fgMode === 'visible') f.visible = 'bridge';
+      await f.run('read');
+      const res = await f.dismiss('bridge');
+      assert.equal(res.mode, 'archived', fgMode + ':' + source);
+      assert.deepEqual(f.batches, [['bridge']], fgMode + ':' + source);
+      assert(!(await f.run('read')).nodes.some(n => n.sessionId === 'bridge'));
+    }
+  }
+}
+
+// Disallowed sources and live residual worker under archived lead MUST still block with zero writes.
+for (const badSource of ['scheduler', 'plugin-page', 'fork', 'review', 'remote', 'bot', '']) {
+  const f = setup();
+  f.get('main').source = badSource;
+  await f.run('read');
+  const res = await f.dismiss('main');
+  assert.deepEqual(f.batches, [], 'badSource:' + badSource);
+  assert.equal(res.code, 'UNVERIFIED');
+}
+{
+  const f = setup();
+  f.rows.push(f.task('histLead', { status: 'archived', section: 'archived', orcaRole: 'lead', userSendAt: null }));
+  f.rows.push(f.task('liveResidual', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null }));
+  f.messages = {
+    histLead: [assigned('main')],
+    liveResidual: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'histLead' } } }],
+  };
+  f.queue = { liveResidual: { active: true, phase: 'running', queued_count: 0, queue: [] } };
+  f.digest = { liveResidual: { phase: 'running', active: true } };
+  await f.run('read');
+  const res = await f.dismiss('main');
+  assert.deepEqual(f.batches, []);
+  assert.equal(res.code, 'UNVERIFIED');
+  assert.equal(res.reason, 'ACTIVE_CHILDREN');
+}
+console.log('v3.17.2 complete linkage PASS: empty/same/visible/isCurrent foreground, desktop/plugin/mobile, 10 archived + residual worker, negative guards');

@@ -1,5 +1,5 @@
 import {createCardActivity} from './cardActivity.js';
-import {menuRoots,excluded,listed,scheduled,ownerId} from './inbox.js';
+import {menuRoots,excluded,listed,scheduled,ownerId,allowedTaskSource} from './inbox.js';
 import { createCanvasState } from './canvasState.js';
 import { parseWorkerTitle } from './workerName.js';
 import { safeBase, toolInput, visibleText } from './feedText.js';
@@ -5758,9 +5758,9 @@ export function createFlowEngine(deps = {}) {
     overviewRounds, completionConflict,
     reconcile: (nodes,at)=>canvasState({reconcile:{ids:new Set(nodes.map(n=>n.id)),at}}).catch(()=>{}),
     inboxProtected(t) {
-      if (deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || t.isCanonicalCompanion ||
+      if (isOrcaMember(t) || isCompanionRoot(t) || t.isCanonicalCompanion ||
           t.kind==='companion' || (t.companion && t.companion.role!=='clone') ||
-          (t.source && t.source!=='desktop') || t.remote || t.deviceId || t.orcaRemoteLead) return true;
+          (t.source && !allowedTaskSource(t.source)) || t.remote || t.deviceId || t.orcaRemoteLead) return true;
       return ownerBlocked(t);
     },
     orphanProtected(t) {
@@ -5787,7 +5787,7 @@ export function createFlowEngine(deps = {}) {
     phase: mapPhaseString, limited: mapLimited, now: getNow,
     foreground: () => foregroundSession.sessionId,
     generation: () => [overviewGeneration, foregroundSession.seq, deps.visibleRevision?.()].join('/'),
-    protectedRoot: t => deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
+    protectedRoot: (t, opts) => (!opts?.allowCurrent && deps.isVisible?.(t.id)) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
     refresh: strict => refreshCompanions(strict),
     pending(t) {
       // A creator bot may own many unrelated tasks. Only use explicit membership.

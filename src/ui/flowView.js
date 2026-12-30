@@ -1891,8 +1891,8 @@ export function createFlowViewController({
             </button>
           ` : ''}
           ${node.kind !== 'lead' && !node.approvalGroup ? `
-            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? overview.t('收起主对话时，核验通过后将一并处理全部完工子工单。核验不通过时仅隐藏卡片','Mark eligible tasks handled. Otherwise hide on the global canvas only.') : txt.btnDismissTip)}">
-              <span>${esc(state.global && node.inbox && node.phase==='done' && node.kind!=='partner' && !node.current ?
+            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? (node.inbox && ['session','ticket'].includes(node.kind) ? overview.t('将此待处理任务及名下已完工子工单同步标为已处理；若存在运行中、待拍板或受保护冲突，将保留卡片并提示原因','Complete this inbox task and finished tickets in the sidebar; keeps the card and explains if blocked.') : overview.t('核验通过时同步归档，否则仅在画布隐藏','Archive when verified, otherwise hide on the canvas only.')) : txt.btnDismissTip)}">
+              <span>${esc(state.global && node.inbox && node.phase==='done' && ['session','ticket'].includes(node.kind) ?
                 (node.kind==='session' ? overview.t('收起主对话及子工单','Close conversation and tickets') :
                   overview.t('收起并标为已处理','Hide and mark handled')) : txt.btnDismiss)}</span>
             </button>
@@ -3530,28 +3530,20 @@ export function createFlowViewController({
         if (!target || original.approvalGroup) return;
         const at=Date.now();
         let mode, result, message=txt.dismissedToast;
+        const isInboxTask=original.inbox===true && ['session','ticket'].includes(original.kind);
         const orphan=['error','interrupted','stopped'].includes(original.phase) &&
           ['worker','session','ticket'].includes(original.kind);
-        if (original.current && original.phase==='done') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
-        if (orphan) message=overview.t('仅在画布收起，未能确认已无上级和待处理事项','Hidden only. Could not verify orphan status and inactivity.');
-        if (!original.current && !state.overview.partial && !original.archived && original.lastActivityAt &&
-            (orphan || (original.phase==='done' && ['ticket','session'].includes(original.kind)))) {
+        if (orphan && !isInboxTask) message=overview.t('仅在画布收起，未能确认已无上级和待处理事项','Hidden only. Could not verify orphan status and inactivity.');
+        const canRequestDismiss=!state.overview?.partial && !original.archived && original.lastActivityAt &&
+          (orphan || isInboxTask || (original.phase==='done' && ['ticket','session'].includes(original.kind)));
+        if (canRequestDismiss) {
           dismissing.add(target);
           try {
             result=await callTool('flow_overview',{action:'dismiss',target,id:String(original.lastActivityAt)});
             if (['archived','handled'].includes(result?.mode)) mode=result.mode;
-          } catch {} finally { dismissing.delete(target); }
-          if (mode && result?.total>1) {
-            const count=result.total, archived=result.archivedCount;
-            message=archived===count
-              ? overview.t('主对话和 '+(count-1)+' 个子工单已全部归档','Archived the conversation and '+(count-1)+' tickets.')
-              : overview.t('已归档 '+archived+' 项，另有 '+(count-archived)+' 项仅标为已处理',archived+' archived, '+(count-archived)+' marked handled only.');
-          } else if (mode==='archived') message=orphan ? overview.t('已收起并自动归档无主停摆任务','Hidden and archived the stopped orphan task.') : txt.archivedToast;
-          else if (mode==='handled') message=txt.handledToast;
-          else if (result?.code==='CURRENT') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
-          else if (result?.code==='UNVERIFIED' && !orphan) message=overview.t('仅在画布收起，未通过安全核验，左侧状态不变','Hidden only. Safety checks did not pass.');
-          else if (result?.code==='HOST_REFUSED') message=overview.t('已收起，宿主未确认归档','Hidden. Host did not confirm archival.');
-          else if (!orphan || result?.code!=='UNVERIFIED') message=txt.localToast;
+          } catch {
+            result={code:'NO_RECEIPT',total:1};
+          } finally { dismissing.delete(target); }
         }
         if (result?.code==='PARTIAL' || (result?.code==='NO_RECEIPT' && result.total>1)) {
           const count=result.done?.length || 0;
@@ -3560,6 +3552,36 @@ export function createFlowViewController({
           void overview.read(true);
           return;
         }
+        if (mode) {
+          if (result?.total>1) {
+            const count=result.total, archived=result.archivedCount;
+            message=archived===count
+              ? overview.t('主对话和 '+(count-1)+' 个子工单已全部归档','Archived the conversation and '+(count-1)+' tickets.')
+              : overview.t('已归档 '+archived+' 项，另有 '+(count-archived)+' 项仅标为已处理',archived+' archived, '+(count-archived)+' marked handled only.');
+          } else if (mode==='archived') message=orphan ? overview.t('已收起并自动归档无主停摆任务','Hidden and archived the stopped orphan task.') : txt.archivedToast;
+          else message=txt.handledToast;
+        } else if (isInboxTask) {
+          // Never hide a sidebar inbox task into local 已收尾 if complete_sessions did not succeed.
+          const reason=result?.reason || result?.code || (state.overview?.partial ? 'STALE' : 'UNVERIFIED');
+          if (reason==='ACTIVE_CHILDREN') message=overview.t('仍有子任务在运行，暂不能标为已处理','Subtasks are still running. Cannot mark handled yet.');
+          else if (reason==='RUNNING') message=overview.t('任务仍在运行中，暂不能标为已处理','Task is still running. Cannot mark handled yet.');
+          else if (reason==='PENDING_APPROVAL') message=overview.t('仍有待拍板事项，暂不能标为已处理','Pending approvals or questions remain. Cannot mark handled yet.');
+          else if (reason==='PINNED') message=overview.t('已置顶任务暂不能归档','Pinned tasks cannot be archived.');
+          else if (reason==='PROTECTED') message=overview.t('受保护或特殊类型任务，请到左侧栏处理','Protected or special task. Please handle it in the sidebar.');
+          else if (reason==='CHILD_CONFLICT') message=overview.t('存在异常或未核验子工单，暂不能联动归档','Unverified or failed child tickets found. Cannot archive together.');
+          else if (reason==='STALE' || reason==='PRECONDITION_FAILED') message=overview.t('任务状态刚有变化，已保留卡片并刷新','Task state just changed. Keeping card and refreshing.');
+          else if (reason==='CURRENT') message=overview.t('宿主暂不支持归档当前会话，请到左侧栏处理','Host declined archiving the current chat. Please handle it in the sidebar.');
+          else if (reason==='NO_RECEIPT') message=overview.t('未收到宿主归档回执，已保留卡片，请刷新核对左侧栏','No archival receipt from host. Card kept; refresh to verify.');
+          else if (result?.code && result.code!=='UNVERIFIED') message=overview.t('宿主未确认归档，已保留卡片以与左侧栏保持一致','Host declined archival. Keeping card in sync with sidebar.');
+          else message=overview.t('未通过安全核验，已保留卡片以与左侧栏保持一致','Safety check did not pass. Keeping card in sync with sidebar.');
+          onToast(message,4000);
+          if (['STALE','PRECONDITION_FAILED','NO_RECEIPT','HOST_REFUSED','UNKNOWN'].includes(reason) ||
+              (result?.code && result.code!=='UNVERIFIED')) void overview.read(true);
+          return;
+        } else if (result?.code==='CURRENT') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
+        else if (result?.code==='UNVERIFIED' && !orphan) message=overview.t('仅在画布收起，未通过安全核验，左侧状态不变','Hidden only. Safety checks did not pass.');
+        else if (result?.code==='HOST_REFUSED') message=overview.t('已收起，宿主未确认归档','Hidden. Host did not confirm archival.');
+        else if (result && (!orphan || result.code!=='UNVERIFIED')) message=txt.localToast;
         if (mode) {
           const removed=new Set(result.done || [target]);
           const map=dismissStore.readMap(GLOBAL_KEY);

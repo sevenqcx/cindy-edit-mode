@@ -1,4 +1,4 @@
-import {excluded, scheduled} from './inbox.js';
+import {allowedTaskSource, excluded, scheduled} from './inbox.js';
 
 // Cindy 0.1.216 prechecks the list, then mutates in request order. It may
 // return an already committed prefix on failure. Never split or retry it.
@@ -7,16 +7,24 @@ const valid=id=>typeof id==='string' && /^[\w-]{1,128}$/.test(id);
 export const parentIds=t=>[t?.parentSessionId,t?.parent_session_id,t?.originSessionId,
   t?.origin_session_id,t?.leadSessionId,t?.orcaLeadSessionId].filter(Boolean);
 
-export function protectedEntry(t) {
+export function isPinnedEntry(t) {
+  if (!t || typeof t!=='object') return false;
+  if ([t.activity,t.state].some(x=>x && typeof x==='object' && isPinnedEntry(x))) return true;
+  return !!(t.pinned || t.pinnedAt || t.isPinned || t.is_pinned || t.pinned_at);
+}
+
+export function protectedEntry(t, { allowCurrent = false } = {}) {
   if (!t || typeof t!=='object') return true;
-  if ([t.activity,t.state].some(x=>x && typeof x==='object' && protectedEntry(x))) return true;
+  if ([t.activity,t.state].some(x=>x && typeof x==='object' && protectedEntry(x, { allowCurrent }))) return true;
+  const currentBlocked=!allowCurrent && (t.isCurrent || t.is_current || t.isCurrentSession ||
+    t.is_current_session || t.isForeground || t.is_foreground);
   return ['working','needs_attention'].includes(t.section) || excluded(t) || scheduled(t) || t.protected || t.isProtected || t.is_protected ||
-    t.pinned || t.pinnedAt || t.isPinned || t.is_pinned || t.pinned_at || t.isCurrent || t.is_current || t.isCurrentSession || t.is_current_session || t.isForeground || t.is_foreground ||
+    isPinnedEntry(t) || currentBlocked ||
     t.isCanonicalCompanion || t.kind==='companion' || t.taskKind==='companion' || t.task_kind==='companion' ||
     t.companion || t.companionId || t.ownerBotId || t.owner_bot_id || t.orcaRole==='worker' ||
     t.taskKind==='orca_worker' || t.task_kind==='orca_worker' || t.device || t.deviceId || t.remote ||
     t.orcaRemoteLead || t.shared_task || t.shared || t.following || t.hasWorktree || t.worktreePath ||
-    t.imInboxBound || t.forkedAtMessageId || (t.source && t.source!=='desktop');
+    t.imInboxBound || t.forkedAtMessageId || (t.source && !allowedTaskSource(t.source));
 }
 
 // An origin-filtered result or diagram link may be a later handoff to an
@@ -31,16 +39,23 @@ function receiptFields(msg) {
   return statuses.filter(v=>v!=null);
 }
 
-async function openingParent(row,must,sender) {
+async function openingInfo(row,must,sender) {
   const h=await must('get_chat_history',{session_ids:[row.id],roles:['user'],order:'asc',limit:1,
     include_rewound:false,include_full_history:false});
   if (!Array.isArray(h.messages)) throw Error('Unverified opening');
   const first=h.messages[0];
-  if (!first) return '';
+  if (!first) return {parent:'',human:false};
   if (first.role!=='user' || (first.sessionId && first.sessionId!==row.id)) throw Error('Mismatched history');
   // The request.sessionId on a receipt is the recipient, not a dispatch.
-  if (receiptFields(first).length) return '';
-  return sender(first) || first.agentMeta?.autoReviewUserText?.request?.sessionId || '';
+  if (receiptFields(first).length) return {parent:'',human:false};
+  const parent=sender(first) || first.agentMeta?.autoReviewUserText?.request?.sessionId || '';
+  const originKind=first.agentMeta?.origin?.kind;
+  const human=!parent && (!originKind || originKind==='user');
+  return {parent,human};
+}
+
+async function openingParent(row,must,sender) {
+  return (await openingInfo(row,must,sender)).parent;
 }
 
 export async function cascadeLineage(index, evidence, limited, must, sender) {
@@ -60,10 +75,11 @@ export async function cascadeLineage(index, evidence, limited, must, sender) {
   // Read archived records only when an unarchived descendant needs that
   // path. Never include the archived intermediates in the write list.
   async function archivedLink(row) {
-    const opening=await openingParent(row,must,sender);
+    const {parent:opening,human}=await openingInfo(row,must,sender);
     const ids=new Set([...parentIds(row),opening].filter(Boolean));
     if (ids.size>1 || (ids.size && !valid([...ids][0]))) throw Error('Ambiguous archived parent');
-    if (!ids.size && !row.userSendAt && !row.user_send_at) throw Error('Unknown archived origin');
+    if (!ids.size && !row.userSendAt && !row.user_send_at && !human && !scheduled(row) && row.kind!=='companion')
+      throw Error('Unknown archived origin');
     return {parent:[...ids][0],opening,metadata:parentIds(row)};
   }
   let frontier=new Set([...direct.values()].flatMap(ids=>[...ids]));
@@ -133,6 +149,10 @@ export function batchReceipt(raw,ids) {
   const failed=raw?.isError || r?.ok!==true;
   const changed=failed ? r?.data?.changed : r?.changed;
   const unknown={code:'NO_RECEIPT',total:ids.length};
+  if (failed && (!Array.isArray(changed) || changed.length===0) && !r?.data?.partial) {
+    const code=r?.errorCode || raw?.errorCode;
+    if (code) return {code,total:ids.length};
+  }
   if (!Array.isArray(changed) || changed.length>ids.length ||
       changed.some((c,i)=>c?.session_id!==ids[i] || !['handled','archived'].includes(c.mode))) return unknown;
   const done=changed.map(c=>c.session_id);

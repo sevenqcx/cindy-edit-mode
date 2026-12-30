@@ -32,14 +32,14 @@ Working on complex projects and long drafts with multiple agents usually hits tw
 
 Open **Chancery** in the left navigation to view all active workflows and pending decisions. The right sidebar retains session switching and document editing.
 
-**协同编辑台 v3.17.1** (formerly 「编辑模式」) upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
+**协同编辑台 v3.17.2** (formerly 「编辑模式」) upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
 - Stay in one panel as you switch tasks or companion chats—the sidebar stays open and follows automatically;
 - Monitor teams, independent tickets, subtasks, and cross-session handoffs on a vertical pipeline canvas with circular corner approval seals, review and answer companion approvals/questions right inside the drawer or live progress modal, or launch members directly from the canvas;
 - Switch to the **Document** tab anytime for frameless Word/Markdown/TXT/SRT/HTML/PDF editing, controlled inline AI rewrites with clear pre-send disclosure, and 2-second bidirectional local sync.
 
 ---
 
-## Highlights in v3.17.1: Vertical Live Workflow Canvas & In-Place Approval
+## Highlights in v3.17.2: Vertical Live Workflow Canvas & In-Place Approval
 
 Chancery and All open with the entire tree centered and expanded. Manual folds survive updates. Cards show live activity and roots with running or queued tasks show Coordinating. Unlock to reorder roots and lock to keep that order. Active partners appear first in violet when they or their teams are working, queued, awaiting approval or reporting errors. Scheduled tasks and completed orphan tickets stay out of all three views. Roots and sibling branches follow creation order unless you drag roots into a custom order. Expand each summary to review its workers and tickets. Chancery, All and the switcher show inbox and working tasks. Closing a main conversation checks all ordinary child tickets, then submits one children-first batch of at most 50 sessions. Unsafe or ambiguous trees stay untouched. Partial host receipts report the confirmed count. Only temporary hides remain in Completed in global views. Find handled tasks in the sidebar. Both global views share hidden cards and manual order. Dismissing a failed or stopped task can archive it after verifying its parent was removed or archived and no pending work or live children remain. Eligible completed tickets and chats can also be archived or marked handled.
 
@@ -110,7 +110,7 @@ Click the shared chat chip to see the queue in execution order. Double-click a s
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send scope notice and an independent opt-in checkbox right above the submit button; nothing is sent until you explicitly submit.
   - Version 3.12 adds task control (`control`). Hiding a finished independent ticket also marks it complete in the inbox. Pinned, worktree, IM-linked and active automation tasks stay unarchived. Workers with a live lead are hidden on the canvas only. Restore returns the card to the canvas without reopening the task.
-  - Version 3.17.1 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
+  - Version 3.17.2 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
 
 ---
 

@@ -267,10 +267,17 @@ with sync_playwright() as pw:
             refresh(p)
             assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-zh'
             assert card(p,'deliver').count()==1
+    def blocked_keep(p,sid,msg):
+        card(p,sid).locator('.wf-role-name').click()
+        p.locator('.wf-drawer-dismiss-btn').click()
+        p.locator('#toast').get_by_text(msg).wait_for()
+        assert card(p,sid).count()==1,sid
+        assert not p.locator('[data-flow-action=open-wrapped]').count(),sid
+        p.locator('[data-flow-action=close-drawer]').click()
     host.evaluate("()=>meta.push({...find('rh'),id:'ancestor',title:'首派来源'},{...find('temp'),id:'nested',title:'追问后子单'})")
     refresh(main)
     card(main,'nested').wait_for()
-    hide(main,'ancestor')
+    blocked_keep(main,'ancestor','仍有子任务在运行')
     assert host.evaluate('writes')==[]
     host.evaluate("()=>{find('ancestor').status='archived';find('nested').status='archived'}")
     refresh(main)
@@ -319,14 +326,26 @@ with sync_playwright() as pw:
     card(side,'goodTree').locator('.wf-subtree-toggle').click()
     refresh(side)
     assert card(side,'goodTreeLeaf').count()==0 and card(main,'goodTreeLeaf').count()==1
-    hide(main,'busyTree')
-    hide(side,'waitTree')
+    blocked_keep(main,'busyTree','仍有子任务在运行')
+    blocked_keep(side,'waitTree','仍有待拍板事项')
     assert host.evaluate('writes')==[]
     hide(side,'goodTree')
     assert host.evaluate('writes')==[['goodTreeLeaf','goodTreeSub','goodTree']]
     assert '2 个子工单已全部归档' in side.locator('#toast').inner_text()
     refresh(main)
     for sid in ['goodTree','goodTreeSub','goodTreeLeaf']:assert not card(main,sid).count()
+    # Right-sidebar Global can also archive the currently-open finished inbox conversation (plugin source).
+    host.evaluate('''()=>{
+      meta.push({id:'currentDone',title:'当前已完工插件对话',kind:'task',source:'plugin',status:'active',
+        createdAt:6,lastActivityAt:2100,userSendAt:100,queuedCount:0,phase:'completed',section:'inbox',isCurrent:true});
+      listeners.forEach(fn=>fn({type:'ui-consumers',consumers:[{id:'titlebar-editor',sessionId:'currentDone'}]}));
+    }''')
+    refresh(side)
+    hide(side,'currentDone')
+    assert host.evaluate('writes.at(-1)')==['currentDone']
+    assert not side.locator('[data-flow-action=open-wrapped]').count()
+    refresh(main)
+    assert not card(main,'currentDone').count()
     host.evaluate('''()=>{
       const assigned=senderSessionId=>({role:'user',agentMeta:{origin:{kind:'session',senderSessionId}}});
       for(const id of ['busyArchive','doneArchive','workingTree','realReceipt','badReceipt']){
@@ -342,8 +361,10 @@ with sync_playwright() as pw:
     }''')
     refresh(main)
     assert '进行中' in card(main,'workingTreeLeaf').inner_text()
-    for sid in ['busyArchive','workingTree','badReceipt']:hide(main,sid)
-    assert host.evaluate('writes.length')==1
+    blocked_keep(main,'busyArchive','仍有子任务在运行')
+    blocked_keep(main,'workingTree','仍有子任务在运行')
+    blocked_keep(main,'badReceipt','存在异常或未核验子工单')
+    assert host.evaluate('writes.length')==2
     hide(main,'doneArchive')
     assert host.evaluate('writes.at(-1)')==['doneArchiveLeaf','doneArchive']
     refresh(main)
@@ -355,7 +376,7 @@ with sync_playwright() as pw:
     card(main,'partialTree').locator('.wf-role-name').click()
     main.locator('.wf-drawer-dismiss-btn').click()
     main.locator('#toast').get_by_text('仅确认处理 1/3 项，请核对左侧收件箱').wait_for()
-    assert host.evaluate("writes.length===4 && find('partialTree').status==='active' && find('partialTreeLeaf').status==='archived'")
+    assert host.evaluate("writes.length===5 && find('partialTree').status==='active' && find('partialTreeLeaf').status==='archived'")
     assert not errors,errors
     print('Chromium PASS visible and folded subtree, pending/running zero writes, partial receipt, no retry')
     browser.close()

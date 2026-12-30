@@ -276,7 +276,7 @@ for (const risk of ['none','ticket','worker','pinned','current','liveChild','rac
   if (risk==='liveChild') f.get('child').parentSessionId=t.id;
   if (risk==='race') f.onDigest=id=>{if(id===t.id)t.lastActivityAt='changed';};
   const res=await f.run('dismiss',{target:t.id,id:String(node.lastActivityAt+(risk==='stale'?1:0))});
-  if (risk==='none'||risk==='ticket') {
+  if (['none','ticket','current'].includes(risk)) {
     assert.equal(res.mode,'handled',risk);
     assert.deepEqual(f.writes,[['complete_sessions',{session_ids:['fresh']}]]);
   } else assert.deepEqual(f.writes,[],risk);

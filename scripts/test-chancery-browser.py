@@ -117,22 +117,104 @@ def run(browser, theme):
           listeners.forEach(fn=>fn({type:'event',name:'did-task-state-changed',data:{sessionId:'film',state:{phase:'running'}}}))}""")
         p.wait_for_function("document.querySelector('[data-node-id=global-film]').innerText.includes('画面已更新')",timeout=4500)
         p.locator('#flow-refresh-btn').click()
-        # Without a host-confirmed foreground session only local dismissal is safe.
-        for sid in ['unknown','single']:
-            if sid=='single':
-                resident.evaluate("""listeners.forEach(fn=>fn({type:'event',name:'did-session-switched',
-                    data:{sessionId:'main'}}))""")
-            resident.evaluate("""id=>meta.push({id,title:'校验',phase:'running',kind:'task',status:'active',userSendAt:100,
-              source:'desktop',lastActivityAt:new Date().toISOString()})""",sid)
+        # v3.17.2: Complete linkage in Chancery for empty foreground AND foreground===target
+        # across desktop/plugin/mobile sources with 10 archived children + archived-lead finished worker.
+        resident.evaluate("""()=>{
+          const origCall=cindy.host.call;
+          window.refuseId='';
+          cindy.host.call=async (s,name,a)=>{
+            const id=a.session_id||a.session_ids?.[0];
+            if(name==='list_tasks'){
+              return {structuredContent:{ok:true,tasks:meta.filter(t=>!t.orcaRole && t.status!=='archived' &&
+                (!a.origin_session_id || t.parentSessionId===a.origin_session_id))}};
+            }
+            if(name==='get_chat_history' && !a.roles?.includes('tool_use')){
+              const t=meta.find(x=>x.id===id);
+              if(t?.openingFrom) return {structuredContent:{ok:true,messages:[{id:'o-'+id,role:'user',
+                agentMeta:{origin:{kind:t.orcaRole==='worker'?'orca':'session',senderSessionId:t.openingFrom}}}]}};
+            }
+            if(name==='get_task_digest'){
+              const t=meta.find(x=>x.id===id);
+              if(t) return {structuredContent:{ok:true,session_id:id,phase:t.phase==='completed'?'finished':(t.phase||'finished'),
+                queued_count:0,pending_question:null,...t.digest}};
+            }
+            if(name==='list_session_queue'){
+              const t=meta.find(x=>x.id===id);
+              if(t && t.id!=='job') return {structuredContent:{ok:true,session_id:id,active:t.phase==='running',
+                phase:t.phase||'completed',queued_count:0,queue:[]}};
+            }
+            if(name==='complete_sessions'){
+              if(window.refuseId && a.session_ids.includes(window.refuseId)){
+                writes.push(['refused',window.refuseId]);
+                return {isError:true,structuredContent:{ok:false,errorCode:'HOST_NOT_READY'}};
+              }
+              writes.push([name,...a.session_ids]);
+              const changed=a.session_ids.map(sid=>{
+                const row=meta.find(x=>x.id===sid);
+                if(row){row.status='archived';row.section='archived';}
+                return {session_id:sid,mode:'archived'};
+              });
+              return {structuredContent:{ok:true,count:changed.length,changed}};
+            }
+            return origCall(s,name,a);
+          };
+          const base={kind:'task',status:'active',phase:'completed',section:'inbox',userSendAt:100,
+            unread:true,attention:true,queuedCount:0,lastActivityAt:new Date().toISOString()};
+          meta.push({...base,id:'bridge',title:'总控桥',source:'desktop'});
+          for(let i=0;i<10;i++) meta.push({...base,id:'bHist'+i,title:'历史'+i,status:'archived',section:'archived',parentSessionId:'bridge',userSendAt:null});
+          meta.push({...base,id:'bLead',title:'旧团队',status:'archived',section:'archived',orcaRole:'lead',userSendAt:null,openingFrom:'bridge'});
+          meta.push({id:'bWorker',title:'Worker · dev · old',status:'active',source:'desktop',orcaRole:'worker',queuedCount:0,
+            lastActivityAt:base.lastActivityAt,openingFrom:'bLead',digest:{phase:'finished'}});
+          meta.push({...base,id:'rhPlugin',title:'定制原生体验：rhTV-ai',source:'plugin',isCurrent:true});
+          meta.push({...base,id:'mobTask',title:'手机端待办',source:'mobile'});
+          meta.push({...base,id:'busyInbox',title:'有在跑子单',source:'desktop'},
+            {...base,id:'busyChild',title:'运行中子单',phase:'running',section:'working',userSendAt:null,parentSessionId:'busyInbox'});
+          meta.push({...base,id:'waitInbox',title:'有待拍板子单',source:'desktop'},
+            {...base,id:'waitChild',title:'等待确认子单',phase:'waiting',section:'needs_attention',userSendAt:null,parentSessionId:'waitInbox'});
+          meta.push({...base,id:'pinnedInbox',title:'置顶待处理',source:'desktop',pinned:true});
+          meta.push({...base,id:'refusedInbox',title:'宿主拒写',source:'desktop'});
+        }""")
+        p.locator('#flow-refresh-btn').click()
+        # 1) Empty foreground: bridge (desktop, 10 archived children + archived-lead finished worker) completes cleanly.
+        card('bridge').locator('.wf-role-name').click()
+        assert '收起主对话及子工单' in p.locator('.wf-drawer-dismiss-btn').inner_text()
+        p.locator('.wf-drawer-dismiss-btn').click()
+        card('bridge').wait_for(state='detached')
+        assert not p.locator('[data-flow-action=open-wrapped]').count()
+        # 2) foreground === target + isCurrent + source='plugin' & source='mobile': both complete cleanly with zero 已收尾.
+        for sid in ['rhPlugin','mobTask']:
+            resident.evaluate("""id=>{
+              listeners.forEach(fn=>fn({type:'event',name:'did-session-switched',data:{sessionId:id}}));
+              listeners.forEach(fn=>fn({type:'ui-consumers',consumers:[{id:'titlebar-editor',sessionId:id}]}));
+            }""",sid)
             p.locator('#flow-refresh-btn').click()
             card(sid).locator('.wf-role-name').click()
-            resident.evaluate("id=>meta.find(t=>t.id===id).phase='completed'",sid)
-            p.locator('#flow-refresh-btn').click()
-            p.locator('[data-node-id=global-'+sid+'].state-done').wait_for()
+            assert '收起主对话及子工单' in p.locator('.wf-drawer-dismiss-btn').inner_text()
             p.locator('.wf-drawer-dismiss-btn').click()
-            card(sid).wait_for(state='hidden')
-            if sid=='unknown':assert resident.evaluate('writes.length')==1
-        assert resident.evaluate("writes.slice(1)")==[['complete_sessions','single']]
+            card(sid).wait_for(state='detached')
+            assert not p.locator('[data-flow-action=open-wrapped]').count(),sid
+        assert resident.evaluate("writes.slice(1)")==[
+            ['complete_sessions','bridge'],['complete_sessions','rhPlugin'],['complete_sessions','mobTask']]
+        # 3) Negative inbox guards: zero erroneous writes, card STAYS on canvas, NEVER hidden into 已收尾, clear toast.
+        for sid,expected_msg in [
+            ('busyInbox','仍有子任务在运行'),
+            ('waitInbox','仍有待拍板事项'),
+            ('pinnedInbox','已置顶任务暂不能归档'),
+        ]:
+            card(sid).locator('.wf-role-name').click()
+            p.locator('.wf-drawer-dismiss-btn').click()
+            p.locator('#toast').get_by_text(expected_msg).wait_for()
+            assert card(sid).count()==1,sid
+            assert not p.locator('[data-flow-action=open-wrapped]').count(),sid
+            close()
+        assert resident.evaluate("writes.length")==4
+        resident.evaluate("window.refuseId='refusedInbox'")
+        card('refusedInbox').locator('.wf-role-name').click()
+        p.locator('.wf-drawer-dismiss-btn').click()
+        p.locator('#toast').get_by_text('宿主未确认归档').wait_for()
+        assert card('refusedInbox').count()==1
+        assert not p.locator('[data-flow-action=open-wrapped]').count()
+        close()
         resident.evaluate('''()=>{
           meta.splice(0,meta.length,
             {id:'only',kind:'companion',title:'甲',phase:'waiting_interaction',waiting:true,companion:{id:'comp-1',name:'甲',role:'canonical'}},

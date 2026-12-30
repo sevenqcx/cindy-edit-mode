@@ -76,6 +76,8 @@ export function menuRoots(view,current) {
 
 export const scheduled=t=>t?.source==='scheduler' || t?.taskKind==='scheduler' ||
   [t?.title,t?.fullTitle,t?.rawTitle].some(title=>/^\s*\[Schedule\]/i.test(title || ''));
+export const ALLOWED_TASK_SOURCES=new Set(['desktop','mobile','plugin','web','ios','android','harmony']);
+export const allowedTaskSource=s=>typeof s==='string' && ALLOWED_TASK_SOURCES.has(s);
 export const actionable=phase=>['running','queued','waiting','error','needs_fix'].includes(phase);
 
 // Visibility is not completion authority. Seed the tree with genuine work
