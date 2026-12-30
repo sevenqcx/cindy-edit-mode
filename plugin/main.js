@@ -557,6 +557,9 @@
   var FEED_IDLE_CACHE_TTL_MS = 6e3;
   var RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1e3;
   var CROSS_SESSION_GRACE_MS = 15 * 60 * 1e3;
+  var INBOX_IDLE_WRAP_MS = 24 * 3600 * 1e3;
+  var MAX_STANDALONE_HISTORY_MESSAGES = 2e3;
+  var MAX_STANDALONE_HISTORY_PAGES = 16;
   var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
   var INDEX_BACKOFF_STEPS_MS = [2e3, 4e3, 8e3, 15e3];
   var MAX_TURN_COUNT_PAGES = 12;
@@ -1043,13 +1046,18 @@
       return false;
     }
     if (node.isCurrentSession) return false;
-    if (node.kind === "worker") {
+    if (node.kind === "worker" || node.isNestedOrcaLead || String(node.orcaRole || "").toLowerCase() === "lead") {
       return Boolean(node.archived);
     }
     const ts = Number(node.lastActivityAt || node.startedAt || 0);
     const isIndependentSession = node.kind === "ticket" || node.kind === "session" && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion;
     if (isIndependentSession) {
-      if (!node.archived) return false;
+      if (!node.archived) {
+        if (ts > 0 && nowMs - ts > INBOX_IDLE_WRAP_MS) {
+          return true;
+        }
+        return false;
+      }
       if (ts > 0 && ts >= lastRealUserTurnAt && nowMs - ts <= RECENT_ARCHIVE_GRACE_MS) {
         return false;
       }
@@ -1106,8 +1114,6 @@
     if (isCompanionRoot(meta)) return true;
     const hasExplicitParent = Boolean(meta.parentSessionId || meta.parent_session_id || meta.leadSessionId || meta.lead_session_id);
     if (hasExplicitParent) return false;
-    const hasUserSend = Boolean(meta.userSendAt || meta.user_send_at);
-    if (meta.orcaRole === "lead" && hasUserSend) return true;
     return meta.source === "bot" && meta.companion?.role !== "clone" && !hasExplicitParent;
   }
   function sessionTarget(input, payload, index, scope) {
@@ -1261,6 +1267,7 @@
     const workerToLeads = new BoundedMap(512);
     const childToParentMap = new BoundedMap(2048);
     const openingBySession = new BoundedMap(512);
+    const probedNoParentSet = new BoundedMap(512);
     const roundsBySession = new BoundedMap(512);
     const roundsAtLeastBySession = new BoundedMap(512);
     const reads = new BoundedMap(128);
@@ -1873,6 +1880,24 @@
       const res = await fetchSessionIndexResult(force);
       return res.map;
     }
+    function finalizeLeadHistoryCache(cache, receipts, maxCachedMessages = 600) {
+      for (const row of cache.messagesById.values()) {
+        if (row.role === "tool_use" && row.toolUseId && receipts.has(row.toolUseId)) {
+          const rec = receipts.get(row.toolUseId);
+          cache.messagesById.set(rec.id, rec);
+        }
+      }
+      if (cache.messagesById.size > maxCachedMessages) {
+        const keepCount = Math.max(480, Math.floor(maxCachedMessages * 0.8));
+        const recent = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, keepCount);
+        cache.messagesById = new Map(recent.map((m) => [m.id, m]));
+        cache.leadHistoryPruned = true;
+      }
+      const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
+      cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
+      cache.hasInitialLoad = true;
+      cache.revision = ++serial;
+    }
     async function syncLeadHistory(cache, forceRefresh) {
       const requestId = cache.requestId;
       cache.dirty = false;
@@ -1886,7 +1911,7 @@
         include_full_history: false
       };
       const res = await hostCall("cindy_helper", "get_chat_history", args).catch((error) => ({ ok: false, error: error?.message }));
-      if (cache.requestId !== requestId) return;
+      if (cache.requestId !== requestId) return null;
       if (!res.ok) {
         cache.dirty = true;
         cache.retryAt = getNow() + LIVE_POLL_BYPASS_MS;
@@ -1894,9 +1919,12 @@
       }
       cache.retryAt = 0;
       if (forceRefresh) cache.messagesById.clear();
+      let pageHasMore = false;
+      let nextCursor = "";
       if (res.ok) {
         const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
-        const pageHasMore = Boolean(res.data?.hasMore);
+        pageHasMore = Boolean(res.data?.hasMore);
+        nextCursor = String(res.data?.nextCursor || res.data?.next_cursor || "").trim();
         if (pageHasMore) cache.historyHasMore = true;
         else if (forceRefresh || !cache.leadHistoryPruned) cache.historyHasMore = false;
         for (const row of rows) {
@@ -1911,25 +1939,72 @@
           cache.messagesById.set(row.id, row);
         }
       }
-      for (const row of cache.messagesById.values()) {
-        if (row.role === "tool_use" && row.toolUseId && receipts.has(row.toolUseId)) {
-          const rec = receipts.get(row.toolUseId);
-          cache.messagesById.set(rec.id, rec);
+      finalizeLeadHistoryCache(cache, receipts, 600);
+      return { requestId, pageHasMore, nextCursor, receipts };
+    }
+    async function syncLeadHistoryMorePages(cache, page1Info) {
+      if (!page1Info || !page1Info.pageHasMore || !page1Info.nextCursor) return;
+      const { requestId, receipts } = page1Info;
+      let cursor = page1Info.nextCursor;
+      let pageHasMore = true;
+      let pagesFetched = 1;
+      let fetchedRowsTotal = cache.messagesById.size;
+      const seenCursors = /* @__PURE__ */ new Set([cursor]);
+      while (pagesFetched < MAX_STANDALONE_HISTORY_PAGES && fetchedRowsTotal < MAX_STANDALONE_HISTORY_MESSAGES) {
+        const res = await hostCall("cindy_helper", "get_chat_history", {
+          session_ids: [cache.leadSessionId],
+          roles: ["user", "tool_use", "tool_result"],
+          order: "desc",
+          limit: 120,
+          cursor,
+          include_rewound: false,
+          include_full_history: false
+        }).catch(() => ({ ok: false }));
+        if (cache.requestId !== requestId) return;
+        if (!res.ok) {
+          pageHasMore = true;
+          break;
         }
+        pagesFetched += 1;
+        const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+        pageHasMore = Boolean(res.data?.hasMore);
+        let addedNew = 0;
+        for (const row of rows) {
+          if (!row || !row.id) continue;
+          fetchedRowsTotal += 1;
+          if (isRealHumanUserMessage(row)) {
+            cache.observedHumanMsgIds.add(String(row.id));
+          }
+          if (row.role === "tool_result") {
+            if (row.toolUseId && !receipts.has(row.toolUseId)) {
+              receipts.set(row.toolUseId, row);
+              addedNew += 1;
+            }
+            continue;
+          }
+          if (!cache.messagesById.has(row.id)) {
+            cache.messagesById.set(row.id, row);
+            addedNew += 1;
+          }
+        }
+        const nextCur = String(res.data?.nextCursor || res.data?.next_cursor || "").trim();
+        if (!pageHasMore || !nextCur || seenCursors.has(nextCur) || rows.length === 0 || addedNew === 0) {
+          if (nextCur && seenCursors.has(nextCur)) pageHasMore = true;
+          break;
+        }
+        seenCursors.add(nextCur);
+        cursor = nextCur;
       }
-      if (cache.messagesById.size > 600) {
-        const recent = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, 480);
-        cache.messagesById = new Map(recent.map((m) => [m.id, m]));
-        cache.leadHistoryPruned = true;
+      cache.historyHasMore = Boolean(pageHasMore && (pagesFetched >= MAX_STANDALONE_HISTORY_PAGES || fetchedRowsTotal >= MAX_STANDALONE_HISTORY_MESSAGES || pageHasMore));
+      if (!pageHasMore) {
+        cache.historyHasMore = false;
+        cache.leadHistoryPruned = false;
       }
-      const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
-      cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
-      cache.hasInitialLoad = true;
-      cache.revision = ++serial;
+      finalizeLeadHistoryCache(cache, receipts, MAX_STANDALONE_HISTORY_MESSAGES);
     }
     async function openingMessage(id) {
       const cached = openingBySession.get(id);
-      if (cached) return cached;
+      if (cached !== void 0) return cached;
       const res = await hostCall("cindy_helper", "get_chat_history", {
         session_ids: [id],
         roles: ["user"],
@@ -1938,8 +2013,12 @@
         include_rewound: false,
         include_full_history: false
       }).catch(() => null);
-      const first = res?.ok && res.data?.messages?.[0];
-      if (!first || first.role !== "user") return null;
+      if (!res?.ok) return null;
+      const first = res.data?.messages?.[0];
+      if (!first || first.role !== "user") {
+        openingBySession.set(id, null);
+        return null;
+      }
       openingBySession.set(id, first);
       return first;
     }
@@ -1947,11 +2026,15 @@
       const first = await openingMessage(id);
       const scope = parseScopedSessionId(id);
       const parent = detectUpstreamParent(first ? [first] : [], null, index.get(id), false, scope, index);
-      if (!parent) return;
+      if (!parent) {
+        if (openingBySession.has(id)) probedNoParentSet.set(id, true);
+        return;
+      }
+      probedNoParentSet.delete(id);
       childToParentMap.set(id, parent.parentScopedId);
       if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, parent.parentScopedId);
     }
-    async function resolveActiveChildrenForLead(scopedLeadId, sessionIndexMap) {
+    async function resolveActiveChildrenForLead(scopedLeadId, sessionIndexMap, excludeIds = null) {
       if (!scopedLeadId || !sessionIndexMap || sessionIndexMap.size === 0) return [];
       const leadScope = parseScopedSessionId(scopedLeadId);
       const seenRaw = /* @__PURE__ */ new Set();
@@ -1960,17 +2043,14 @@
         if (!item || item.deviceId !== leadScope.deviceId || !item.rawId || seenRaw.has(item.rawId)) continue;
         seenRaw.add(item.rawId);
         if (item.rawId === leadScope.rawSessionId) continue;
+        if (excludeIds && (excludeIds.has(item.id) || excludeIds.has(item.rawId))) continue;
         if (item.archived || ["archived", "deleted"].includes(item.status)) continue;
         const src = String(item.source || "").toLowerCase();
         if (src === "scheduler" || src === "plugin-page") continue;
         const isOrcaWorker = isOrcaMember(item);
         const isCanonicalCompanion = isCompanionRoot(item);
-        const isOrcaLead = String(item.orcaRole || "").toLowerCase() === "lead";
         const hasExplicitParent = Boolean(item.parentSessionId);
-        const hasUserSend = Boolean(item.userSendAt || item.user_send_at);
-        const isPotentialNestedOrcaLead = isOrcaLead && !isCanonicalCompanion && (hasExplicitParent || childToParentMap.has(item.id) || !hasUserSend);
-        const isActiveSecondaryTicket = !isOrcaWorker && !hasUserSend && !isOrcaLead && !isCanonicalCompanion;
-        if (isCanonicalCompanion || isOrcaLead && !isPotentialNestedOrcaLead || !isOrcaWorker && !isActiveSecondaryTicket && !isPotentialNestedOrcaLead && !hasExplicitParent) continue;
+        if (isCanonicalCompanion) continue;
         if (hasExplicitParent) {
           const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
           childToParentMap.set(item.id, pScoped);
@@ -1985,7 +2065,7 @@
       for (const c of candidates) {
         const { item } = c;
         const cachedParent = childToParentMap.get(item.id) || (item.isLocal && workerToLeads.get(item.rawId)?.size > 0 ? [...workerToLeads.get(item.rawId)][0] : "");
-        if (!cachedParent) {
+        if (!cachedParent && !probedNoParentSet.has(item.id)) {
           toProbe.push(item);
         }
       }
@@ -2705,6 +2785,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
           node.stage = classifyNodeStage(node);
         }
         if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = "worker";
+        const resolvedOrcaRole = String(dg?.orcaRole || idxMeta?.orcaRole || node.orcaRole || "").toLowerCase();
+        if (resolvedOrcaRole) node.orcaRole = resolvedOrcaRole;
+        node.isNestedOrcaLead = Boolean(resolvedOrcaRole === "lead" && !node.isCanonicalCompanion);
         const liveRawPhase = !node.archived && liveSt?.state ? extractExplicitPhaseFromRecord(liveSt.state) : "";
         const digestRawPhase = extractExplicitPhaseFromRecord(dg);
         const indexRawPhase = extractExplicitPhaseFromRecord(idxMeta);
@@ -2873,7 +2956,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         );
         const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs, protectedIds: protectedAncestorIds });
         const isUnarchivedIndependent = !node.archived && (node.kind === "ticket" || node.kind === "session" && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion);
-        const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp && !node.queuedCount && node.phase === "done" && node.outcome !== "failed" && node.reviewStatus !== "needs_fix" && node.reviewStatus !== "rejected" && !["blocked", "needs_fix", "rejected", "error"].includes(node.lastReportStatus);
+        const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !node.isNestedOrcaLead && !awaitingFollowUp && !node.queuedCount && node.phase === "done" && node.outcome !== "failed" && node.reviewStatus !== "needs_fix" && node.reviewStatus !== "rejected" && !["blocked", "needs_fix", "rejected", "error"].includes(node.lastReportStatus);
         const hasReportSummary = Boolean(node.latestOutputRaw && node.latestOutputRaw.trim().length >= 8);
         if (wrappedUp) {
           wrappedWorkers.push({
@@ -2912,6 +2995,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           outcome: node.outcome,
           reviewStatus: node.reviewStatus,
           modelDisplay,
+          orcaRole: node.orcaRole || "",
+          isNestedOrcaLead: Boolean(node.isNestedOrcaLead),
           archived: Boolean(node.archived),
           isCurrentSession: Boolean(node.isCurrentSession),
           needsWrapUp,
@@ -3032,6 +3117,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       if (!msg) return;
       if (msg.dropped && msg.dropped > 0) {
         openingBySession.clear();
+        probedNoParentSet.clear();
         droppedAt = ++serial;
         feedRevisionBySession.clear();
         digestCache.clear();
@@ -3075,6 +3161,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         if (updSid) {
           const rawUpd = parseScopedSessionId(updSid).rawSessionId;
           openingBySession.delete(updSid);
+          probedNoParentSet.delete(updSid);
           digestCache.delete(updSid);
           workerActCache.delete(updSid);
           invalidateIndex();
@@ -3490,8 +3577,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
       if (cache.variant !== variant) cache.revision = ++serial;
       const shouldSyncHist = forceRefresh || cache.dirty || !cache.hasInitialLoad || scope.isRemote && needsLivePoll;
       const indexAtStart = indexGeneration;
-      const [, indexResult] = await Promise.all([
-        shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
+      const [syncPage1Info, indexResult] = await Promise.all([
+        shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(null),
         fetchSessionIndexResult(forceRefresh),
         ensureCompanionsWatch().catch(() => {
         })
@@ -3499,6 +3586,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const sessionIndexMap = indexResult.map;
       syncCompanionNamesIntoIndex(sessionIndexMap);
       if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
+      if (syncPage1Info && syncPage1Info.pageHasMore && syncPage1Info.nextCursor && !isCompanionRoot(selfIndexMeta)) {
+        await syncLeadHistoryMorePages(cache, syncPage1Info);
+        if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      }
       const wasIndexDegraded = Boolean(cache.indexDegraded || cache.lastSnapshot?.degraded);
       const isIndexDegraded = Boolean(indexResult.degraded);
       if (!shouldSyncHist && needsLivePoll || wasIndexDegraded !== isIndexDegraded || isIndexDegraded && indexRetryDue) {
@@ -3511,7 +3603,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
         minRounds: Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size),
         atLeast: Boolean(cache.historyHasMore || cache.leadHistoryPruned)
       };
-      const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
       const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
       let upstream = detectUpstreamParent(
         orderedMessages,
@@ -3547,7 +3638,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
         const childMeta = sessionIndexMap.get(scopedChild);
         if (isCompanionRoot(childMeta)) continue;
-        if (childMeta?.orcaRole === "lead" && Boolean(childMeta.userSendAt || childMeta.user_send_at) && !childMeta.parentSessionId) continue;
         childToParentMap.set(scopedChild, scope.scopedId);
         if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
       }
@@ -3711,7 +3801,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const waveCandidates = [];
         const indexChildLists = await mapLimited(
           frontier,
-          async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap),
+          async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap, visitedTreeKeys),
           MAX_ACTIVE_ENRICH_CONCURRENCY
         );
         for (let i = 0; i < frontier.length; i++) {
@@ -3985,7 +4075,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           treeDoneNodes: rootCounts.done
         };
         const t = getNow();
-        const expiries = result.workers.flatMap((w) => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS].map((delay) => w.lastActivityAt + delay + 1));
+        const expiries = result.workers.flatMap((w) => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS, INBOX_IDLE_WRAP_MS].map((delay) => w.lastActivityAt + delay + 1));
         if (cache.requestId === requestId) cache.nextExpiry = Math.min(Infinity, ...expiries.filter((x) => x > t));
         return result;
       };
@@ -4508,7 +4598,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
               lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ""),
               sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl)
             };
-            if (isOrcaMember(s) || !isCanonicalCompanion && (isKnownChild || !hasUserSend)) {
+            if (isOrcaMember(s) || !isCanonicalCompanion && (isKnownChild || isOrcaLead || !hasUserSend)) {
               secondaryCandidates.push({
                 id: s.id,
                 scopedId,
@@ -4527,7 +4617,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const toProbe = [];
       for (const sec of secondaryCandidates) {
         const hasCached = Boolean(
-          sec.explicitParent || childToParentMap.has(sec.scopedId) || sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0
+          sec.explicitParent || childToParentMap.has(sec.scopedId) || probedNoParentSet.has(sec.scopedId) || sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0
         );
         if (!hasCached) {
           toProbe.push(sec);
@@ -5688,10 +5778,39 @@ ${String(tasks[i] || "")}`.trim() : brief;
           initialPath: initialPath || null,
           initialTab: initialPath ? "doc" : args.tab === "doc" || args.tab === "files" ? "doc" : "flow"
         };
-        const label = payload.initialPath ? `\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\uFF1A${payload.initialPath}` : "\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\u3002";
-        await replyOk(callId, { opened: true, initialPath: payload.initialPath, initialTab: payload.initialTab }, label, {
-          _meta: { studioInit: payload }
-        });
+        let fileMeta = null;
+        if (workingDir && initialPath) {
+          try {
+            const st = await callWorker("fs/stat", {
+              workingDir,
+              path: initialPath,
+              ...getAuthPayload(sessionId || "", workingDir)
+            }, 1e4);
+            if (st && typeof st.hash === "string" && typeof st.version === "string") {
+              fileMeta = {
+                path: st.path || initialPath,
+                version: st.version,
+                hash: st.hash,
+                size: st.size,
+                mtimeMs: st.mtimeMs,
+                readOnly: Boolean(st.readOnly)
+              };
+            }
+          } catch {
+          }
+        }
+        const label = payload.initialPath ? fileMeta ? `\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\uFF1A${payload.initialPath}\uFF08version=${fileMeta.version}\uFF0Chash=${fileMeta.hash}\uFF09` : `\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\uFF1A${payload.initialPath}` : "\u5DF2\u6253\u5F00\u534F\u540C\u7F16\u8F91\u53F0\u3002";
+        await replyOk(
+          callId,
+          {
+            opened: true,
+            initialPath: payload.initialPath,
+            initialTab: payload.initialTab,
+            ...fileMeta ? fileMeta : {}
+          },
+          label,
+          { _meta: { studioInit: payload } }
+        );
         return;
       }
       if (tool === "patch_document") {
@@ -5715,14 +5834,23 @@ ${String(tasks[i] || "")}`.trim() : brief;
           await replyErr(callId, extErr);
           return;
         }
+        const expectedVersion = typeof args.expectedVersion === "string" ? args.expectedVersion.trim() : "";
+        const expectedHash = typeof args.expectedHash === "string" ? args.expectedHash.trim() : "";
+        if (!expectedVersion && !expectedHash) {
+          await replyErr(
+            callId,
+            "VERSION_REQUIRED: \u7F3A\u5C11\u76EE\u6807\u6587\u4EF6\u7248\u672C\u6821\u9A8C\u53C2\u6570\u3002Provide expectedHash (file SHA-256 hex) or expectedVersion (returned by open_studio({ path }))."
+          );
+          return;
+        }
         const ext = getLowerFileExt(relPath);
         const workerMethod = ext === ".docx" ? "fs/patchDocx" : ext === ".html" || ext === ".htm" ? "fs/patchHtml" : ext === ".srt" ? "fs/patchSrt" : "fs/patchText";
         const data = await callWorker(workerMethod, {
           workingDir: ctx.workdir,
           path: relPath,
           patches,
-          ...typeof args.expectedVersion === "string" ? { expectedVersion: args.expectedVersion } : {},
-          ...typeof args.expectedHash === "string" ? { expectedHash: args.expectedHash } : {},
+          ...expectedVersion ? { expectedVersion } : {},
+          ...expectedHash ? { expectedHash } : {},
           ...getAuthPayload(ctx.session_id || "", ctx.workdir)
         });
         if (data?.conflict) {
@@ -6098,7 +6226,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
             truncated: p.truncated,
             readOnly: p.readOnly,
             exclusive: Boolean(p.exclusive),
-            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Saved ${data.path} (${data.bytes} bytes).`);
@@ -6119,7 +6246,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
             appendParagraphs: p.appendParagraphs || [],
             expectedVersion: p.expectedVersion,
             expectedHash: p.expectedHash,
-            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Saved ${data.path} (${data.bytes} bytes).`);
@@ -6138,7 +6264,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
             patches: p.patches || [],
             expectedVersion: p.expectedVersion,
             expectedHash: p.expectedHash,
-            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
@@ -6177,7 +6302,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
             readToken: p.readToken,
             truncated: p.truncated,
             readOnly: p.readOnly,
-            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
@@ -6194,12 +6318,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
             workingDir: p.workingDir,
             path: p.path,
             patches: p.patches || [],
+            ...typeof p.baseContent === "string" ? { baseContent: p.baseContent } : {},
             expectedVersion: p.expectedVersion,
             expectedHash: p.expectedHash,
             readToken: p.readToken,
             truncated: p.truncated,
             readOnly: p.readOnly,
-            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : data.message || "HTML patch skipped.");
@@ -6221,7 +6345,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
             readToken: p.readToken,
             truncated: p.truncated,
             readOnly: p.readOnly,
-            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : data.message || "SRT patch skipped.");

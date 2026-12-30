@@ -4136,6 +4136,9 @@ textarea.sel-note-textarea {
   align-items: center;
   flex-shrink: 0;
 }
+.wf-foot-more {
+  pointer-events: none;
+}
 .wf-card-dismiss {
   position: absolute;
   right: 0;

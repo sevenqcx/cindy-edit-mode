@@ -754,7 +754,7 @@ with sync_playwright() as pw:
     assert b.locator('[data-node-id="qa-l1"]').is_visible() and b.locator('[data-node-id="qa-l6"]').is_visible(), 'QA-3: running->done->same-round running must auto-wake L1..L6'
     # QA-4: Same-state waiting with bumped lastActivityAt > dismissedAt MUST NOT false-wake!
     b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('waiting', { leafPending: [{companionId:'c-qa',ref:'ref-stay'}], leafAct: Date.now() - 2000, rev: 54 }))")
-    b.locator('[data-node-id="qa-l1"]').scroll_into_view_if_needed()
+    b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').scroll_into_view_if_needed()
     b.locator('[data-node-id="qa-l1"]').hover()
     b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').click()
     assert b.locator('[data-node-id="qa-l1"]').count() == 0
