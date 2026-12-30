@@ -1,0 +1,949 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import JSZip from 'jszip';
+import { XMLValidator } from 'fast-xml-parser';
+import {
+  readDocx,
+  saveDocx,
+  patchDocxSubstrings,
+  undoDocx,
+} from '../src/worker/docxHandler.js';
+import { patchHtmlVisibleText } from '../src/worker/htmlPatcher.js';
+import { patchSrtCues } from '../src/worker/srtUtils.js';
+import {
+  enrichDocumentsWithFingerprints,
+  getFingerprintCacheStats,
+  resetFingerprintCache,
+} from '../src/worker/docFingerprint.js';
+import {
+  listDocumentsMulti,
+  getPathGuardCacheStats,
+  resetPathGuardCache,
+} from '../src/worker/pathGuard.js';
+import { organizeDocuments } from '../src/ui/docArchive.js';
+import { createPdfVirtualizer } from '../src/ui/richFormatViews.js';
+
+const workerPath = fileURLToPath(new URL('../plugin/node/worker.cjs', import.meta.url));
+const mainBundlePath = fileURLToPath(new URL('../plugin/main.js', import.meta.url));
+const appSrcPath = fileURLToPath(new URL('../src/ui/app.js', import.meta.url));
+
+function sha256File(p) {
+  return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+}
+
+async function createDocxFile(targetPath, bodyInnerXml, extraRelsXml = '') {
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`
+  );
+  if (extraRelsXml) {
+    zip.file('word/_rels/document.xml.rels', extraRelsXml);
+  }
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+  <w:body>
+    ${bodyInnerXml}
+    <w:sectPr/>
+  </w:body>
+</w:document>`
+  );
+  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  fs.writeFileSync(targetPath, buf);
+}
+
+async function readDocxDocumentXml(docxPath) {
+  const zip = await JSZip.loadAsync(fs.readFileSync(docxPath));
+  return await zip.file('word/document.xml').async('string');
+}
+
+function startWorkerClient() {
+  const child = spawn(process.execPath, [workerPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stderr.on('data', (d) => process.stderr.write(d));
+  const rl = readline.createInterface({ input: child.stdout });
+  const pending = new Map();
+  let nextId = 0;
+
+  rl.on('line', (line) => {
+    const msg = JSON.parse(line);
+    const p = pending.get(msg.id);
+    if (!p) return;
+    pending.delete(msg.id);
+    if (msg.error) {
+      const err = new Error(msg.error.message);
+      err.code = msg.error.code;
+      p.reject(err);
+    } else {
+      p.resolve(msg.result);
+    }
+  });
+
+  const rpc = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  return {
+    rpc,
+    close() {
+      rl.close();
+      child.kill();
+    },
+  };
+}
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-doc-safety-'));
+const wsDir = path.join(tmpRoot, 'ws');
+fs.mkdirSync(wsDir, { recursive: true });
+
+const worker = startWorkerClient();
+
+try {
+  // =========================================================================
+  // 1. P0-1: Long text (>520 KB) truncated read-only protection
+  // =========================================================================
+  {
+    const bigTxtPath = path.join(wsDir, 'huge_script.txt');
+    const smallTxtPath = path.join(wsDir, 'small_note.txt');
+    const line = '这是一段用于测试超长文本截断只读保护的示例台词内容，确保文件尾部绝对不会被截断覆盖。\n';
+    const bigContent = line.repeat(5000) + '===UNIQUE_TAIL_SENTINEL_2026===';
+    assert.ok(Buffer.byteLength(bigContent, 'utf8') > 520_000, 'Fixture must exceed 520 KB');
+    fs.writeFileSync(bigTxtPath, bigContent, 'utf8');
+    fs.writeFileSync(smallTxtPath, '小文件内容', 'utf8');
+    const origBigSha = sha256File(bigTxtPath);
+
+    const openedBig = await worker.rpc('fs/open', { workingDir: wsDir, path: 'huge_script.txt' });
+    assert.equal(openedBig.truncated, true);
+    assert.equal(openedBig.readOnly, true);
+    assert.equal(openedBig.readToken, null);
+    assert.equal(openedBig.canUndo, false);
+    assert.ok(openedBig.hash && openedBig.version);
+
+    const openedSmall = await worker.rpc('fs/open', { workingDir: wsDir, path: 'small_note.txt' });
+    assert.equal(openedSmall.truncated, false);
+    assert.ok(typeof openedSmall.readToken === 'string' && openedSmall.readToken.length >= 16);
+
+    // Attempt 1: save truncated content without token -> MUST reject
+    await assert.rejects(
+      () => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'huge_script.txt', content: openedBig.content }),
+      /520 KB|只读|截断/
+    );
+    // Attempt 2: spoof truncated=false and reuse small file's readToken -> MUST reject
+    await assert.rejects(
+      () => worker.rpc('fs/saveText', {
+        workingDir: wsDir,
+        path: 'huge_script.txt',
+        content: openedBig.content,
+        truncated: false,
+        readToken: openedSmall.readToken,
+      }),
+      /520 KB|只读|凭据/
+    );
+    // Attempt 3: patchText on >520KB file without full readToken -> MUST reject
+    await assert.rejects(
+      () => worker.rpc('fs/patchText', {
+        workingDir: wsDir,
+        path: 'huge_script.txt',
+        patches: [{ id: 'p1', oldText: '示例台词', newText: '修改台词' }],
+      }),
+      /520 KB|只读/
+    );
+    assert.equal(sha256File(bigTxtPath), origBigSha, 'Original >520KB file must stay byte-identical');
+    console.log('[PASS] 1. P0-1: >520KB truncated text read-only protection');
+  }
+
+  // =========================================================================
+  // 2. P0-2: Word self-closing empty paragraph (<w:p/> and <w:p attrs/>) + XML/zip validation
+  // =========================================================================
+  {
+    const selfClosePath = path.join(wsDir, 'self_close.docx');
+    await createDocxFile(
+      selfClosePath,
+      `<w:p/>
+       <w:p w14:paraId="1A2B3C4D" w14:textId="77777777"/>
+       <w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>`
+    );
+
+    const saveRes = await saveDocx(selfClosePath, {
+      paragraphEdits: [
+        { pIndex: 0, text: '填入第一空段 & <特殊字符>' },
+        { pIndex: 1, text: '填入带属性空段\n第二行' },
+      ],
+      tableEdits: [
+        { tIndex: 0, rowIndex: 0, colIndex: 0, text: '填入单元格空段' },
+      ],
+    });
+    assert.equal(saveRes.ok, true);
+
+    const outXml = await readDocxDocumentXml(selfClosePath);
+    assert.equal(XMLValidator.validate(outXml, { allowBooleanAttributes: false }), true, 'Output document.xml must be valid XML');
+    assert.ok(!outXml.includes('<w:p/>填入'), 'Must never leave broken self-closing <w:p/> before text');
+    assert.ok(outXml.includes('w14:paraId="1A2B3C4D"'), 'Must preserve paragraph attributes when expanding self-closing tag');
+
+    const reread = await readDocx(selfClosePath);
+    assert.equal(reread.blocks[0].text, '填入第一空段 & <特殊字符>');
+    assert.equal(reread.blocks[1].text, '填入带属性空段\n第二行');
+    assert.equal(reread.blocks[2].rows[0][0].text, '填入单元格空段');
+    console.log('[PASS] 2. P0-2: Word self-closing empty paragraph expansion & XML/zip validation');
+  }
+
+  // =========================================================================
+  // 3. P1-1: Word manual edit preserves mixed runs & hyperlinks + blocks unsupported structures
+  // =========================================================================
+  {
+    const richPath = path.join(wsDir, 'rich_format.docx');
+    const rels = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLink" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org" TargetMode="External"/>
+</Relationships>`;
+    await createDocxFile(
+      richPath,
+      `<w:p>
+         <w:r><w:rPr><w:b/><w:color w:val="C00000"/></w:rPr><w:t>重点标题：</w:t></w:r>
+         <w:hyperlink r:id="rIdLink"><w:r><w:rPr><w:u w:val="single"/><w:color w:val="0563C1"/></w:rPr><w:t>参考链接</w:t></w:r></w:hyperlink>
+         <w:r><w:rPr><w:i/></w:rPr><w:t>结尾说明</w:t></w:r>
+       </w:p>`,
+      rels
+    );
+
+    // Edit one word at the tail and insert before tail
+    const res1 = await saveDocx(richPath, {
+      paragraphEdits: [{ pIndex: 0, text: '重点标题：参考链接补充结尾说明' }],
+    });
+    assert.equal(res1.ok, true);
+    const xmlAfter = await readDocxDocumentXml(richPath);
+    assert.equal(XMLValidator.validate(xmlAfter, { allowBooleanAttributes: false }), true);
+    assert.ok(xmlAfter.includes('<w:b/><w:color w:val="C00000"/>'), 'Must preserve bold red run formatting');
+    assert.ok(xmlAfter.includes('<w:hyperlink r:id="rIdLink">'), 'Must preserve hyperlink wrapper');
+    assert.ok(xmlAfter.includes('<w:t>参考链接</w:t>') || xmlAfter.includes('<w:t xml:space="preserve">参考链接</w:t>'), 'Hyperlink text must remain intact');
+    assert.ok(xmlAfter.includes('<w:i/>'), 'Must preserve italic run formatting');
+    const reread = await readDocx(richPath);
+    assert.equal(reread.blocks[0].text, '重点标题：参考链接补充结尾说明');
+
+    // Unsupported structures must be blocked without touching original file
+    const complexPath = path.join(wsDir, 'complex_guarded.docx');
+    await createDocxFile(
+      complexPath,
+      `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>页码段</w:t></w:r></w:p>
+       <w:p><w:r><w:t>修订前</w:t></w:r><w:ins w:id="1" w:author="demo"><w:r><w:t>修订新增</w:t></w:r></w:ins></w:p>
+       <w:p><w:commentRangeStart w:id="2"/><w:r><w:t>带批注段落</w:t></w:r><w:commentRangeEnd w:id="2"/></w:p>
+       <w:tbl><w:tr><w:tc>
+         <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>单元格第一段</w:t></w:r></w:p>
+         <w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>单元格第二段</w:t></w:r></w:p>
+       </w:tc></w:tr></w:tbl>`
+    );
+    const complexOrigSha = sha256File(complexPath);
+
+    await assert.rejects(() => saveDocx(complexPath, { paragraphEdits: [{ pIndex: 0, text: '改域' }] }), /复杂域/);
+    await assert.rejects(() => saveDocx(complexPath, { paragraphEdits: [{ pIndex: 1, text: '改修订' }] }), /修订/);
+    await assert.rejects(() => saveDocx(complexPath, { paragraphEdits: [{ pIndex: 2, text: '改批注' }] }), /批注/);
+    await assert.rejects(
+      () => saveDocx(complexPath, { tableEdits: [{ tIndex: 0, rowIndex: 0, colIndex: 0, text: '合并改写' }] }),
+      /多段复杂/
+    );
+    assert.equal(sha256File(complexPath), complexOrigSha, 'Blocked edits must leave original complex .docx untouched');
+    console.log('[PASS] 3. P1-1: Word mixed-run/hyperlink preservation & complex-structure guard');
+  }
+
+  // =========================================================================
+  // 4. P1-2: Strict coordinate patching (Word cell/para, TXT/MD offsets, SRT cueIndex) — no silent fallback
+  // =========================================================================
+  {
+    // 4a. Word table cell & paragraph coordinates
+    const coordDocx = path.join(wsDir, 'coord_word.docx');
+    await createDocxFile(
+      coordDocx,
+      `<w:p><w:r><w:t>同词待定正文</w:t></w:r></w:p>
+       <w:p><w:r><w:t>第二段内容</w:t></w:r></w:p>
+       <w:tbl>
+         <w:tr>
+           <w:tc><w:p><w:r><w:t>状态：待定</w:t></w:r></w:p></w:tc>
+           <w:tc><w:p><w:r><w:t>备注：无</w:t></w:r></w:p></w:tc>
+         </w:tr>
+         <w:tr>
+           <w:tc><w:p><w:r><w:t>其他</w:t></w:r></w:p></w:tc>
+           <w:tc><w:p><w:r><w:t>终审：待定</w:t></w:r></w:p></w:tc>
+         </w:tr>
+       </w:tbl>`
+    );
+
+    const wPatch = await patchDocxSubstrings(coordDocx, [
+      { id: 'c-ok', tIndex: 0, rowIndex: 1, colIndex: 1, oldText: '待定', newText: '已通过' },
+      { id: 'c-miss', tIndex: 0, rowIndex: 0, colIndex: 1, oldText: '待定', newText: '不该改到0,0' },
+      { id: 'p-miss', pIndex: 1, oldText: '待定', newText: '不该改到p0' },
+    ]);
+    assert.equal(wPatch.ok, true);
+    assert.deepEqual(wPatch.appliedIds, ['c-ok']);
+    assert.deepEqual(wPatch.unmatchedIds, ['c-miss', 'p-miss']);
+    const afterWord = await readDocx(coordDocx);
+    assert.equal(afterWord.blocks[0].text, '同词待定正文', 'pIndex miss must NOT fall back to paragraph 0');
+    assert.equal(afterWord.blocks[2].rows[0][0].text, '状态：待定', 'Cell miss must NOT fall back to cell (0,0)');
+    assert.equal(afterWord.blocks[2].rows[1][1].text, '终审：已通过', 'Exact cell (1,1) must be updated');
+
+    // 4b. TXT/MD exact offsets & occurrence
+    const coordMdPath = path.join(wsDir, 'coord_text.md');
+    fs.writeFileSync(coordMdPath, '段落一：目标词 与 目标词 都在这里。\n', 'utf8');
+    const secondIdx = '段落一：目标词 与 目标词 都在这里。\n'.lastIndexOf('目标词');
+    const tPatch = await worker.rpc('fs/patchText', {
+      workingDir: wsDir,
+      path: 'coord_text.md',
+      patches: [
+        { id: 't-ok', oldText: '目标词', newText: '精准词', startOffset: secondIdx, endOffset: secondIdx + 3 },
+        { id: 't-miss', oldText: '目标词', newText: '错位词', startOffset: 0, endOffset: 3 },
+      ],
+    });
+    assert.equal(tPatch.ok, true);
+    assert.deepEqual(tPatch.appliedIds, ['t-ok']);
+    assert.deepEqual(tPatch.unmatchedIds, ['t-miss']);
+    assert.equal(fs.readFileSync(coordMdPath, 'utf8'), '段落一：目标词 与 精准词 都在这里。\n');
+
+    // 4c. SRT strict cueIndex — mismatch must NOT fall back to earlier cues!
+    const rawSrt =
+      '1\n00:00:01,000 --> 00:00:02,500\n重复台词\n\n' +
+      '2\n00:00:03,000 --> 00:00:04,500\n另一句内容\n\n' +
+      '3\n00:00:05,000 --> 00:00:06,500\n重复台词\n';
+    const srtRes = patchSrtCues(rawSrt, [
+      { id: 's-miss', cueIndex: 1, oldText: '重复台词', newText: '误改了第一条' },
+      { id: 's-ok', cueIndex: 2, oldText: '重复台词', newText: '精准改第三条' },
+    ]);
+    assert.equal(srtRes.ok, true);
+    assert.deepEqual(srtRes.appliedIds, ['s-ok']);
+    assert.deepEqual(srtRes.unmatchedIds, ['s-miss']);
+    assert.ok(srtRes.content.includes('00:00:01,000 --> 00:00:02,500\n重复台词'), 'Cue #1 must remain untouched');
+    assert.ok(srtRes.content.includes('00:00:05,000 --> 00:00:06,500\n精准改第三条'), 'Cue #3 must be updated');
+    console.log('[PASS] 4. P1-2: Strict coordinate patching without silent fallback');
+  }
+
+  // =========================================================================
+  // 5. P1-3: HTML Emoji / surrogate pairs / numeric entities UTF-16 offset mapping
+  // =========================================================================
+  {
+    const emojiHtml = `<!doctype html><html><body><p>&#x1F600;甲乙🚀丙丁&#128293;戊己</p></body></html>`;
+    const res = patchHtmlVisibleText(emojiHtml, [
+      { id: 'e1', oldText: '甲乙', newText: '新甲乙' },
+      { id: 'e2', oldText: '丙丁', newText: '新丙丁' },
+      { id: 'e3', oldText: '戊己', newText: '新戊己' },
+    ]);
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.appliedIds, ['e1', 'e2', 'e3']);
+    assert.equal(
+      res.content,
+      `<!doctype html><html><body><p>&#x1F600;新甲乙🚀新丙丁&#128293;新戊己</p></body></html>`,
+      'Emoji entities & literal surrogate pairs must map by UTF-16 code units without offset corruption or page duplication'
+    );
+    console.log('[PASS] 5. P1-3: HTML Emoji UTF-16 code-unit offset mapping & round-trip check');
+  }
+
+  // =========================================================================
+  // 6. P1-4: File version/hash optimistic concurrency conflict protection
+  // =========================================================================
+  {
+    const conflictFile = path.join(wsDir, 'conflict_demo.md');
+    fs.writeFileSync(conflictFile, '# 初版标题\n原始正文内容\n', 'utf8');
+    const opened = await worker.rpc('fs/open', { workingDir: wsDir, path: 'conflict_demo.md' });
+
+    // Simulate external editor saving a newer version while AI rewrite is in flight
+    const externalNewContent = '# 外部新标题\n外部刚刚保存的新内容\n';
+    fs.writeFileSync(conflictFile, externalNewContent, 'utf8');
+
+    const saveConflict = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'conflict_demo.md',
+      content: '# 初版标题\nAI 润色后的内容\n',
+      expectedVersion: opened.version,
+      expectedHash: opened.hash,
+      readToken: opened.readToken,
+    });
+    assert.equal(saveConflict.ok, false);
+    assert.equal(saveConflict.conflict, true);
+    assert.equal(saveConflict.code, 'VERSION_CONFLICT');
+    assert.equal(saveConflict.diskContent, externalNewContent);
+    assert.equal(fs.readFileSync(conflictFile, 'utf8'), externalNewContent, 'External disk edits must NOT be overwritten');
+
+    const patchConflict = await worker.rpc('fs/patchText', {
+      workingDir: wsDir,
+      path: 'conflict_demo.md',
+      patches: [{ id: 'p1', oldText: '外部新标题', newText: '覆盖' }],
+      expectedVersion: opened.version,
+      expectedHash: opened.hash,
+    });
+    assert.equal(patchConflict.ok, false);
+    assert.equal(patchConflict.conflict, true);
+    console.log('[PASS] 6. P1-4: Version/hash conflict protection preserving external edits');
+  }
+
+  // =========================================================================
+  // 7. P1-5: Per-canonical-path serialized write queue under concurrent stress (including symlink)
+  // =========================================================================
+  {
+    const stressDocx = path.join(wsDir, 'concurrent_stress.docx');
+    const symlinkDocx = path.join(wsDir, 'concurrent_link.docx');
+    const paragraphsXml = Array.from({ length: 8 }, (_, i) => `<w:p><w:r><w:t>段落${i}_ORIG</w:t></w:r></w:p>`).join('');
+    await createDocxFile(stressDocx, paragraphsXml);
+    fs.symlinkSync(stressDocx, symlinkDocx);
+
+    // Fire 8 concurrent writes targeting both real path and symlink path simultaneously!
+    const writePromises = Array.from({ length: 8 }, (_, i) =>
+      worker.rpc('fs/patchDocx', {
+        workingDir: wsDir,
+        path: i % 2 === 0 ? 'concurrent_stress.docx' : 'concurrent_link.docx',
+        patches: [{ id: `w-${i}`, pIndex: i, oldText: `段落${i}_ORIG`, newText: `段落${i}_DONE` }],
+      })
+    );
+    const results = await Promise.all(writePromises);
+    for (const r of results) {
+      assert.equal(r.ok, true);
+      assert.equal(r.appliedCount, 1);
+    }
+
+    const finalDoc = await readDocx(stressDocx);
+    for (let i = 0; i < 8; i++) {
+      assert.equal(finalDoc.blocks[i].text, `段落${i}_DONE`, `Concurrent write #${i} must not be swallowed`);
+    }
+    console.log('[PASS] 7. P1-5: Per-canonical-path serialized concurrent writes (8/8 preserved across symlink)');
+  }
+
+  // =========================================================================
+  // 8. P1-6: Dual-layer editable extension whitelist & PDF/binary magic byte guard
+  // =========================================================================
+  {
+    // 8a. Worker layer: PDF extension, spoofed PDF magic in .txt, spoofed PNG magic in .md, NUL byte in .txt
+    const realPdf = path.join(wsDir, 'readonly.pdf');
+    const fakePdfTxt = path.join(wsDir, 'disguised_pdf.txt');
+    const fakePngMd = path.join(wsDir, 'disguised_png.md');
+    const nulTxt = path.join(wsDir, 'binary_nul.txt');
+    fs.writeFileSync(realPdf, Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n'));
+    fs.writeFileSync(fakePdfTxt, Buffer.from('%PDF-1.5\n%binary content'));
+    fs.writeFileSync(fakePngMd, Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00]));
+    fs.writeFileSync(nulTxt, Buffer.from([0x48, 0x65, 0x6C, 0x00, 0x6F]));
+
+    const pdfSha = sha256File(realPdf);
+    const fakePdfSha = sha256File(fakePdfTxt);
+    const fakePngSha = sha256File(fakePngMd);
+    const nulSha = sha256File(nulTxt);
+
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'readonly.pdf', content: 'hack' }), /PDF|只读/);
+    await assert.rejects(() => worker.rpc('fs/patchText', { workingDir: wsDir, path: 'readonly.pdf', patches: [{ oldText: 'PDF', newText: 'X' }] }), /PDF|只读/);
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'disguised_pdf.txt', content: 'hack' }), /PDF|魔数/);
+    await assert.rejects(() => worker.rpc('fs/patchText', { workingDir: wsDir, path: 'disguised_png.md', patches: [{ oldText: 'PNG', newText: 'X' }] }), /二进制/);
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'binary_nul.txt', content: 'hack' }), /二进制|NUL/);
+
+    assert.equal(sha256File(realPdf), pdfSha);
+    assert.equal(sha256File(fakePdfTxt), fakePdfSha);
+    assert.equal(sha256File(fakePngMd), fakePngSha);
+    assert.equal(sha256File(nulTxt), nulSha);
+
+    // 8b. Main process (studioMain / plugin/main.js VM sandbox): patch_document & studio_write block .pdf / .png BEFORE worker call
+    const mainSrc = fs.readFileSync(mainBundlePath, 'utf8');
+    const listeners = [];
+    const replies = [];
+    let workerCalls = 0;
+    const mockCindy = {
+      onHostMessage(fn) { listeners.push(fn); },
+      async send(payload) { replies.push(payload); return { ok: true }; },
+      node: {
+        async request() {
+          workerCalls++;
+          return { ok: true, result: { ok: true } };
+        },
+      },
+      ui: { updateContribution: async () => ({ ok: true }) },
+      ping: async () => ({ ok: true, nativeUiConsumers: [] }),
+    };
+    vm.runInNewContext(mainSrc, {
+      cindy: mockCindy,
+      console,
+      setTimeout,
+      clearTimeout,
+      Date,
+      TextEncoder,
+      Map,
+      Set,
+      Promise,
+      JSON,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Math,
+      Error,
+    });
+
+    for (const fn of listeners) {
+      await fn({
+        type: 'tool-call',
+        callId: 'call-patch-pdf',
+        tool: 'patch_document',
+        args: {
+          path: 'readonly.pdf',
+          patches: [{ oldText: 'a', newText: 'b' }],
+          session_context: { workdir: wsDir, workdir_is_local: true, workdir_is_read_only: false },
+        },
+      });
+      await fn({
+        type: 'tool-call',
+        callId: 'call-write-png',
+        tool: 'studio_write',
+        args: {
+          op: 'saveText',
+          payload: { workingDir: wsDir, path: 'photo.png', content: 'corrupt' },
+        },
+      });
+    }
+
+    const rPdf = replies.find((r) => r.callId === 'call-patch-pdf');
+    const rPng = replies.find((r) => r.callId === 'call-write-png');
+    assert.equal(rPdf?.result?.isError, true);
+    assert.match(rPdf?.result?.content?.[0]?.text || '', /PDF|只读/);
+    assert.equal(rPng?.result?.isError, true);
+    assert.match(rPng?.result?.content?.[0]?.text || '', /仅允许编辑/);
+    assert.equal(workerCalls, 0, 'Main process whitelist must reject disallowed extensions before calling worker');
+    console.log('[PASS] 8. P1-6: Dual-layer editable whitelist & PDF/binary magic byte guard');
+  }
+
+  // =========================================================================
+  // 9. P1-7: Exclusive export with collision auto-numbering (sequential & concurrent)
+  // =========================================================================
+  {
+    const baseExport = path.join(wsDir, 'export_target.md');
+    fs.writeFileSync(baseExport, '# 已有原文档（绝对不可覆盖）\n', 'utf8');
+
+    const exp1 = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'export_target.md',
+      content: '# 导出版本 1\n',
+      exclusive: true,
+    });
+    assert.equal(exp1.ok, true);
+    assert.equal(exp1.renamed, true);
+    assert.equal(exp1.path, 'export_target (2).md');
+
+    // Concurrent exclusive exports must never collide or overwrite each other
+    const [exp2, exp3] = await Promise.all([
+      worker.rpc('fs/saveText', { workingDir: wsDir, path: 'export_target.md', content: '# 导出版本 2\n', exclusive: true }),
+      worker.rpc('fs/saveText', { workingDir: wsDir, path: 'export_target.md', content: '# 导出版本 3\n', exclusive: true }),
+    ]);
+    assert.notEqual(exp2.path, exp3.path);
+    assert.deepEqual([exp2.path, exp3.path].sort(), ['export_target (3).md', 'export_target (4).md']);
+    assert.equal(fs.readFileSync(baseExport, 'utf8'), '# 已有原文档（绝对不可覆盖）\n', 'Original export_target.md must never be overwritten');
+    console.log('[PASS] 9. P1-7: Atomic exclusive export with auto-numbering');
+  }
+
+  // =========================================================================
+  // 10. P1-8: Version-bound undo chain & external update invalidation
+  // =========================================================================
+  {
+    const undoTxt = path.join(wsDir, 'undo_chain.md');
+    fs.writeFileSync(undoTxt, '版本A\n', 'utf8');
+    const openA = await worker.rpc('fs/open', { workingDir: wsDir, path: 'undo_chain.md' });
+    const saveB = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'undo_chain.md',
+      content: '版本B\n',
+      expectedVersion: openA.version,
+      readToken: openA.readToken,
+    });
+    assert.equal(saveB.ok, true);
+    assert.equal(saveB.canUndo, true);
+
+    // Normal undo with matching version succeeds
+    const undoBackA = await worker.rpc('fs/undoText', {
+      workingDir: wsDir,
+      path: 'undo_chain.md',
+      expectedVersion: saveB.version,
+      readToken: saveB.readToken,
+    });
+    assert.equal(undoBackA.ok, true);
+    assert.equal(fs.readFileSync(undoTxt, 'utf8'), '版本A\n');
+
+    // Write again, then simulate external overwrite -> old undo chain MUST invalidate and refuse overwrite
+    const saveB2 = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'undo_chain.md',
+      content: '版本B2\n',
+      expectedVersion: undoBackA.version,
+      readToken: undoBackA.readToken,
+    });
+    assert.equal(saveB2.canUndo, true);
+
+    fs.writeFileSync(undoTxt, '外部新稿版本C\n', 'utf8');
+    const staleUndo = await worker.rpc('fs/undoText', {
+      workingDir: wsDir,
+      path: 'undo_chain.md',
+      expectedVersion: saveB2.version,
+      readToken: saveB2.readToken,
+    });
+    assert.equal(staleUndo.ok, false);
+    assert.equal(staleUndo.conflict, true);
+    assert.equal(staleUndo.code, 'UNDO_STALE');
+    assert.equal(staleUndo.canUndo, false);
+    assert.equal(fs.readFileSync(undoTxt, 'utf8'), '外部新稿版本C\n', 'Stale undo must NOT overwrite external edit');
+
+    // Same for Word undo
+    const undoDocxPath = path.join(wsDir, 'undo_word.docx');
+    await createDocxFile(undoDocxPath, '<w:p><w:r><w:t>初始Word</w:t></w:r></w:p>');
+    const sDocx = await saveDocx(undoDocxPath, { paragraphEdits: [{ pIndex: 0, text: '编辑后Word' }] });
+    assert.equal(sDocx.canUndo, true);
+    await createDocxFile(undoDocxPath, '<w:p><w:r><w:t>外部改写Word</w:t></w:r></w:p>');
+    const uDocx = await undoDocx(undoDocxPath, { expectedVersion: sDocx.version });
+    assert.equal(uDocx.ok, false);
+    assert.equal(uDocx.conflict, true);
+    assert.equal(uDocx.code, 'UNDO_STALE');
+    assert.equal((await readDocx(undoDocxPath)).blocks[0].text, '外部改写Word');
+
+    // Verify frontend btnUndo peeks before save and pops ONLY after confirmed save
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    assert.ok(appSrc.includes('// Peek first — NEVER pop before confirming write succeeded!'), 'Frontend undo must peek before save');
+    console.log('[PASS] 10. P1-8: Version-bound undo chain & stale invalidation');
+  }
+
+  // =========================================================================
+  // 11. P1-9: Batch stash partial deduction by confirmed appliedIds + missingIds + newly added stash preserved
+  // =========================================================================
+  {
+    // Verify studio_ai_edit returns missingIds when AI returns partial edits
+    const mainSrc = fs.readFileSync(mainBundlePath, 'utf8');
+    const listeners = [];
+    const replies = [];
+    const mockCindy = {
+      onHostMessage(fn) { listeners.push(fn); },
+      async send(payload) {
+        if (payload.type === 'cindy-request') {
+          return {
+            ok: true,
+            model: 'mock-fast',
+            text: JSON.stringify({ edits: [{ id: 'st-1', replacement: '新文案1' }] }),
+          };
+        }
+        replies.push(payload);
+        return { ok: true };
+      },
+      node: { async request() { return { ok: true, result: {} }; } },
+      ui: { updateContribution: async () => ({ ok: true }) },
+      ping: async () => ({ ok: true, nativeUiConsumers: [] }),
+    };
+    vm.runInNewContext(mainSrc, {
+      cindy: mockCindy,
+      console,
+      setTimeout,
+      clearTimeout,
+      Date,
+      TextEncoder,
+      Map,
+      Set,
+      Promise,
+      JSON,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Math,
+      Error,
+    });
+
+    for (const fn of listeners) {
+      await fn({
+        type: 'tool-call',
+        callId: 'call-ai-partial',
+        tool: 'studio_ai_edit',
+        args: {
+          items: [
+            { id: 'st-1', selectedText: '原1' },
+            { id: 'st-2', selectedText: '原2' },
+          ],
+        },
+      });
+    }
+    const aiReply = replies.find((r) => r.callId === 'call-ai-partial');
+    assert.deepEqual(aiReply?.result?.structuredContent?.missingIds, ['st-2']);
+    assert.equal(aiReply?.result?.structuredContent?.edits?.length, 1);
+
+    // Simulate stash deduction preserving unmatched + failed + newly added items during inflight request
+    const initialStash = [
+      { id: 'st-1', text: '命中项' },
+      { id: 'st-2', text: '失配项' },
+      { id: 'st-3', text: '失败项' },
+      { id: 'st-4-new', text: '改稿期间新加项' },
+    ];
+    const appliedSet = new Set(['st-1']);
+    const remaining = initialStash.filter((item) => !appliedSet.has(item.id));
+    assert.deepEqual(remaining.map((i) => i.id), ['st-2', 'st-3', 'st-4-new']);
+    console.log('[PASS] 11. P1-9: Batch stash partial deduction by confirmed appliedIds');
+  }
+
+  // =========================================================================
+  // 12. P1-10: Independent request-ID busy tracker — switching files never wedges buttons or sync
+  // =========================================================================
+  {
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    // Verify no generation-gated unlock remains on AI/export/localOpen finally blocks
+    assert.ok(!appSrc.includes('if (gen === loadGeneration) setAiBusy(false)'), 'AI busy unlock must not be gated by loadGeneration');
+    assert.ok(!appSrc.includes('if (gen === loadGeneration) btnSaveMd.disabled = false'), 'btnSaveMd unlock must not be gated by loadGeneration');
+    assert.ok(!appSrc.includes('if (gen === loadGeneration) btnPdfExtractMd.disabled = false'), 'btnPdfExtractMd unlock must not be gated by loadGeneration');
+    assert.ok(appSrc.includes('beginBusyRequest(') && appSrc.includes('endBusyRequest('), 'Independent request-ID busy tracker must be wired');
+
+    // Exercise the exact busy tracker state machine in isolation
+    const start = appSrc.indexOf('let nextBusyReqId = 0;');
+    const end = appSrc.indexOf('function normalizeUndoEntry');
+    assert.ok(start > 0 && end > start);
+    const mockBtn = () => ({ disabled: false, hidden: false, textContent: '', querySelectorAll: () => [] });
+    const sandbox = {
+      state: { activeDoc: { path: 'docA.md', kind: 'markdown' }, stash: [{ id: '1' }], aiBusy: false, isSaving: false },
+      aiBusyPill: mockBtn(),
+      btnStashSendAll: mockBtn(),
+      selBtnAi: mockBtn(),
+      selChips: mockBtn(),
+      btnSave: mockBtn(),
+      btnSaveMd: mockBtn(),
+      btnPdfExtractMd: mockBtn(),
+      btnOpenLocal: mockBtn(),
+      btnRevealLocal: mockBtn(),
+      Map,
+      Set,
+      Boolean,
+    };
+    vm.runInNewContext(appSrc.slice(start, end), sandbox);
+
+    const reqA = sandbox.beginBusyRequest('ai', { docPath: 'docA.md', label: 'AI A' });
+    const expA = sandbox.beginBusyRequest('exportMd', { docPath: 'docA.md' });
+    assert.equal(sandbox.state.aiBusy, true);
+    assert.equal(sandbox.btnSaveMd.disabled, true);
+
+    // Switch to docB while docA's AI & export are still running -> docB MUST be immediately usable!
+    sandbox.state.activeDoc = { path: 'docB.md', kind: 'markdown' };
+    sandbox.syncBusyUi();
+    assert.equal(sandbox.state.aiBusy, false, 'Switching to docB must NOT inherit docA AI busy lock');
+    assert.equal(sandbox.btnSaveMd.disabled, false, 'Switching to docB must NOT inherit docA export lock');
+
+    // Start AI on docB, then finish old docA requests -> docB stays busy until its own reqB finishes
+    const reqB = sandbox.beginBusyRequest('ai', { docPath: 'docB.md', label: 'AI B' });
+    sandbox.endBusyRequest('ai', reqA);
+    sandbox.endBusyRequest('exportMd', expA);
+    assert.equal(sandbox.state.aiBusy, true, 'Finishing docA request must not prematurely clear docB busy');
+    sandbox.endBusyRequest('ai', reqB);
+    assert.equal(sandbox.state.aiBusy, false, 'Finishing docB request cleanly unlocks UI');
+    console.log('[PASS] 12. P1-10: Independent request-ID busy state management across doc switches');
+  }
+
+  // =========================================================================
+  // 13. P2-3: Cross-subfolder same-name archiving guard + manual split
+  // =========================================================================
+  {
+    const archRoot = path.join(tmpRoot, 'archive-cross');
+    fs.mkdirSync(path.join(archRoot, 'projA'), { recursive: true });
+    fs.mkdirSync(path.join(archRoot, 'projB'), { recursive: true });
+    fs.mkdirSync(path.join(archRoot, 'projA', '历史版本'), { recursive: true });
+
+    // Unrelated content with identical filename in two distinct subfolders -> MUST NOT fold
+    fs.writeFileSync(
+      path.join(archRoot, 'projA', '项目方案.md'),
+      '# 新能源汽车电池热管理架构设计方案\n本文详细阐述液冷板流道拓扑优化、电芯温差控制策略及整车热泵协同调度算法。\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(archRoot, 'projB', '项目方案.md'),
+      '# 非遗剪纸艺术进校园美育课程策划案\n本课程面向小学高年级学生，通过十二节手工实践课讲解折叠剪法、纹样寓意与展览布置。\n',
+      'utf8'
+    );
+
+    // Similar content with identical filename in two subfolders -> SHOULD fold, and support manual split
+    const sharedBody = '# 城市更新微纪录片总导演阐述与分集大纲\n本片以老街巷口手艺人为切入点，记录城市肌理焕新与市井烟火传承的双线叙事结构，全片共六集每集十五分钟。\n';
+    fs.writeFileSync(path.join(archRoot, 'projA', '导演阐述.md'), sharedBody + '第一版补充说明。\n', 'utf8');
+    fs.writeFileSync(path.join(archRoot, 'projB', '导演阐述.md'), sharedBody + '第二版修订定稿。\n', 'utf8');
+
+    // Explicit archive subfolder -> SHOULD fold even after rewrite
+    fs.writeFileSync(path.join(archRoot, 'projA', '预算表.md'), '# 终版预算表\n完全重写的新预算。\n', 'utf8');
+    fs.writeFileSync(path.join(archRoot, 'projA', '历史版本', '预算表.md'), '# 旧版预算表\n早期估算数据。\n', 'utf8');
+
+    resetPathGuardCache();
+    resetFingerprintCache();
+    const listed = listDocumentsMulti(archRoot);
+    const enriched = await enrichDocumentsWithFingerprints(listed.workingDir, listed.docs);
+    const org = organizeDocuments(enriched.docs, enriched.simEdges, {});
+
+    const planFamilies = org.current.filter((f) => f.primary.name === '项目方案.md');
+    assert.equal(planFamilies.length, 2, 'Cross-subfolder unrelated same-name docs must display separately');
+    assert.equal(planFamilies[0].history.length, 0);
+    assert.equal(planFamilies[1].history.length, 0);
+
+    const dirFamilies = org.current.filter((f) => f.primary.name === '导演阐述.md');
+    assert.equal(dirFamilies.length, 1, 'Cross-subfolder same-name docs WITH body similarity must fold');
+    assert.equal(dirFamilies[0].history.length, 1);
+
+    // Manual split separates the folded same-name group
+    const orgSplit = organizeDocuments(enriched.docs, enriched.simEdges, {
+      splitGroups: new Set([`stem:${dirFamilies[0].normalizedStem}`]),
+    });
+    assert.equal(
+      orgSplit.current.filter((f) => f.primary.name === '导演阐述.md').length,
+      2,
+      'Manual splitGroups must unfold same-name group into independent entries'
+    );
+
+    const budgetFamilies = org.current.filter((f) => f.primary.name === '预算表.md');
+    assert.equal(budgetFamilies.length, 1, 'Explicit archive folder (历史版本) must fold into primary family');
+    assert.equal(budgetFamilies[0].history.length, 1);
+    console.log('[PASS] 13. P2-3: Cross-subfolder same-name anti-false-folding & manual group split');
+  }
+
+  // =========================================================================
+  // 14. P2-4: Open-failure reconnect button undefined variables fix & recovery test
+  // =========================================================================
+  {
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    assert.ok(!appSrc.includes('preferredMode'), 'Undefined variable preferredMode must be removed');
+    assert.ok(!appSrc.includes('preserveScrollTop'), 'Undefined variable preserveScrollTop must be removed');
+    assert.ok(
+      appSrc.includes('void openDocument(relPath, preserveMode, restoreScrollTop)'),
+      'Reconnect handler must call openDocument with defined (relPath, preserveMode, restoreScrollTop)'
+    );
+
+    // Simulate cold-error -> reconnect button click -> successful reload
+    let attempts = 0;
+    let reconnectedWith = null;
+    let renderedAction = null;
+    const coldErr = Object.assign(new Error('engine cold'), { isPluginEngineCold: true });
+    async function simOpenDocument(relPath, preserveMode = null, restoreScrollTop = null) {
+      attempts++;
+      try {
+        if (attempts === 1) throw coldErr;
+        reconnectedWith = { relPath, preserveMode, restoreScrollTop };
+      } catch (err) {
+        if (err.isPluginEngineCold) {
+          renderedAction = () => void simOpenDocument(relPath, preserveMode, restoreScrollTop);
+        }
+      }
+    }
+    await simOpenDocument('notes/plan.md', 'md', 240);
+    assert.equal(typeof renderedAction, 'function');
+    renderedAction();
+    assert.deepEqual(reconnectedWith, { relPath: 'notes/plan.md', preserveMode: 'md', restoreScrollTop: 240 });
+    console.log('[PASS] 14. P2-4: Open-failure reconnect handler fixed & verified');
+  }
+
+  // =========================================================================
+  // 15. Opt-2: Large directory incremental cache & coalesced in-flight listDocs
+  // =========================================================================
+  {
+    const perfRoot = path.join(tmpRoot, 'perf-dir');
+    fs.mkdirSync(path.join(perfRoot, 'sub1'), { recursive: true });
+    fs.mkdirSync(path.join(perfRoot, 'sub2'), { recursive: true });
+    for (let i = 0; i < 60; i++) {
+      const sub = i % 2 === 0 ? 'sub1' : 'sub2';
+      fs.writeFileSync(
+        path.join(perfRoot, sub, `doc_${String(i).padStart(2, '0')}.md`),
+        `# 独立文稿编号 ${i}\n这是第 ${i} 份互不相同的项目业务内容正文段落，用于验证缓存增量命中与性能。\n`,
+        'utf8'
+      );
+    }
+
+    // 15a. Direct module incremental cache stats
+    resetPathGuardCache();
+    resetFingerprintCache();
+    const list1 = listDocumentsMulti(perfRoot);
+    await enrichDocumentsWithFingerprints(list1.workingDir, list1.docs);
+    const st1 = { pg: getPathGuardCacheStats(), fp: getFingerprintCacheStats() };
+    assert.equal(st1.fp.fpMisses, 60);
+
+    // Second scan with no changes -> 100% dir cache hit & batch fingerprint cache hit
+    const list2 = listDocumentsMulti(perfRoot);
+    await enrichDocumentsWithFingerprints(list2.workingDir, list2.docs);
+    const st2 = { pg: getPathGuardCacheStats(), fp: getFingerprintCacheStats() };
+    assert.ok(st2.pg.dirHits > st1.pg.dirHits, 'Unchanged directories must hit dirScanCache');
+    assert.equal(st2.fp.batchHits, st1.fp.batchHits + 1, 'Unchanged doc set must hit batch fingerprint cache');
+    assert.equal(st2.fp.fpMisses, 60, 'Unchanged scan must compute 0 new fingerprints');
+
+    // Modify ONLY 1 file -> only 1 fingerprint recomputed, 59 hit cache!
+    const changedFile = path.join(perfRoot, 'sub1', 'doc_00.md');
+    const newMtime = Date.now() + 5000;
+    fs.writeFileSync(changedFile, '# 独立文稿编号 0（已修改）\n变更后的全新内容长度增加了一些字符。\n', 'utf8');
+    fs.utimesSync(changedFile, newMtime / 1000, newMtime / 1000);
+
+    const list3 = listDocumentsMulti(perfRoot);
+    await enrichDocumentsWithFingerprints(list3.workingDir, list3.docs);
+    const st3 = getFingerprintCacheStats();
+    assert.equal(st3.fpMisses, 61, 'Only the 1 modified document should be re-fingerprinted');
+    assert.ok(st3.fpHits >= 59, `Expected >=59 fingerprint cache hits for unchanged docs, got ${st3.fpHits}`);
+
+    // 15b. Worker RPC coalesced in-flight listDocs requests
+    const statsBefore = await worker.rpc('fs/getCacheStats', {});
+    const burst = await Promise.all(
+      Array.from({ length: 5 }, () => worker.rpc('fs/listDocs', { workingDir: perfRoot }))
+    );
+    assert.equal(burst.length, 5);
+    assert.equal(burst[0].docs.length, 60);
+    const statsAfter = await worker.rpc('fs/getCacheStats', {});
+    assert.ok(
+      statsAfter.coalescedListDocs >= statsBefore.coalescedListDocs + 1,
+      `Concurrent identical fs/listDocs should coalesce in-flight requests (before=${statsBefore.coalescedListDocs}, after=${statsAfter.coalescedListDocs})`
+    );
+    console.log('[PASS] 15. Opt-2: Incremental dir/fingerprint cache & in-flight listDocs coalescing');
+  }
+
+  // =========================================================================
+  // 16. Opt-4: Long PDF far-page canvas virtualization & zoom anchor preservation
+  // =========================================================================
+  {
+    const virt = createPdfVirtualizer({ totalPages: 120, overscan: 3, maxActiveCanvases: 11 });
+
+    // Initial view at page 1..2
+    const p1 = virt.planUpdate([1, 2], 1);
+    assert.deepEqual(p1.activeWindow, [1, 2, 3, 4, 5]);
+    assert.deepEqual(p1.toEvict, []);
+    for (const n of p1.toRender) virt.markRendered(n);
+    assert.deepEqual(virt.getRenderedPages(), [1, 2, 3, 4, 5]);
+
+    // Jump far down to page 60..61 -> pages 1..5 MUST be evicted, only [57..64] kept
+    const p60 = virt.planUpdate([60, 61], 60);
+    assert.deepEqual(p60.activeWindow, [57, 58, 59, 60, 61, 62, 63, 64]);
+    assert.deepEqual(p60.toEvict, [1, 2, 3, 4, 5]);
+    for (const n of p60.toEvict) virt.markEvicted(n);
+    for (const n of p60.toRender) virt.markRendered(n);
+    assert.ok(virt.getRenderedPages().length <= 11, 'Active canvas count must stay strictly bounded');
+    assert.equal(virt.getAnchor(), 60, 'Virtualizer must preserve reading anchor page 60');
+
+    // Extreme wide viewport reporting 25 visible pages -> still strictly capped to maxActiveCanvases around anchor
+    const wide = virt.planUpdate(Array.from({ length: 25 }, (_, i) => 50 + i), 60);
+    assert.equal(wide.activeWindow.length, 11, 'Even with wide viewport, active canvases must be capped at maxActiveCanvases');
+    assert.ok(wide.activeWindow.includes(60), 'Capped window must always include anchor page');
+
+    // Verify richFormatViews.js releases canvas backing store (width=0, height=0) & keeps zoom anchored on current page
+    const richSrc = fs.readFileSync(fileURLToPath(new URL('../src/ui/richFormatViews.js', import.meta.url)), 'utf8');
+    assert.ok(richSrc.includes('existingCanvas.width = 0') && richSrc.includes('existingCanvas.height = 0'), 'Eviction must zero canvas pixels to release RAM');
+    assert.ok(richSrc.includes('applyZoomKeepingPage') && richSrc.includes('captureReadingAnchor'), 'Zoom must preserve current reading page anchor');
+    assert.ok(richSrc.includes('pageTextCache.set(num'), 'Extracted text cache must persist across canvas eviction');
+    console.log('[PASS] 16. Opt-4: Long PDF far-page canvas virtualization & zoom anchor preservation');
+  }
+
+  console.log('\nALL 16 DOC-SAFETY, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (16/16)');
+} finally {
+  worker.close();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+}

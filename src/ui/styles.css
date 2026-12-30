@@ -3853,3 +3853,90 @@ textarea.sel-note-textarea {
   font-size: 10px;
   font-weight: 550;
 }
+
+/* Doc Safety: Truncated Read-Only Banner, Version Conflict Panel, Stash Error & Group Split */
+.doc-safety-banner {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.34);
+  background: var(--warn-soft);
+  color: var(--text-0);
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.doc-safety-banner.conflict {
+  border-color: rgba(220, 38, 38, 0.38);
+  background: rgba(220, 38, 38, 0.08);
+}
+.doc-safety-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+}
+.doc-conflict-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.doc-conflict-pane {
+  background: var(--paper-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.doc-conflict-pane-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.doc-conflict-pre {
+  margin: 0;
+  max-height: 140px;
+  overflow: auto;
+  font: 11px/1.45 var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-0);
+}
+.doc-safety-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.stash-item-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.08);
+  border-radius: 6px;
+  padding: 4px 7px;
+}
+.doc-history-split-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.doc-split-reset-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  background: var(--surface-1);
+  font-size: 11px;
+  color: var(--text-1);
+}

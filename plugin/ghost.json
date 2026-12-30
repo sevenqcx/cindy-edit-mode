@@ -135,16 +135,37 @@
             "description": "Relative path of the .docx, .md, .txt, .srt, or .html document inside the workspace.",
             "maxLength": 1024
           },
+          "expectedVersion": {
+            "type": "string",
+            "description": "Optional file version token for optimistic concurrency control."
+          },
+          "expectedHash": {
+            "type": "string",
+            "description": "Optional SHA-256 content hash for optimistic concurrency control."
+          },
           "patches": {
             "type": "array",
             "description": "Exact local substring replacements to apply.",
             "items": {
               "type": "object",
               "properties": {
+                "id": { "type": "string", "description": "Optional patch identifier echoed in appliedIds/unmatchedIds/failedIds." },
                 "oldText": { "type": "string", "description": "Exact existing text to replace." },
                 "newText": { "type": "string", "description": "Replacement text for oldText only." },
                 "pIndex": { "type": "integer", "description": "Optional 0-based Word paragraph index." },
-                "tIndex": { "type": "integer", "description": "Optional 0-based Word table index." }
+                "tIndex": { "type": "integer", "description": "Optional 0-based Word table index." },
+                "rowIndex": { "type": "integer", "description": "Optional 0-based Word table row index." },
+                "colIndex": { "type": "integer", "description": "Optional 0-based Word table column index." },
+                "rIndex": { "type": "integer", "description": "Alias for 0-based Word table row index." },
+                "cIndex": { "type": "integer", "description": "Alias for 0-based Word table column index." },
+                "cueIndex": { "type": "integer", "description": "Optional 0-based SRT subtitle cue index." },
+                "startOffset": { "type": "integer", "description": "Optional 0-based start offset inside target text." },
+                "endOffset": { "type": "integer", "description": "Optional 0-based exclusive end offset inside target text." },
+                "occurrence": { "type": "integer", "description": "Optional 0-based occurrence index when text repeats." },
+                "occurrenceIndex": { "type": "integer", "description": "Alias for 0-based occurrence index." },
+                "context": { "type": "string", "description": "Optional surrounding paragraph or line context." },
+                "contextBefore": { "type": "string", "description": "Optional preceding visible text context." },
+                "contextAfter": { "type": "string", "description": "Optional following visible text context." }
               },
               "required": ["oldText", "newText"],
               "additionalProperties": false

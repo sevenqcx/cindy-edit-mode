@@ -27,6 +27,7 @@ export function renderTxtReadView({
   content,
   wpm,
   paper,
+  readOnly = false,
   onCommitContent,
   onCancelEdit,
   onCycleWpm,
@@ -34,8 +35,10 @@ export function renderTxtReadView({
   placeCaretAtPoint,
   hidePopover,
 }) {
-  const normalized = String(content || '').replace(/\r\n/g, '\n');
-  const eol = String(content || '').includes('\r\n') ? '\r\n' : '\n';
+  const rawContent = String(content || '');
+  const normalized = rawContent.replace(/\r\n/g, '\n');
+  const eol = rawContent.includes('\r\n') ? '\r\n' : '\n';
+  const eolLen = eol.length;
   const stats = computeTextStats(content, wpm);
 
   const eyebrow = document.createElement('div');
@@ -43,13 +46,18 @@ export function renderTxtReadView({
   const left = document.createElement('span');
   const dot = document.createElement('span');
   dot.className = 'eyebrow-dot';
-  left.append(dot, document.createTextNode(`纯文本直编 · ${stats.charCount} 字 · ${stats.durationLabel}（${stats.speed}字/分）`));
+  left.append(
+    dot,
+    document.createTextNode(
+      `${readOnly ? '纯文本只读预览' : '纯文本直编'} · ${stats.charCount} 字 · ${stats.durationLabel}（${stats.speed}字/分）`
+    )
+  );
   left.style.cursor = 'pointer';
   left.title = '点击切换口播参考语速（220 / 240 / 280 字/分）';
   left.onclick = () => onCycleWpm?.();
 
   const right = document.createElement('span');
-  right.textContent = '划词即改 · 双击段落原地直改';
+  right.textContent = readOnly ? '超长截断只读保护 · 仅支持浏览' : '划词即改 · 双击段落原地直改';
   eyebrow.append(left, right);
   paper.append(eyebrow);
 
@@ -57,6 +65,14 @@ export function renderTxtReadView({
   container.className = 'txt-doc';
 
   const lines = normalized.split('\n');
+  // Track exact character offset of each line in the original rawContent
+  const lineOffsets = [];
+  let rawCursor = 0;
+  for (let li = 0; li < lines.length; li++) {
+    lineOffsets.push(rawCursor);
+    rawCursor += lines[li].length + (li < lines.length - 1 ? eolLen : 0);
+  }
+
   // Group contiguous non-empty lines into editable paragraph blocks while preserving exact blank-line runs
   const segments = [];
   let i = 0;
@@ -76,7 +92,10 @@ export function renderTxtReadView({
         blockLines.push(lines[i]);
         i++;
       }
-      segments.push({ type: 'para', startLine, text: blockLines.join('\n') });
+      const endLine = i - 1;
+      const srcStart = lineOffsets[startLine];
+      const srcEnd = lineOffsets[endLine] + lines[endLine].length;
+      segments.push({ type: 'para', startLine, srcStart, srcEnd, text: blockLines.join('\n') });
     }
   }
 
@@ -99,9 +118,12 @@ export function renderTxtReadView({
     pEl.className = 'txt-block';
     pEl.dataset.loc = `第 ${currentParaIdx} 段`;
     pEl.dataset.txtSegIdx = String(segIdx);
+    pEl.dataset.srcStart = String(seg.srcStart);
+    pEl.dataset.srcEnd = String(seg.srcEnd);
+    pEl.dataset.eolLen = String(eolLen);
     pEl.textContent = seg.text;
 
-    pEl.addEventListener('dblclick', (dblEvent) => {
+    if (!readOnly) pEl.addEventListener('dblclick', (dblEvent) => {
       if (pEl.classList.contains('editing')) return;
       hidePopover();
       const initialVal = seg.text;
@@ -196,6 +218,7 @@ export function renderTxtReadView({
 export function renderSrtStructuredView({
   content,
   paper,
+  readOnly = false,
   onCommitContent,
   onCancelEdit,
   onSwitchToSource,
@@ -210,9 +233,9 @@ export function renderSrtStructuredView({
   const left = document.createElement('span');
   const dot = document.createElement('span');
   dot.className = 'eyebrow-dot';
-  left.append(dot, document.createTextNode('SRT 字幕专享视图'));
+  left.append(dot, document.createTextNode(readOnly ? 'SRT 字幕只读预览' : 'SRT 字幕专享视图'));
   const right = document.createElement('span');
-  right.textContent = '🔒 序号与时间码已锁定 · 双击台词原地改';
+  right.textContent = readOnly ? '超长截断只读保护 · 仅支持浏览' : '🔒 序号与时间码已锁定 · 双击台词原地改';
   eyebrow.append(left, right);
   paper.append(eyebrow);
 
@@ -299,7 +322,7 @@ export function renderSrtStructuredView({
     textEl.dataset.srtCueIndex = String(cue.cueIndex);
     textEl.textContent = cue.text;
 
-    textEl.addEventListener('dblclick', (dblEvent) => {
+    if (!readOnly) textEl.addEventListener('dblclick', (dblEvent) => {
       if (card.classList.contains('editing')) return;
       hidePopover();
       const initialVal = cue.text;
@@ -475,6 +498,7 @@ function extractSelectionContextFromRoot(rootEl, range, selectedText) {
 export function renderHtmlSandboxedPreview({
   content,
   paper,
+  readOnly = false,
   onSelectText,
   onClearSelection,
 }) {
@@ -485,9 +509,9 @@ export function renderHtmlSandboxedPreview({
   meta.className = 'html-preview-meta';
   const badge = document.createElement('span');
   badge.className = 'html-sandbox-badge';
-  badge.textContent = '沙箱预览 · 划词原地改字';
+  badge.textContent = readOnly ? '沙箱只读预览' : '沙箱预览 · 划词原地改字';
   const tip = document.createElement('span');
-  tip.textContent = '仅改可见正文，保护样式、脚本与标签属性';
+  tip.textContent = readOnly ? '超长截断只读保护 · 已禁用修改写回' : '仅改可见正文，保护样式、脚本与标签属性';
   meta.append(badge, tip);
   paper.append(meta);
 
@@ -527,7 +551,7 @@ export function renderHtmlSandboxedPreview({
     badge.textContent = '隔离预览 · 划词原地改字';
 
     const handleShadowMouseUp = () => {
-      if (destroyed) return;
+      if (destroyed || readOnly) return;
       let sel = typeof shadow.getSelection === 'function' ? shadow.getSelection() : null;
       let range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
       let rawTxt = sel ? sel.toString() : '';
@@ -644,7 +668,7 @@ export function renderHtmlSandboxedPreview({
     });
 
     idoc.addEventListener('mouseup', () => {
-      if (destroyed) return;
+      if (destroyed || readOnly) return;
       const isel = idoc.getSelection?.();
       const rawTxt = isel?.toString() || '';
       const txt = rawTxt.trim();
@@ -744,7 +768,79 @@ async function fetchPdfBytesChunked(file, callReadChunk, onProgress) {
   return full;
 }
 
-// Mount lazy-loaded PDF read-only viewer with crisp Canvas + aligned transparent TextLayer
+// Pure viewport-window virtualizer for long PDF documents (优化-4)
+// Keeps only viewport-adjacent canvases resident in memory while preserving exact dimensions & text cache.
+export function createPdfVirtualizer({ totalPages = 0, overscan = 3, maxActiveCanvases = 11 } = {}) {
+  const renderedPages = new Set();
+  let currentAnchor = 1;
+  let total = Math.max(0, Number(totalPages) || 0);
+  const margin = Math.max(1, Number(overscan) || 3);
+  const maxCap = Math.max(3, Number(maxActiveCanvases) || 11);
+
+  const computeActiveWindow = (visibleIterable, anchorPage = currentAnchor) => {
+    if (total <= 0) return [];
+    const vis = [];
+    for (const p of visibleIterable || []) {
+      const n = Number(p);
+      if (Number.isInteger(n) && n >= 1 && n <= total) vis.push(n);
+    }
+    const anchor = Math.max(1, Math.min(total, Number(anchorPage) || vis[0] || currentAnchor || 1));
+    currentAnchor = anchor;
+
+    const minPage = vis.length ? Math.min(...vis) : anchor;
+    const maxPage = vis.length ? Math.max(...vis) : anchor;
+    const low = Math.max(1, minPage - margin);
+    const high = Math.min(total, maxPage + margin);
+
+    const windowPages = [];
+    for (let p = low; p <= high; p++) windowPages.push(p);
+
+    if (windowPages.length <= maxCap) {
+      return windowPages;
+    }
+
+    // Prioritize pages closest to the active reading anchor
+    windowPages.sort((a, b) => {
+      const da = Math.abs(a - anchor);
+      const db = Math.abs(b - anchor);
+      if (da !== db) return da - db;
+      return a - b;
+    });
+    return windowPages.slice(0, maxCap).sort((a, b) => a - b);
+  };
+
+  return {
+    setTotalPages(n) {
+      total = Math.max(0, Number(n) || 0);
+    },
+    getAnchor() {
+      return currentAnchor;
+    },
+    markRendered(pageNum) {
+      if (Number.isInteger(pageNum) && pageNum >= 1 && pageNum <= total) {
+        renderedPages.add(pageNum);
+      }
+    },
+    markEvicted(pageNum) {
+      renderedPages.delete(pageNum);
+    },
+    clearRendered() {
+      renderedPages.clear();
+    },
+    getRenderedPages() {
+      return [...renderedPages].sort((a, b) => a - b);
+    },
+    planUpdate(visibleIterable, anchorPage = currentAnchor) {
+      const activeWindow = computeActiveWindow(visibleIterable, anchorPage);
+      const keepSet = new Set(activeWindow);
+      const toRender = activeWindow.filter((p) => !renderedPages.has(p));
+      const toEvict = [...renderedPages].filter((p) => !keepSet.has(p)).sort((a, b) => a - b);
+      return { activeWindow, toRender, toEvict };
+    },
+  };
+}
+
+// Mount lazy-loaded PDF read-only viewer with viewport-window canvas virtualization + aligned transparent TextLayer
 export function mountPdfReviewView({
   file,
   stage,
@@ -763,8 +859,13 @@ export function mountPdfReviewView({
   let darkSoftPaper = Boolean(isDarkTheme);
   let renderSession = 0;
   let observer = null;
-  const pageTextCache = new Map();
-  const pageCards = new Map();
+  const pageTextCache = new Map();       // pageNum -> extracted plain text (preserved across canvas evictions)
+  const pageBaseDimensions = new Map();  // pageNum -> { width, height } at scale=1
+  const pageCards = new Map();           // pageNum -> card element
+  const pageEntriesByNum = new Map();    // pageNum -> { num, card, box, textLayer }
+  const activeRenderTasks = new Map();   // pageNum -> pdfjs RenderTask
+  const visiblePages = new Set();        // pageNums currently intersecting viewport
+  const virtualizer = createPdfVirtualizer({ totalPages: 0, overscan: 3, maxActiveCanvases: 11 });
 
   const root = document.createElement('div');
   root.className = 'pdf-viewer-root';
@@ -877,18 +978,58 @@ export function mountPdfReviewView({
     btnDarkPaper.textContent = darkSoftPaper ? '护眼深底' : '原色纸白';
   };
 
-  async function renderSinglePage(num, box, canvas, textLayer, mySession) {
-    if (!pdfDoc || destroyed || mySession !== renderSession) return;
-    if (box.dataset.renderedSession === String(mySession)) return;
+  const cancelAllRenderTasks = () => {
+    for (const task of activeRenderTasks.values()) {
+      try { task.cancel?.(); } catch {}
+    }
+    activeRenderTasks.clear();
+  };
+
+  const evictPageCanvas = (num) => {
+    const item = pageEntriesByNum.get(num);
+    if (!item) return;
+    const inflight = activeRenderTasks.get(num);
+    if (inflight) {
+      try { inflight.cancel?.(); } catch {}
+      activeRenderTasks.delete(num);
+    }
+    const existingCanvas = item.box.querySelector('canvas');
+    if (existingCanvas) {
+      // Zero canvas backing store to release GPU/RAM immediately while preserving box width/height placeholder & textLayer/cache
+      existingCanvas.width = 0;
+      existingCanvas.height = 0;
+      existingCanvas.remove();
+    }
+    item.box.dataset.renderedSession = '';
+    item.box.dataset.canvasState = 'evicted';
+    virtualizer.markEvicted(num);
+  };
+
+  async function renderSinglePage(num, mySession) {
+    const item = pageEntriesByNum.get(num);
+    if (!item || !pdfDoc || destroyed || mySession !== renderSession) return;
+    const { box, textLayer } = item;
+    if (box.dataset.renderedSession === String(mySession) && box.querySelector('canvas')) return;
     box.dataset.renderedSession = String(mySession);
+    box.dataset.canvasState = 'rendering';
 
     const page = await pdfDoc.getPage(num);
     if (destroyed || mySession !== renderSession) return;
+
+    const baseVp = page.getViewport({ scale: 1 });
+    pageBaseDimensions.set(num, { width: baseVp.width, height: baseVp.height });
+
     const viewport = page.getViewport({ scale });
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     box.style.width = `${viewport.width}px`;
     box.style.height = `${viewport.height}px`;
+
+    let canvas = box.querySelector('canvas');
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      box.insertBefore(canvas, textLayer);
+    }
     canvas.width = Math.floor(viewport.width * dpr);
     canvas.height = Math.floor(viewport.height * dpr);
     canvas.style.width = `${viewport.width}px`;
@@ -896,10 +1037,26 @@ export function mountPdfReviewView({
 
     const ctx2d = canvas.getContext('2d');
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-    await page.render({ canvasContext: ctx2d, viewport }).promise;
+    const renderTask = page.render({ canvasContext: ctx2d, viewport });
+    activeRenderTasks.set(num, renderTask);
+    try {
+      await renderTask.promise;
+    } catch (err) {
+      if (err?.name === 'RenderingCancelledException') return;
+      throw err;
+    } finally {
+      if (activeRenderTasks.get(num) === renderTask) {
+        activeRenderTasks.delete(num);
+      }
+    }
     if (destroyed || mySession !== renderSession) return;
+    box.dataset.canvasState = 'active';
+    virtualizer.markRendered(num);
 
-    // Build selectable transparent TextLayer aligned with rendered PDF glyphs
+    // Build selectable transparent TextLayer aligned with rendered PDF glyphs (skip rebuilding if already built for this scale)
+    if (textLayer.dataset.textScale === String(scale) && textLayer.childNodes.length > 0) {
+      return;
+    }
     const textContent = await page.getTextContent();
     if (destroyed || mySession !== renderSession) return;
     textLayer.replaceChildren();
@@ -908,23 +1065,23 @@ export function mountPdfReviewView({
     let lastY = null;
     let lineBuf = [];
 
-    for (const item of textContent.items) {
-      if (typeof item.str !== 'string' || !item.str) continue;
-      const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+    for (const tItem of textContent.items) {
+      if (typeof tItem.str !== 'string' || !tItem.str) continue;
+      const tx = pdfjsLib.Util.transform(viewport.transform, tItem.transform);
       const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(tx[0]) || 12;
       const angle = Math.atan2(tx[1], tx[0]);
       const y = tx[5];
 
       if (lastY !== null && Math.abs(y - lastY) > fontHeight * 0.6) {
         if (lineBuf.length) plainLines.push(lineBuf.join(''));
-        lineBuf = [item.str];
+        lineBuf = [tItem.str];
       } else {
-        lineBuf.push(item.str);
+        lineBuf.push(tItem.str);
       }
       lastY = y;
 
       const span = document.createElement('span');
-      span.textContent = item.str;
+      span.textContent = tItem.str;
       span.style.left = `${tx[4]}px`;
       span.style.top = `${y - fontHeight}px`;
       span.style.fontSize = `${Math.max(6, fontHeight)}px`;
@@ -932,25 +1089,67 @@ export function mountPdfReviewView({
       if (Math.abs(angle) > 0.01) {
         span.style.transform = `rotate(${angle}rad)`;
       }
-      if (item.width > 0) {
-        const expectedWidth = item.width * viewport.scale;
+      if (tItem.width > 0) {
+        const expectedWidth = tItem.width * viewport.scale;
         span.style.width = `${expectedWidth}px`;
       }
       frag.append(span);
     }
     if (lineBuf.length) plainLines.push(lineBuf.join(''));
     textLayer.append(frag);
+    textLayer.dataset.textScale = String(scale);
     pageTextCache.set(num, plainLines.join('\n').trim());
   }
 
-  async function buildPageShells() {
+  const syncVirtualizedWindow = (mySession, anchorPage = currentPage) => {
+    if (!pdfDoc || destroyed || mySession !== renderSession) return;
+    const plan = virtualizer.planUpdate(visiblePages, anchorPage);
+    for (const evictNum of plan.toEvict) {
+      evictPageCanvas(evictNum);
+    }
+    // Render anchor page first, then closest neighbors
+    const prioritized = [...plan.toRender].sort((a, b) => Math.abs(a - anchorPage) - Math.abs(b - anchorPage));
+    for (const renderNum of prioritized) {
+      void renderSinglePage(renderNum, mySession).catch(() => {});
+    }
+  };
+
+  const captureReadingAnchor = () => {
+    if (!scrollContainer) return { pageNum: currentPage, offsetRatio: 0 };
+    const containerRect = scrollContainer.getBoundingClientRect();
+    let bestPage = currentPage;
+    let bestDist = Infinity;
+    let bestRatio = 0;
+
+    const candidates = visiblePages.size > 0 ? [...visiblePages] : [currentPage];
+    for (const pNum of candidates) {
+      const card = pageCards.get(pNum);
+      if (!card) continue;
+      const rect = card.getBoundingClientRect();
+      const dist = Math.abs(rect.top - containerRect.top);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = pNum;
+        const h = Math.max(1, rect.height);
+        bestRatio = Math.max(0, Math.min(1, (containerRect.top - rect.top) / h));
+      }
+    }
+    return { pageNum: bestPage, offsetRatio: bestRatio };
+  };
+
+  async function buildPageShells({ anchorPage = null, anchorRatio = 0 } = {}) {
     if (!pdfDoc || destroyed) return;
     const mySession = ++renderSession;
+    cancelAllRenderTasks();
     if (observer) {
       observer.disconnect();
       observer = null;
     }
+    visiblePages.clear();
+    virtualizer.setTotalPages(pdfDoc.numPages);
+    virtualizer.clearRendered();
     pageCards.clear();
+    pageEntriesByNum.clear();
     pagesWrap.replaceChildren();
     zoomLabel.textContent = `${Math.round(scale * 100)}%`;
     pageTotalLabel.textContent = `/ ${pdfDoc.numPages} 页`;
@@ -958,27 +1157,33 @@ export function mountPdfReviewView({
 
     const firstPage = await pdfDoc.getPage(1);
     if (destroyed || mySession !== renderSession) return;
-    const defaultVp = firstPage.getViewport({ scale });
+    const firstBase = firstPage.getViewport({ scale: 1 });
+    if (!pageBaseDimensions.has(1)) {
+      pageBaseDimensions.set(1, { width: firstBase.width, height: firstBase.height });
+    }
 
-    const pageEntries = [];
     for (let num = 1; num <= pdfDoc.numPages; num++) {
+      const baseDim = pageBaseDimensions.get(num) || { width: firstBase.width, height: firstBase.height };
+      const widthPx = baseDim.width * scale;
+      const heightPx = baseDim.height * scale;
+
       const card = document.createElement('div');
       card.className = 'pdf-page-card';
       card.dataset.pageNum = String(num);
 
       const box = document.createElement('div');
       box.className = 'pdf-page-box';
-      box.style.width = `${defaultVp.width}px`;
-      box.style.height = `${defaultVp.height}px`;
+      box.style.width = `${widthPx}px`;
+      box.style.height = `${heightPx}px`;
       box.dataset.pageNum = String(num);
       box.dataset.loc = `第 ${num} 页`;
+      box.dataset.canvasState = 'placeholder';
 
-      const canvas = document.createElement('canvas');
       const textLayer = document.createElement('div');
       textLayer.className = 'pdf-text-layer';
       textLayer.dataset.pageNum = String(num);
       textLayer.dataset.loc = `第 ${num} 页`;
-      box.append(canvas, textLayer);
+      box.append(textLayer);
 
       const label = document.createElement('div');
       label.className = 'pdf-page-label';
@@ -987,42 +1192,72 @@ export function mountPdfReviewView({
       card.append(box, label);
       pagesWrap.append(card);
       pageCards.set(num, card);
-      pageEntries.push({ num, card, box, canvas, textLayer });
+      pageEntriesByNum.set(num, { num, card, box, textLayer });
     }
 
-    // Observe visible pages so even 100+ page PDFs open instantly with crisp lazy rendering
+    const targetPage = Math.max(1, Math.min(pdfDoc.numPages, Number(anchorPage) || currentPage || 1));
+    currentPage = targetPage;
+    if (document.activeElement !== pageInput) {
+      pageInput.value = String(targetPage);
+    }
+
+    // Restore exact reading page scroll position immediately after zoom/rebuild
+    if (anchorPage !== null && scrollContainer) {
+      const targetCard = pageCards.get(targetPage);
+      if (targetCard) {
+        const cardTop = targetCard.offsetTop;
+        const cardH = targetCard.offsetHeight || 0;
+        const toolbarH = toolbar.offsetHeight || 0;
+        scrollContainer.scrollTop = Math.max(0, cardTop - toolbarH - 12 + Math.round(cardH * anchorRatio));
+      }
+    }
+
+    // Observe visible pages: render viewport window and evict far-away canvases to bound memory
     if (typeof IntersectionObserver !== 'undefined') {
       observer = new IntersectionObserver(
         (entries) => {
+          if (destroyed || mySession !== renderSession) return;
+          let highestRatio = -1;
+          let bestVisiblePage = null;
           for (const ent of entries) {
-            if (!ent.isIntersecting) continue;
             const pNum = Number(ent.target.dataset.pageNum);
             if (!Number.isInteger(pNum)) continue;
-            if (ent.intersectionRatio >= 0.25) {
-              currentPage = pNum;
-              if (document.activeElement !== pageInput) {
-                pageInput.value = String(pNum);
+            if (ent.isIntersecting) {
+              visiblePages.add(pNum);
+              if (ent.intersectionRatio > highestRatio) {
+                highestRatio = ent.intersectionRatio;
+                bestVisiblePage = pNum;
               }
-            }
-            const item = pageEntries[pNum - 1];
-            if (item) {
-              void renderSinglePage(item.num, item.box, item.canvas, item.textLayer, mySession);
+            } else {
+              visiblePages.delete(pNum);
             }
           }
+          if (bestVisiblePage !== null && highestRatio >= 0.2) {
+            currentPage = bestVisiblePage;
+            if (document.activeElement !== pageInput) {
+              pageInput.value = String(bestVisiblePage);
+            }
+          } else if (visiblePages.size > 0 && !visiblePages.has(currentPage)) {
+            currentPage = Math.min(...visiblePages);
+            if (document.activeElement !== pageInput) {
+              pageInput.value = String(currentPage);
+            }
+          }
+          syncVirtualizedWindow(mySession, currentPage);
         },
         {
           root: scrollContainer || null,
           rootMargin: '420px 0px',
-          threshold: [0.01, 0.25],
+          threshold: [0.01, 0.2, 0.5],
         }
       );
-      for (const item of pageEntries) observer.observe(item.card);
+      for (const item of pageEntriesByNum.values()) observer.observe(item.card);
     }
 
-    // Eagerly render the first 2 pages right away for crisp immediate paint
-    for (const item of pageEntries.slice(0, 2)) {
-      await renderSinglePage(item.num, item.box, item.canvas, item.textLayer, mySession);
-    }
+    // Immediately render the target reading page and its immediate neighbor
+    visiblePages.add(targetPage);
+    if (targetPage + 1 <= pdfDoc.numPages) visiblePages.add(targetPage + 1);
+    syncVirtualizedWindow(mySession, targetPage);
   }
 
   const handleMouseUp = () => {
@@ -1051,21 +1286,30 @@ export function mountPdfReviewView({
   };
   pagesWrap.addEventListener('mouseup', handleMouseUp);
 
+  const applyZoomKeepingPage = (nextScale) => {
+    const anchor = captureReadingAnchor();
+    scale = nextScale;
+    void buildPageShells({ anchorPage: anchor.pageNum, anchorRatio: anchor.offsetRatio });
+  };
+
   btnZoomOut.onclick = () => {
-    scale = Math.max(0.55, Number((scale - 0.15).toFixed(2)));
-    void buildPageShells();
+    applyZoomKeepingPage(Math.max(0.55, Number((scale - 0.15).toFixed(2))));
   };
   btnZoomIn.onclick = () => {
-    scale = Math.min(2.6, Number((scale + 0.15).toFixed(2)));
-    void buildPageShells();
+    applyZoomKeepingPage(Math.min(2.6, Number((scale + 0.15).toFixed(2))));
   };
   btnFit.onclick = async () => {
     if (!pdfDoc) return;
-    const p1 = await pdfDoc.getPage(1);
-    const vp = p1.getViewport({ scale: 1 });
+    const anchor = captureReadingAnchor();
+    const base = pageBaseDimensions.get(anchor.pageNum) || pageBaseDimensions.get(1);
+    let baseWidth = base?.width;
+    if (!baseWidth) {
+      const p1 = await pdfDoc.getPage(1);
+      baseWidth = p1.getViewport({ scale: 1 }).width;
+    }
     const avail = Math.max(300, (stage.clientWidth || 680) - 24);
-    scale = Math.max(0.6, Math.min(2.2, Number((avail / vp.width).toFixed(2))));
-    void buildPageShells();
+    scale = Math.max(0.6, Math.min(2.2, Number((avail / baseWidth).toFixed(2))));
+    void buildPageShells({ anchorPage: anchor.pageNum, anchorRatio: anchor.offsetRatio });
   };
 
   (async () => {
@@ -1105,6 +1349,15 @@ export function mountPdfReviewView({
   })();
 
   return {
+    getVirtualizationState() {
+      return {
+        totalPages: pdfDoc?.numPages || 0,
+        currentPage,
+        scale,
+        activeCanvasPages: virtualizer.getRenderedPages(),
+        cachedTextPages: [...pageTextCache.keys()].sort((a, b) => a - b),
+      };
+    },
     async extractFullMarkdown() {
       if (!pdfDoc) throw new Error('PDF 尚未加载完成');
       const title = String(file.name || 'PDF 文档').replace(/\.pdf$/i, '');
@@ -1140,6 +1393,10 @@ export function mountPdfReviewView({
     destroy() {
       destroyed = true;
       renderSession++;
+      cancelAllRenderTasks();
+      for (const pNum of virtualizer.getRenderedPages()) {
+        evictPageCanvas(pNum);
+      }
       pagesWrap.removeEventListener('mouseup', handleMouseUp);
       if (observer) {
         observer.disconnect();

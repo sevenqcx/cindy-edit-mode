@@ -1,7 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import JSZip from 'jszip';
-import { XMLParser } from 'fast-xml-parser';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { atomicWriteFile } from './pathGuard.js';
 
 const INLINE_IMAGE_MAX_BYTES = 140_000;
@@ -558,83 +559,557 @@ function findBodyElementSpans(xml, targetTag) {
   return spans;
 }
 
+function computeBufHash(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function canonicalDocxKey(absPath) {
+  try {
+    return fs.realpathSync(absPath);
+  } catch {
+    return path.resolve(absPath);
+  }
+}
+
+function buildVersionFromDisk(absPath, buf = null) {
+  const st = fs.statSync(absPath);
+  const data = buf || fs.readFileSync(absPath);
+  const hash = computeBufHash(data);
+  return {
+    hash,
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    version: `${hash}:${st.size}:${Math.round(st.mtimeMs)}`,
+  };
+}
+
+function extractExpectedHash(opts = {}) {
+  if (typeof opts?.expectedHash === 'string' && opts.expectedHash.trim()) {
+    return opts.expectedHash.trim();
+  }
+  if (typeof opts?.expectedVersion === 'string' && opts.expectedVersion.trim()) {
+    return opts.expectedVersion.trim().split(':')[0];
+  }
+  return '';
+}
+
+function assertDocxZipMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4B) {
+    throw new Error('目标文件不是有效的 Word (.docx) 压缩包，已拒绝写入');
+  }
+}
+
+async function validateAndBuildDocxBuffer(zip, nextDocumentXml) {
+  const valid = XMLValidator.validate(nextDocumentXml, { allowBooleanAttributes: false });
+  if (valid !== true) {
+    const detail = valid?.err
+      ? `${valid.err.msg || 'XML 语法错误'}（行 ${valid.err.line ?? '?'}，列 ${valid.err.col ?? '?'}）`
+      : 'XML 校验失败';
+    throw new Error(`生成的 Word XML 结构非法，已保留原件并阻止写入：${detail}`);
+  }
+
+  // Verify structural readability with orderedParser
+  let parsed;
+  try {
+    parsed = orderedParser.parse(nextDocumentXml);
+  } catch (err) {
+    throw new Error(`Word XML 解析校验失败，已保留原件：${err instanceof Error ? err.message : String(err)}`);
+  }
+  const docNode = Array.isArray(parsed) ? parsed.find((n) => tagNameOf(n) === 'w:document') : null;
+  const bodyNode = docNode ? findChild(childrenOf(docNode, 'w:document'), 'w:body') : null;
+  if (!bodyNode) {
+    throw new Error('Word XML 缺少 w:document/w:body 根节点，已保留原件并阻止写入');
+  }
+
+  zip.file('word/document.xml', nextDocumentXml);
+  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+
+  // Re-open generated zip to guarantee archive integrity before touching disk
+  const verifyZip = await JSZip.loadAsync(outBuf);
+  const verifyDoc = verifyZip.file('word/document.xml');
+  if (!verifyDoc) {
+    throw new Error('生成的 .docx 包缺少 word/document.xml，已保留原件');
+  }
+  const verifyXml = await verifyDoc.async('string');
+  if (verifyXml !== nextDocumentXml || XMLValidator.validate(verifyXml, { allowBooleanAttributes: false }) !== true) {
+    throw new Error('生成的 .docx 包二次回读校验未通过，已保留原件');
+  }
+  return outBuf;
+}
+
+// Find direct child spans of a given tag inside an XML container (e.g., <w:tr> inside <w:tbl>, <w:tc> inside <w:tr>, <w:p> inside <w:tc>)
+function findDirectChildSpans(containerXml, targetTag) {
+  const firstClose = containerXml.indexOf('>');
+  if (firstClose < 0) return [];
+  // Self-closing container has no children
+  if (containerXml[firstClose - 1] === '/') return [];
+  const lastOpenClose = containerXml.lastIndexOf('</');
+  const innerEnd = lastOpenClose > firstClose ? lastOpenClose : containerXml.length;
+
+  const spans = [];
+  const tagRegex = /<\/?([A-Za-z0-9_:-]+)(?:\s[^>]*)?\/?>/g;
+  tagRegex.lastIndex = firstClose + 1;
+
+  let depth = 0;
+  let captureStart = -1;
+  let match;
+  while ((match = tagRegex.exec(containerXml)) !== null) {
+    if (match.index >= innerEnd) break;
+    const raw = match[0];
+    const name = match[1];
+    const isClose = raw.startsWith('</');
+    const isSelfClose = !isClose && raw.endsWith('/>');
+
+    if (depth === 0) {
+      if (!isClose && name === targetTag) {
+        if (isSelfClose) {
+          spans.push({ start: match.index, end: match.index + raw.length });
+        } else {
+          captureStart = match.index;
+          depth = 1;
+        }
+      } else if (!isClose && !isSelfClose) {
+        // Skip entire sibling element
+        let siblingDepth = 1;
+        while ((match = tagRegex.exec(containerXml)) !== null && match.index < innerEnd) {
+          const r2 = match[0];
+          if (r2.startsWith('</')) {
+            siblingDepth--;
+            if (siblingDepth === 0) break;
+          } else if (!r2.endsWith('/>')) {
+            siblingDepth++;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (isClose) {
+      depth--;
+      if (depth === 0 && captureStart >= 0) {
+        spans.push({ start: captureStart, end: match.index + raw.length });
+        captureStart = -1;
+      }
+    } else if (!isSelfClose) {
+      depth++;
+    }
+  }
+  return spans;
+}
+
+export function detectUnsupportedParagraphFeatures(pXml = '') {
+  const s = String(pXml || '');
+  if (/<w:(?:fldChar|instrText|fldSimple)\b/.test(s)) {
+    return '该段落包含 Word 复杂域（如目录、页码或交叉引用），为避免破坏域结构已拦截改写，请用本地 Word 编辑';
+  }
+  if (/<w:(?:ins|del|moveFrom|moveTo)\b/.test(s)) {
+    return '该段落包含 Word 修订痕迹，为防止丢失修订记录已拦截改写，请用本地 Word 编辑';
+  }
+  if (/<w:(?:commentRangeStart|commentRangeEnd|commentReference)\b/.test(s)) {
+    return '该段落包含 Word 批注标记，为防止破坏批注已拦截改写，请用本地 Word 编辑';
+  }
+  if (/<w:(?:footnoteReference|endnoteReference)\b|<m:oMath(?:Para)?\b/.test(s)) {
+    return '该段落包含脚注、尾注或公式对象，为避免格式受损已拦截改写，请用本地 Word 编辑';
+  }
+  return null;
+}
+
+function detectUnsupportedCellFeatures(tcXml = '') {
+  const s = String(tcXml || '');
+  if (/<w:tbl\b/.test(s)) {
+    return '该单元格包含嵌套表格，为避免破坏排版已拦截改写，请用本地 Word 编辑';
+  }
+  return detectUnsupportedParagraphFeatures(s);
+}
+
+function expandSelfClosingParagraph(pXml) {
+  const trimmed = String(pXml || '').trim();
+  const selfCloseMatch = trimmed.match(/^<w:p(\b[^>]*?)\s*\/>$/);
+  if (selfCloseMatch) {
+    const attrs = selfCloseMatch[1] || '';
+    return `<w:p${attrs}></w:p>`;
+  }
+  return pXml;
+}
+
+function formatTextSegmentsForWt(str) {
+  const lines = String(str ?? '').split('\n');
+  if (lines.length === 1) return escapeXml(lines[0]);
+  return lines
+    .map((line, idx) => (idx === 0 ? escapeXml(line) : `</w:t><w:br/><w:t xml:space="preserve">${escapeXml(line)}`))
+    .join('');
+}
+
+function extractParagraphTextTokens(pXml) {
+  // Match text nodes (<w:t>...</w:t>, <w:t/>) and inline breaks/tabs (<w:br/>, <w:cr/>, <w:tab/>) in document order
+  const tokenRe = /(<w:t\b[^>]*>)([\s\S]*?)(<\/w:t>)|<w:t\b[^>]*\/>|<w:(?:br|cr)\b[^>]*\/>|<w:tab\b[^>]*\/>/g;
+  const tokens = [];
+  let fullText = '';
+  let m;
+  while ((m = tokenRe.exec(pXml)) !== null) {
+    const raw = m[0];
+    const xmlStart = m.index;
+    const xmlEnd = m.index + raw.length;
+    if (m[1] !== undefined) {
+      const decoded = decodeXmlEntities(m[2]);
+      const charStart = fullText.length;
+      fullText += decoded;
+      tokens.push({
+        kind: 't',
+        xmlStart,
+        xmlEnd,
+        openTag: m[1],
+        closeTag: m[3],
+        decoded,
+        charStart,
+        charEnd: fullText.length,
+      });
+    } else if (/^<w:t\b/.test(raw)) {
+      const openAttrs = raw.slice(4, -2);
+      const openTag = openAttrs ? `<w:t${openAttrs}>` : '<w:t>';
+      const charStart = fullText.length;
+      tokens.push({
+        kind: 't',
+        xmlStart,
+        xmlEnd,
+        openTag,
+        closeTag: '</w:t>',
+        decoded: '',
+        charStart,
+        charEnd: charStart,
+      });
+    } else if (/^<w:tab\b/.test(raw)) {
+      const charStart = fullText.length;
+      fullText += '\t';
+      tokens.push({
+        kind: 'tab',
+        xmlStart,
+        xmlEnd,
+        decoded: '\t',
+        charStart,
+        charEnd: fullText.length,
+      });
+    } else {
+      const charStart = fullText.length;
+      fullText += '\n';
+      tokens.push({
+        kind: 'br',
+        xmlStart,
+        xmlEnd,
+        decoded: '\n',
+        charStart,
+        charEnd: fullText.length,
+      });
+    }
+  }
+  return { tokens, fullText };
+}
+
+function ensurePreserveSpaceOpenTag(openTag) {
+  return openTag.includes('xml:space')
+    ? openTag
+    : openTag.replace(/^<w:t/, '<w:t xml:space="preserve"');
+}
+
 function replaceParagraphTextPreservingStyle(pXml, newText) {
-  // Keep <w:p ...> open tag, <w:pPr>...</w:pPr>, and first <w:rPr>...</w:rPr>
-  const openTagMatch = pXml.match(/^<w:p\b[^>]*>/);
-  const openTag = openTagMatch ? openTagMatch[0] : '<w:p>';
-  const pPrMatch = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/);
-  const pPr = pPrMatch ? pPrMatch[0] : '';
-  const rPrMatch = pXml.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/);
-  const rPr = rPrMatch ? rPrMatch[0] : '';
-
-  // Preserve drawings/images inside the paragraph if any
-  const drawings = [];
-  const drawRegex = /<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*?<w:drawing\b[\s\S]*?<\/w:drawing>(?:(?!<\/w:r>)[\s\S])*?<\/w:r>/g;
-  let dm;
-  while ((dm = drawRegex.exec(pXml)) !== null) {
-    drawings.push(dm[0]);
+  const unsupportedReason = detectUnsupportedParagraphFeatures(pXml);
+  if (unsupportedReason) {
+    throw Object.assign(new Error(unsupportedReason), { code: 'DOCX_UNSUPPORTED_STRUCTURE' });
   }
 
-  const lines = String(newText).split('\n');
-  let runsXml = '';
-  if (newText.length > 0) {
-    const inner = lines
-      .map((line, idx) => {
-        const prefix = idx > 0 ? '<w:br/>' : '';
-        return `${prefix}<w:t xml:space="preserve">${escapeXml(line)}</w:t>`;
-      })
-      .join('');
-    runsXml = `<w:r>${rPr}${inner}</w:r>`;
+  const nextStr = String(newText ?? '');
+  const normalizedP = expandSelfClosingParagraph(pXml);
+  const { tokens, fullText: oldText } = extractParagraphTextTokens(normalizedP);
+
+  if (oldText === nextStr) {
+    return normalizedP;
   }
 
-  return `${openTag}${pPr}${drawings.join('')}${runsXml}</w:p>`;
+  const wtTokens = tokens.filter((t) => t.kind === 't');
+
+  // Empty paragraph (e.g. expanded <w:p/> or paragraph with only <w:pPr>/<w:drawing> and no <w:t>)
+  if (wtTokens.length === 0) {
+    const openTagMatch = normalizedP.match(/^<w:p\b[^>]*>/);
+    const rawOpen = openTagMatch ? openTagMatch[0] : '<w:p>';
+    const openTag = rawOpen.endsWith('/>') ? `${rawOpen.slice(0, -2).trimEnd()}>` : rawOpen;
+    const pPrMatch = normalizedP.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/);
+    const pPr = pPrMatch ? pPrMatch[0] : '';
+    const rPrMatch = normalizedP.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/);
+    const rPr = rPrMatch ? rPrMatch[0] : '';
+
+    const drawings = [];
+    const drawRegex = /<w:r\b[^>]*>(?:(?!<\/w:r>)[\s\S])*?<w:drawing\b[\s\S]*?<\/w:drawing>(?:(?!<\/w:r>)[\s\S])*?<\/w:r>/g;
+    let dm;
+    while ((dm = drawRegex.exec(normalizedP)) !== null) {
+      drawings.push(dm[0]);
+    }
+
+    let runsXml = '';
+    if (nextStr.length > 0) {
+      const inner = nextStr
+        .split('\n')
+        .map((line, idx) => {
+          const prefix = idx > 0 ? '<w:br/>' : '';
+          return `${prefix}<w:t xml:space="preserve">${escapeXml(line)}</w:t>`;
+        })
+        .join('');
+      runsXml = `<w:r>${rPr}${inner}</w:r>`;
+    }
+    return `${openTag}${pPr}${drawings.join('')}${runsXml}</w:p>`;
+  }
+
+  // Compute minimal prefix/suffix diff to preserve all untouched runs (<w:rPr>), <w:hyperlink>, and drawings
+  let prefixLen = 0;
+  const minLen = Math.min(oldText.length, nextStr.length);
+  while (prefixLen < minLen && oldText[prefixLen] === nextStr[prefixLen]) {
+    prefixLen++;
+  }
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    oldText[oldText.length - 1 - suffixLen] === nextStr[nextStr.length - 1 - suffixLen]
+  ) {
+    suffixLen++;
+  }
+
+  const changeStart = prefixLen;
+  const oldChangeEnd = oldText.length - suffixLen;
+  const insertedText = nextStr.slice(prefixLen, nextStr.length - suffixLen);
+
+  let updatedP = '';
+
+  if (oldChangeEnd === changeStart) {
+    // Pure insertion: find the <w:t> covering changeStart.
+    // When changeStart sits right on a boundary between two runs (e.g. end of <w:hyperlink> and start of next run),
+    // prefer the run matching the right side (or outside <w:hyperlink>) so hyperlinks aren't accidentally extended.
+    const candidates = wtTokens.filter((t) => changeStart >= t.charStart && changeStart <= t.charEnd);
+    let targetToken = null;
+    if (candidates.length > 1) {
+      const isInsideHyperlink = (tok) => {
+        const before = normalizedP.slice(0, tok.xmlStart);
+        const lastOpen = before.lastIndexOf('<w:hyperlink');
+        const lastClose = before.lastIndexOf('</w:hyperlink>');
+        return lastOpen > lastClose;
+      };
+      targetToken =
+        candidates.find((t) => !isInsideHyperlink(t) && t.charStart === changeStart) ||
+        candidates.find((t) => !isInsideHyperlink(t)) ||
+        candidates[candidates.length - 1];
+    } else {
+      targetToken =
+        candidates[0] ||
+        wtTokens.find((t) => t.charStart >= changeStart) ||
+        wtTokens[wtTokens.length - 1];
+    }
+    const localOffset = Math.max(0, Math.min(targetToken.decoded.length, changeStart - targetToken.charStart));
+    const nextDecoded =
+      targetToken.decoded.slice(0, localOffset) +
+      insertedText +
+      targetToken.decoded.slice(localOffset);
+    const openTag = ensurePreserveSpaceOpenTag(targetToken.openTag);
+    updatedP =
+      normalizedP.slice(0, targetToken.xmlStart) +
+      `${openTag}${formatTextSegmentsForWt(nextDecoded)}${targetToken.closeTag}` +
+      normalizedP.slice(targetToken.xmlEnd);
+  } else {
+    // Replacement / deletion across [changeStart, oldChangeEnd)
+    const overlapped = tokens.filter((t) => t.charEnd > changeStart && t.charStart < oldChangeEnd);
+    const hasWtInOverlapped = overlapped.some((t) => t.kind === 't');
+
+    if (hasWtInOverlapped) {
+      let cursor = 0;
+      let inserted = false;
+      for (const t of overlapped) {
+        updatedP += normalizedP.slice(cursor, t.xmlStart);
+        if (t.kind === 't') {
+          const localStart = Math.max(0, changeStart - t.charStart);
+          const localEnd = Math.min(t.decoded.length, oldChangeEnd - t.charStart);
+          const before = t.decoded.slice(0, localStart);
+          const after = t.decoded.slice(localEnd);
+          const middle = inserted ? '' : insertedText;
+          inserted = true;
+          const nextDecoded = before + middle + after;
+          const openTag = ensurePreserveSpaceOpenTag(t.openTag);
+          updatedP += `${openTag}${formatTextSegmentsForWt(nextDecoded)}${t.closeTag}`;
+        } else {
+          // Overlapped <w:br/> or <w:tab/> removed when covered by replacement range
+        }
+        cursor = t.xmlEnd;
+      }
+      updatedP += normalizedP.slice(cursor);
+    } else {
+      // Only <w:br/> / <w:tab/> tokens were in [changeStart, oldChangeEnd)
+      let cursor = 0;
+      let inserted = false;
+      for (const t of overlapped) {
+        updatedP += normalizedP.slice(cursor, t.xmlStart);
+        if (!inserted && insertedText.length > 0) {
+          updatedP += `<w:t xml:space="preserve">${formatTextSegmentsForWt(insertedText)}</w:t>`;
+          inserted = true;
+        }
+        cursor = t.xmlEnd;
+      }
+      updatedP += normalizedP.slice(cursor);
+    }
+  }
+
+  // Verify round-trip fidelity of the updated paragraph
+  const verify = extractParagraphTextTokens(updatedP);
+  if (verify.fullText !== nextStr) {
+    throw Object.assign(
+      new Error('该段落内部结构较复杂，无法保真更新，已阻止改写以防丢失格式，请用本地 Word 编辑'),
+      { code: 'DOCX_UNSUPPORTED_STRUCTURE' }
+    );
+  }
+  return updatedP;
 }
 
 function replaceTableCellText(tblXml, rowIndex, colIndex, newText) {
-  let rIdx = -1;
-  return tblXml.replace(/<w:tr\b[\s\S]*?<\/w:tr>/g, (trXml) => {
-    rIdx++;
-    if (rIdx !== rowIndex) return trXml;
-    let cIdx = -1;
-    return trXml.replace(/<w:tc\b[\s\S]*?<\/w:tc>/g, (tcXml) => {
-      cIdx++;
-      if (cIdx !== colIndex) return tcXml;
-      const openMatch = tcXml.match(/^<w:tc\b[^>]*>/);
-      const tcPrMatch = tcXml.match(/<w:tcPr\b[\s\S]*?<\/w:tcPr>/);
-      const firstPMatch = tcXml.match(/<w:p\b[\s\S]*?<\/w:p>/);
-      const baseP = firstPMatch ? firstPMatch[0] : '<w:p></w:p>';
-      const updatedP = replaceParagraphTextPreservingStyle(baseP, newText);
-      return `${openMatch ? openMatch[0] : '<w:tc>'}${tcPrMatch ? tcPrMatch[0] : ''}${updatedP}</w:tc>`;
-    });
-  });
+  const trSpans = findDirectChildSpans(tblXml, 'w:tr');
+  const trSpan = trSpans[rowIndex];
+  if (!trSpan) return tblXml;
+
+  const trXml = tblXml.slice(trSpan.start, trSpan.end);
+  const tcSpans = findDirectChildSpans(trXml, 'w:tc');
+  const tcSpan = tcSpans[colIndex];
+  if (!tcSpan) return tblXml;
+
+  const tcXml = trXml.slice(tcSpan.start, tcSpan.end);
+  const unsupportedReason = detectUnsupportedCellFeatures(tcXml);
+  if (unsupportedReason) {
+    throw Object.assign(new Error(unsupportedReason), { code: 'DOCX_UNSUPPORTED_STRUCTURE' });
+  }
+
+  const pSpans = findDirectChildSpans(tcXml, 'w:p');
+  const nextStr = String(newText ?? '');
+  let updatedTcXml;
+
+  if (pSpans.length === 0) {
+    const closeIdx = tcXml.lastIndexOf('</w:tc>');
+    const newP = replaceParagraphTextPreservingStyle('<w:p></w:p>', nextStr);
+    updatedTcXml = closeIdx >= 0
+      ? tcXml.slice(0, closeIdx) + newP + tcXml.slice(closeIdx)
+      : `${tcXml}${newP}</w:tc>`;
+  } else if (pSpans.length === 1) {
+    const pSpan = pSpans[0];
+    const origP = tcXml.slice(pSpan.start, pSpan.end);
+    const updatedP = replaceParagraphTextPreservingStyle(origP, nextStr);
+    updatedTcXml = tcXml.slice(0, pSpan.start) + updatedP + tcXml.slice(pSpan.end);
+  } else {
+    // Multi-paragraph cell guard: block edits when paragraphs carry distinct/complex styling or line count diverges
+    const origPs = pSpans.map((sp) => tcXml.slice(sp.start, sp.end));
+    const lines = nextStr.split('\n');
+    const pPrSet = new Set(origPs.map((p) => (p.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/) || [''])[0]));
+    const hasHyperlinkOrMultiRun = origPs.some(
+      (p) => /<w:hyperlink\b/.test(p) || (p.match(/<w:rPr\b/g) || []).length > 1
+    );
+    if (lines.length !== origPs.length || pPrSet.size > 1 || hasHyperlinkOrMultiRun) {
+      throw Object.assign(
+        new Error('该表格单元格包含多段复杂排版，为防止丢失原有段落样式已拦截改写，请使用本地 Word 编辑'),
+        { code: 'DOCX_UNSUPPORTED_STRUCTURE' }
+      );
+    }
+    // Simple uniform multi-paragraph cell with matching paragraph count: preserve each <w:p> in place
+    let nextTc = tcXml;
+    for (let i = pSpans.length - 1; i >= 0; i--) {
+      const sp = pSpans[i];
+      const updatedP = replaceParagraphTextPreservingStyle(origPs[i], lines[i]);
+      nextTc = nextTc.slice(0, sp.start) + updatedP + nextTc.slice(sp.end);
+    }
+    updatedTcXml = nextTc;
+  }
+
+  const updatedTrXml = trXml.slice(0, tcSpan.start) + updatedTcXml + trXml.slice(tcSpan.end);
+  return tblXml.slice(0, trSpan.start) + updatedTrXml + tblXml.slice(trSpan.end);
 }
 
-const docxUndoHistory = new Map(); // absPath -> Buffer[]
+const docxUndoHistory = new Map(); // canonicalPath -> Array<{ buf, prevHash, afterHash, savedAt }>
 const MAX_UNDO_SNAPSHOTS = 15;
 
-function pushDocxSnapshot(absPath, buf) {
-  let stack = docxUndoHistory.get(absPath);
+function pushDocxSnapshot(absPath, { buf, prevHash, afterHash }) {
+  const key = canonicalDocxKey(absPath);
+  let stack = docxUndoHistory.get(key);
   if (!stack) {
     stack = [];
-    docxUndoHistory.set(absPath, stack);
+    docxUndoHistory.set(key, stack);
   }
-  stack.push(Buffer.from(buf));
+  stack.push({
+    buf: Buffer.from(buf),
+    prevHash,
+    afterHash,
+    savedAt: Date.now(),
+  });
   if (stack.length > MAX_UNDO_SNAPSHOTS) stack.shift();
 }
 
-export function canUndoDocx(absPath) {
-  const stack = docxUndoHistory.get(absPath);
-  return Boolean(stack && stack.length > 0);
+export function invalidateDocxUndo(absPath) {
+  docxUndoHistory.delete(canonicalDocxKey(absPath));
 }
 
-export function undoDocx(absPath) {
-  const stack = docxUndoHistory.get(absPath);
+export function canUndoDocx(absPath, currentDiskHash = null) {
+  const key = canonicalDocxKey(absPath);
+  const stack = docxUndoHistory.get(key);
+  if (!stack || stack.length === 0) return false;
+  if (currentDiskHash) {
+    const top = stack[stack.length - 1];
+    if (top.afterHash && top.afterHash !== currentDiskHash) {
+      docxUndoHistory.delete(key);
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function undoDocx(absPath, opts = {}) {
+  const key = canonicalDocxKey(absPath);
+  const stack = docxUndoHistory.get(key);
   if (!stack || stack.length === 0) {
     throw new Error('没有可撤销的历史记录');
   }
-  const prev = stack.pop();
-  atomicWriteFile(absPath, prev);
-  return { ok: true, bytes: prev.length, remainingUndo: stack.length };
+
+  // Peek first; only pop AFTER verifying disk version & confirming write succeeded
+  const top = stack[stack.length - 1];
+  const curVer = buildVersionFromDisk(absPath);
+  const expectedHash = extractExpectedHash(opts);
+
+  if (
+    (top.afterHash && top.afterHash !== curVer.hash) ||
+    (expectedHash && expectedHash !== curVer.hash)
+  ) {
+    docxUndoHistory.delete(key);
+    return {
+      ok: false,
+      conflict: true,
+      code: 'UNDO_STALE',
+      canUndo: false,
+      diskVersion: curVer.version,
+      diskHash: curVer.hash,
+      diskMtimeMs: curVer.mtimeMs,
+      diskSize: curVer.size,
+      message: 'Word 文档已被外部更新，旧撤销链已失效，已阻止覆盖外部新稿',
+    };
+  }
+
+  // Verify snapshot integrity before writing back
+  assertDocxZipMagic(top.buf);
+  const verifyZip = await JSZip.loadAsync(top.buf);
+  if (!verifyZip.file('word/document.xml')) {
+    throw new Error('撤销快照损坏，已保留当前文件');
+  }
+
+  atomicWriteFile(absPath, top.buf);
+  stack.pop();
+  const nextVer = buildVersionFromDisk(absPath, top.buf);
+  return {
+    ok: true,
+    bytes: nextVer.size,
+    size: nextVer.size,
+    mtimeMs: nextVer.mtimeMs,
+    hash: nextVer.hash,
+    version: nextVer.version,
+    remainingUndo: stack.length,
+    canUndo: stack.length > 0,
+  };
 }
 
 function decodeXmlEntities(str) {
@@ -646,8 +1121,8 @@ function decodeXmlEntities(str) {
     .replace(/&amp;/g, '&');
 }
 
-function patchXmlTextRuns(containerXml, oldText, newText) {
-  if (!oldText) return { xml: containerXml, matched: false };
+function patchXmlTextRuns(containerXml, oldText, newText, opts = {}) {
+  if (!oldText) return { xml: containerXml, matched: false, reason: 'empty' };
   const tRegex = /(<w:t\b[^>]*>)([\s\S]*?)(<\/w:t>)/g;
   const parts = [];
   let match;
@@ -666,11 +1141,56 @@ function patchXmlTextRuns(containerXml, oldText, newText) {
       endChar: fullDecoded.length,
     });
   }
-  const hitIdx = fullDecoded.indexOf(oldText);
-  if (hitIdx < 0) return { xml: containerXml, matched: false };
+
+  let hitIdx = -1;
+  const hasOffsets = Number.isInteger(opts?.startOffset) && Number.isInteger(opts?.endOffset);
+  if (hasOffsets) {
+    const s = opts.startOffset;
+    const e = opts.endOffset;
+    if (s >= 0 && e >= s && e <= fullDecoded.length && fullDecoded.slice(s, e) === oldText) {
+      hitIdx = s;
+    } else {
+      return { xml: containerXml, matched: false, reason: 'offset-mismatch' };
+    }
+  } else {
+    const hits = [];
+    let from = 0;
+    while (true) {
+      const idx = fullDecoded.indexOf(oldText, from);
+      if (idx < 0) break;
+      hits.push(idx);
+      from = idx + 1;
+    }
+    if (hits.length === 0) {
+      return { xml: containerXml, matched: false, reason: 'not-found' };
+    }
+    if (hits.length === 1) {
+      hitIdx = hits[0];
+    } else if (Number.isInteger(opts?.occurrence)) {
+      if (opts.occurrence >= 0 && opts.occurrence < hits.length) {
+        hitIdx = hits[opts.occurrence];
+      } else {
+        return { xml: containerXml, matched: false, reason: 'occurrence-out-of-range' };
+      }
+    } else if (opts?.context) {
+      const ctx = String(opts.context);
+      const ctxHits = hits.filter((pos) => {
+        const win = fullDecoded.slice(Math.max(0, pos - 120), Math.min(fullDecoded.length, pos + oldText.length + 120));
+        return win.includes(ctx) || ctx.includes(win.trim());
+      });
+      if (ctxHits.length === 1) {
+        hitIdx = ctxHits[0];
+      } else {
+        return { xml: containerXml, matched: false, reason: 'ambiguous', matchCount: hits.length };
+      }
+    } else {
+      return { xml: containerXml, matched: false, reason: 'ambiguous', matchCount: hits.length };
+    }
+  }
+
   const hitEnd = hitIdx + oldText.length;
 
-  // Replace across the exact overlapped <w:t> spans, preserving every run's formatting
+  // Replace across the exact overlapped <w:t> spans, preserving every run's formatting & hyperlinks
   let result = '';
   let cursor = 0;
   let inserted = false;
@@ -684,85 +1204,256 @@ function patchXmlTextRuns(containerXml, oldText, newText) {
     const middle = inserted ? '' : newText;
     inserted = true;
     const nextDecoded = before + middle + after;
-    const openTag = p.openTag.includes('xml:space')
-      ? p.openTag
-      : p.openTag.replace(/^<w:t/, '<w:t xml:space="preserve"');
-    result += `${openTag}${escapeXml(nextDecoded)}${p.closeTag}`;
+    const openTag = ensurePreserveSpaceOpenTag(p.openTag);
+    result += `${openTag}${formatTextSegmentsForWt(nextDecoded)}${p.closeTag}`;
     cursor = p.xmlEnd;
   }
   result += containerXml.slice(cursor);
   return { xml: result, matched: true };
 }
 
-export async function patchDocxSubstrings(absPath, patches = []) {
+export async function patchDocxSubstrings(absPath, patches = [], opts = {}) {
   const buf = fs.readFileSync(absPath);
+  assertDocxZipMagic(buf);
+  const diskVer = buildVersionFromDisk(absPath, buf);
+  const expectedHash = extractExpectedHash(opts);
+  if (!opts.forceOverwrite && expectedHash && expectedHash !== diskVer.hash) {
+    return {
+      ok: false,
+      conflict: true,
+      code: 'VERSION_CONFLICT',
+      appliedCount: 0,
+      appliedIds: [],
+      unmatchedIds: [],
+      failedIds: [],
+      diskVersion: diskVer.version,
+      diskHash: diskVer.hash,
+      diskMtimeMs: diskVer.mtimeMs,
+      diskSize: diskVer.size,
+      message: 'Word 文档已被外部修改，已阻止静默覆盖',
+    };
+  }
+
   const zip = await JSZip.loadAsync(buf);
   const docFile = zip.file('word/document.xml');
   if (!docFile) throw new Error('Invalid .docx file: missing word/document.xml');
 
   let xml = await docFile.async('string');
   let appliedCount = 0;
+  const appliedIds = [];
+  const unmatchedIds = [];
+  const failedIds = [];
+  const results = [];
 
-  for (const patch of patches) {
-    const oldText = String(patch.oldText ?? '');
-    const newText = String(patch.newText ?? '');
-    if (!oldText) continue;
+  for (let idx = 0; idx < patches.length; idx++) {
+    const patch = patches[idx];
+    const patchId = patch?.id !== undefined && patch?.id !== null ? String(patch.id) : String(idx);
+    const oldText = String(patch?.oldText ?? '');
+    const newText = String(patch?.newText ?? '');
+    if (!oldText) {
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'empty', message: '原文本为空' });
+      continue;
+    }
 
-    if (typeof patch.pIndex === 'number' && patch.pIndex >= 0) {
+    const matchOpts = {
+      startOffset: Number.isInteger(patch?.startOffset) ? patch.startOffset : undefined,
+      endOffset: Number.isInteger(patch?.endOffset) ? patch.endOffset : undefined,
+      occurrence: Number.isInteger(patch?.occurrence)
+        ? patch.occurrence
+        : (Number.isInteger(patch?.occurrenceIndex) ? patch.occurrenceIndex : undefined),
+      context: patch?.context,
+    };
+
+    const hasPIndex = patch?.pIndex !== undefined && patch?.pIndex !== null;
+    const hasTIndex = patch?.tIndex !== undefined && patch?.tIndex !== null;
+
+    // 1. Strict paragraph coordinate: NEVER fall back to document-wide search
+    if (hasPIndex) {
+      const pIdx = Number(patch.pIndex);
       const pSpans = findBodyElementSpans(xml, 'w:p');
-      const span = pSpans[patch.pIndex];
-      if (span) {
-        const origP = xml.slice(span.start, span.end);
-        const patched = patchXmlTextRuns(origP, oldText, newText);
-        if (patched.matched) {
-          xml = xml.slice(0, span.start) + patched.xml + xml.slice(span.end);
-          appliedCount++;
-          continue;
-        }
+      const span = Number.isInteger(pIdx) && pIdx >= 0 ? pSpans[pIdx] : null;
+      if (!span) {
+        unmatchedIds.push(patchId);
+        results.push({ id: patchId, status: 'unmatched', reason: 'pIndex-not-found', message: `未找到第 ${pIdx + 1} 段` });
+        continue;
       }
+      const origP = xml.slice(span.start, span.end);
+      const unsupported = detectUnsupportedParagraphFeatures(origP);
+      if (unsupported) {
+        failedIds.push(patchId);
+        results.push({ id: patchId, status: 'failed', reason: 'unsupported-structure', message: unsupported });
+        continue;
+      }
+      const patched = patchXmlTextRuns(origP, oldText, newText, matchOpts);
+      if (patched.matched) {
+        xml = xml.slice(0, span.start) + patched.xml + xml.slice(span.end);
+        appliedCount++;
+        appliedIds.push(patchId);
+        results.push({ id: patchId, status: 'applied' });
+      } else {
+        unmatchedIds.push(patchId);
+        results.push({
+          id: patchId,
+          status: 'unmatched',
+          reason: patched.reason || 'not-found-in-paragraph',
+          message: `第 ${pIdx + 1} 段未能精确匹配原文本，已保留待改项（禁止误改其他段落）`,
+        });
+      }
+      continue;
     }
 
-    if (typeof patch.tIndex === 'number' && patch.tIndex >= 0) {
+    // 2. Strict table (and optional row/col cell) coordinate: NEVER fall back to whole table or full document
+    if (hasTIndex) {
+      const tIdx = Number(patch.tIndex);
       const tSpans = findBodyElementSpans(xml, 'w:tbl');
-      const span = tSpans[patch.tIndex];
-      if (span) {
-        const origT = xml.slice(span.start, span.end);
-        const patched = patchXmlTextRuns(origT, oldText, newText);
-        if (patched.matched) {
-          xml = xml.slice(0, span.start) + patched.xml + xml.slice(span.end);
-          appliedCount++;
+      const tSpan = Number.isInteger(tIdx) && tIdx >= 0 ? tSpans[tIdx] : null;
+      if (!tSpan) {
+        unmatchedIds.push(patchId);
+        results.push({ id: patchId, status: 'unmatched', reason: 'tIndex-not-found', message: `未找到表格 ${tIdx + 1}` });
+        continue;
+      }
+      const origT = xml.slice(tSpan.start, tSpan.end);
+
+      const rawRow = patch?.rowIndex ?? patch?.rIndex;
+      const rawCol = patch?.colIndex ?? patch?.cIndex;
+      const hasRowOrCol = (rawRow !== undefined && rawRow !== null) || (rawCol !== undefined && rawCol !== null);
+
+      if (hasRowOrCol) {
+        const rIdx = Number(rawRow);
+        const cIdx = Number(rawCol);
+        const trSpans = findDirectChildSpans(origT, 'w:tr');
+        const trSpan = Number.isInteger(rIdx) && rIdx >= 0 ? trSpans[rIdx] : null;
+        if (!trSpan) {
+          unmatchedIds.push(patchId);
+          results.push({ id: patchId, status: 'unmatched', reason: 'row-not-found', message: `表格 ${tIdx + 1} 中未找到第 ${rIdx + 1} 行` });
           continue;
         }
+        const trXml = origT.slice(trSpan.start, trSpan.end);
+        const tcSpans = findDirectChildSpans(trXml, 'w:tc');
+        const tcSpan = Number.isInteger(cIdx) && cIdx >= 0 ? tcSpans[cIdx] : null;
+        if (!tcSpan) {
+          unmatchedIds.push(patchId);
+          results.push({ id: patchId, status: 'unmatched', reason: 'col-not-found', message: `表格 ${tIdx + 1} 第 ${rIdx + 1} 行中未找到第 ${cIdx + 1} 列` });
+          continue;
+        }
+        const tcXml = trXml.slice(tcSpan.start, tcSpan.end);
+        const unsupported = detectUnsupportedCellFeatures(tcXml);
+        if (unsupported) {
+          failedIds.push(patchId);
+          results.push({ id: patchId, status: 'failed', reason: 'unsupported-structure', message: unsupported });
+          continue;
+        }
+        const patchedCell = patchXmlTextRuns(tcXml, oldText, newText, matchOpts);
+        if (patchedCell.matched) {
+          const nextTr = trXml.slice(0, tcSpan.start) + patchedCell.xml + trXml.slice(tcSpan.end);
+          const nextT = origT.slice(0, trSpan.start) + nextTr + origT.slice(trSpan.end);
+          xml = xml.slice(0, tSpan.start) + nextT + xml.slice(tSpan.end);
+          appliedCount++;
+          appliedIds.push(patchId);
+          results.push({ id: patchId, status: 'applied' });
+        } else {
+          unmatchedIds.push(patchId);
+          results.push({
+            id: patchId,
+            status: 'unmatched',
+            reason: patchedCell.reason || 'not-found-in-cell',
+            message: `表格 ${tIdx + 1}（第 ${rIdx + 1} 行第 ${cIdx + 1} 列）未能精确匹配原文本，已保留待改项（禁止误改其他单元格）`,
+          });
+        }
+        continue;
       }
+
+      // Table-only coordinate (no row/col provided): strictly scoped to that table, require unique match
+      const patchedTbl = patchXmlTextRuns(origT, oldText, newText, matchOpts);
+      if (patchedTbl.matched) {
+        xml = xml.slice(0, tSpan.start) + patchedTbl.xml + xml.slice(tSpan.end);
+        appliedCount++;
+        appliedIds.push(patchId);
+        results.push({ id: patchId, status: 'applied' });
+      } else {
+        unmatchedIds.push(patchId);
+        results.push({
+          id: patchId,
+          status: 'unmatched',
+          reason: patchedTbl.reason || 'not-found-in-table',
+          message: `表格 ${tIdx + 1} 中未能唯一定位原文本，已保留待改项`,
+        });
+      }
+      continue;
     }
 
-    // Fallback: search all paragraphs/tables in document.xml
-    const fallback = patchXmlTextRuns(xml, oldText, newText);
+    // 3. No coordinates specified: search document, but ONLY replace when uniquely matched (or disambiguated)
+    const fallback = patchXmlTextRuns(xml, oldText, newText, matchOpts);
     if (fallback.matched) {
       xml = fallback.xml;
       appliedCount++;
+      appliedIds.push(patchId);
+      results.push({ id: patchId, status: 'applied' });
+    } else {
+      unmatchedIds.push(patchId);
+      results.push({
+        id: patchId,
+        status: 'unmatched',
+        reason: fallback.reason || 'not-found',
+        message: fallback.reason === 'ambiguous'
+          ? `文档中有 ${fallback.matchCount || '多'} 处相同文案且未提供坐标，为避免误改已跳过`
+          : '未在文档中找到需要替换的原句',
+      });
     }
   }
 
   if (appliedCount === 0) {
-    return { ok: false, appliedCount: 0, message: '未在文档中找到需要替换的原句' };
+    return {
+      ok: false,
+      appliedCount: 0,
+      appliedIds,
+      unmatchedIds,
+      failedIds,
+      results,
+      message: results[0]?.message || '未在文档中找到需要替换的原句',
+    };
   }
 
-  pushDocxSnapshot(absPath, buf);
-  zip.file('word/document.xml', xml);
-  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const outBuf = await validateAndBuildDocxBuffer(zip, xml);
   atomicWriteFile(absPath, outBuf);
+  const nextVer = buildVersionFromDisk(absPath, outBuf);
+  pushDocxSnapshot(absPath, { buf, prevHash: diskVer.hash, afterHash: nextVer.hash });
+
   return {
     ok: true,
     appliedCount,
-    bytes: outBuf.length,
-    canUndo: canUndoDocx(absPath),
+    appliedIds,
+    unmatchedIds,
+    failedIds,
+    results,
+    bytes: nextVer.size,
+    size: nextVer.size,
+    mtimeMs: nextVer.mtimeMs,
+    hash: nextVer.hash,
+    version: nextVer.version,
+    canUndo: canUndoDocx(absPath, nextVer.hash),
   };
 }
 
-export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], appendParagraphs = [] }) {
+export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], appendParagraphs = [], expectedVersion = null, expectedHash = null, forceOverwrite = false } = {}) {
   const buf = fs.readFileSync(absPath);
-  pushDocxSnapshot(absPath, buf);
+  assertDocxZipMagic(buf);
+  const diskVer = buildVersionFromDisk(absPath, buf);
+  const reqHash = extractExpectedHash({ expectedVersion, expectedHash });
+  if (!forceOverwrite && reqHash && reqHash !== diskVer.hash) {
+    return {
+      ok: false,
+      conflict: true,
+      code: 'VERSION_CONFLICT',
+      diskVersion: diskVer.version,
+      diskHash: diskVer.hash,
+      diskMtimeMs: diskVer.mtimeMs,
+      diskSize: diskVer.size,
+      message: 'Word 文档已被外部修改，已阻止静默覆盖',
+    };
+  }
+
   const zip = await JSZip.loadAsync(buf);
   const docFile = zip.file('word/document.xml');
   if (!docFile) throw new Error('Invalid .docx file: missing word/document.xml');
@@ -809,7 +1500,7 @@ export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], 
   // Append new paragraphs before <w:sectPr> or </w:body>
   if (appendParagraphs.length > 0) {
     const extraXml = appendParagraphs
-      .map((text) => `<w:p><w:r><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p>`)
+      .map((text) => `<w:p><w:r><w:t xml:space="preserve">${formatTextSegmentsForWt(text)}</w:t></w:r></w:p>`)
       .join('');
     const sectIdx = xml.lastIndexOf('<w:sectPr');
     const bodyEndIdx = xml.lastIndexOf('</w:body>');
@@ -819,9 +1510,19 @@ export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], 
     }
   }
 
-  zip.file('word/document.xml', xml);
-  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  // Validate XML and zip integrity BEFORE writing or pushing undo snapshot
+  const outBuf = await validateAndBuildDocxBuffer(zip, xml);
   atomicWriteFile(absPath, outBuf);
-  const st = fs.statSync(absPath);
-  return { ok: true, bytes: st.size, mtimeMs: st.mtimeMs };
+  const nextVer = buildVersionFromDisk(absPath, outBuf);
+  pushDocxSnapshot(absPath, { buf, prevHash: diskVer.hash, afterHash: nextVer.hash });
+
+  return {
+    ok: true,
+    bytes: nextVer.size,
+    size: nextVer.size,
+    mtimeMs: nextVer.mtimeMs,
+    hash: nextVer.hash,
+    version: nextVer.version,
+    canUndo: canUndoDocx(absPath, nextVer.hash),
+  };
 }

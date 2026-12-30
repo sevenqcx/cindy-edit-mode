@@ -121,6 +121,9 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
   const dirtyPaths = options.dirtyPaths instanceof Set ? options.dirtyPaths : new Set();
   const manualEditMap = options.manualEditMap instanceof Map ? options.manualEditMap : new Map();
   const promotedLatestMap = options.promotedLatestMap instanceof Map ? options.promotedLatestMap : new Map();
+  const splitGroups = options.splitGroups instanceof Set
+    ? options.splitGroups
+    : (options.splitFamilies instanceof Set ? options.splitFamilies : new Set());
   const activeDaySpanMs = options.activeDaySpanMs ?? DEFAULT_ACTIVE_DAY_SPAN_MS;
   const crowdedGapMs = options.crowdedGapMs ?? DEFAULT_CROWDED_GAP_MS;
   const crowdedLimit = options.crowdedLimit ?? DEFAULT_CROWDED_LIMIT;
@@ -175,22 +178,62 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
     return true;
   };
 
-  // 1. Group by normalized filename stem (exact same name or versioned suffixes)
-  const firstIndexByStem = new Map();
+  // Pre-index similarity edges so stem/slot grouping can verify body similarity evidence across subfolders
+  const preEdgeMap = new Map();
+  const validEdges = (Array.isArray(simEdges) ? simEdges : [])
+    .filter((e) => e && indexByPath.has(e.a) && indexByPath.has(e.b))
+    .sort((x, y) => (y.score || 0) - (x.score || 0));
+  for (const e of validEdges) {
+    const key = e.a < e.b ? `${e.a}\0${e.b}` : `${e.b}\0${e.a}`;
+    preEdgeMap.set(key, e);
+  }
+  const hasSimEvidence = (da, db) => {
+    const key = da.path < db.path ? `${da.path}\0${db.path}` : `${db.path}\0${da.path}`;
+    return preEdgeMap.has(key);
+  };
+  const isSplitPair = (da, db) => {
+    if (splitGroups.size === 0) return false;
+    const stem = da.normalizedStem || '';
+    return (
+      (stem && splitGroups.has(`stem:${stem}`)) ||
+      splitGroups.has(da.path) ||
+      splitGroups.has(db.path)
+    );
+  };
+
+  // 1. Group by normalized filename stem (exact same name or versioned suffixes).
+  // Cross-subfolder same-name/same-stem files MUST have either:
+  //   (a) same directory, OR
+  //   (b) explicit archive/backup directory or temp mirror evidence, OR
+  //   (c) body similarity evidence from simEdges.
+  // Otherwise keep them separate so distinct projects' same-name docs never fold falsely.
+  const indicesByStem = new Map();
   for (let i = 0; i < n; i++) {
     const d = docs[i];
     if (d.isRepoDoc) continue;
     const stem = d.normalizedStem || '';
     if (stem.length < 2) continue;
-    if (firstIndexByStem.has(stem)) {
-      union(firstIndexByStem.get(stem), i);
-    } else {
-      firstIndexByStem.set(stem, i);
+    if (!indicesByStem.has(stem)) indicesByStem.set(stem, []);
+    indicesByStem.get(stem).push(i);
+  }
+  for (const idxs of indicesByStem.values()) {
+    if (idxs.length < 2) continue;
+    for (let a = 0; a < idxs.length; a++) {
+      for (let b = a + 1; b < idxs.length; b++) {
+        const da = docs[idxs[a]];
+        const db = docs[idxs[b]];
+        if (isSplitPair(da, db)) continue;
+        const sameFolder = (da.folder || '') === (db.folder || '');
+        const hasArchiveEvidence = Boolean(da.isArchiveFolder || db.isArchiveFolder || da.isTempCopy || db.isTempCopy);
+        if (sameFolder || hasArchiveEvidence || hasSimEvidence(da, db)) {
+          union(idxs[a], idxs[b]);
+        }
+      }
     }
   }
 
   // 1b. Group by structured numbered+category slot prefix (e.g. "02_新媒体研究_*", "03_新闻前哨_*")
-  // when documents come from different folders or different time iterations (> 3 min apart).
+  // when documents come from different time iterations (> 3 min apart) within the same/archive lineage or with body evidence.
   const SAME_BATCH_GUARD_MS = 3 * 60 * 1000;
   const indicesBySlotPrefix = new Map();
   for (let i = 0; i < n; i++) {
@@ -205,9 +248,14 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
       for (let b = a + 1; b < idxs.length; b++) {
         const da = docs[idxs[a]];
         const db = docs[idxs[b]];
-        const diffFolder = (da.folder || '') !== (db.folder || '');
+        if (isSplitPair(da, db)) continue;
+        const sameFolder = (da.folder || '') === (db.folder || '');
         const diffIter = Math.abs((da.mtimeMs || 0) - (db.mtimeMs || 0)) > SAME_BATCH_GUARD_MS;
-        if (diffFolder || diffIter) {
+        const hasArchiveEvidence = Boolean(da.isArchiveFolder || db.isArchiveFolder || da.isTempCopy || db.isTempCopy);
+        const sameParent = Boolean(
+          da.folder && db.folder && parentDirOf(da.folder) && parentDirOf(da.folder) === parentDirOf(db.folder)
+        );
+        if ((sameFolder && diffIter) || hasArchiveEvidence || hasSimEvidence(da, db) || (sameParent && diffIter)) {
           union(idxs[a], idxs[b]);
         }
       }
@@ -224,15 +272,13 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
     }
   }
 
-  const edgeMap = new Map();
-  const validEdges = (Array.isArray(simEdges) ? simEdges : [])
-    .filter((e) => e && indexByPath.has(e.a) && indexByPath.has(e.b))
-    .sort((x, y) => (y.score || 0) - (x.score || 0));
+  const edgeMap = new Map(preEdgeMap);
 
   for (const edge of validEdges) {
     const ia = indexByPath.get(edge.a);
     const ib = indexByPath.get(edge.b);
     if (docs[ia].isRepoDoc || docs[ib].isRepoDoc) continue;
+    if (isSplitPair(docs[ia], docs[ib])) continue;
     const ra = find(ia);
     const rb = find(ib);
     if (ra === rb) continue;
@@ -296,13 +342,17 @@ export function organizeDocuments(docs = [], simEdges = [], options = {}) {
         activeInHistoryOf = primary.path;
       }
     }
+    const hasSameNameHistory = history.some((h) => h.relation.code === 'same-name');
     families.push({
       id: primary.path,
+      normalizedStem: primary.normalizedStem || '',
       primary,
       history,
       containsActive,
       isDirty,
       manualEditedAt,
+      hasSameNameHistory,
+      canSplit: history.length > 0,
       inArchiveFolder: Boolean(primary.isArchiveFolder && !isPromoted),
     });
   }

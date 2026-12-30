@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist/build/pdf.min.mjs';
 import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs';
 import { t } from '../i18n.js';
+import { createPdfVirtualizer } from '../richFormatViews.js';
 
 globalThis.pdfjsWorker = pdfjsWorker;
 
@@ -42,7 +43,14 @@ export function mountPdfViewer({ file, toolbar, body, ctx }) {
   let pdfDoc = null;
   let scale = 1.25;
   let currentPage = 1;
+  let renderSession = 0;
+  let observer = null;
   const pageTextCache = new Map();
+  const pageBaseDims = new Map();
+  const pageEntries = new Map();
+  const activeRenderTasks = new Map();
+  const visiblePages = new Set();
+  const virtualizer = createPdfVirtualizer({ totalPages: 0, overscan: 3, maxActiveCanvases: 11 });
 
   toolbar.hidden = false;
   toolbar.replaceChildren();
@@ -85,81 +93,185 @@ export function mountPdfViewer({ file, toolbar, body, ctx }) {
   pagesWrap.textContent = t('pdfLoading');
   body.replaceChildren(pagesWrap);
 
-  async function renderAllPages() {
+  const evictPageCanvas = (num) => {
+    const entry = pageEntries.get(num);
+    if (!entry) return;
+    const task = activeRenderTasks.get(num);
+    if (task) {
+      try { task.cancel?.(); } catch {}
+      activeRenderTasks.delete(num);
+    }
+    const canvas = entry.box.querySelector('canvas');
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas.remove();
+    }
+    entry.box.dataset.renderedSession = '';
+    virtualizer.markEvicted(num);
+  };
+
+  async function renderSinglePage(num, mySession) {
+    const entry = pageEntries.get(num);
+    if (!entry || !pdfDoc || destroyed || mySession !== renderSession) return;
+    const { box, textLayer } = entry;
+    if (box.dataset.renderedSession === String(mySession) && box.querySelector('canvas')) return;
+    box.dataset.renderedSession = String(mySession);
+
+    const page = await pdfDoc.getPage(num);
+    if (destroyed || mySession !== renderSession) return;
+    const baseVp = page.getViewport({ scale: 1 });
+    pageBaseDims.set(num, { width: baseVp.width, height: baseVp.height });
+
+    const viewport = page.getViewport({ scale });
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    box.style.width = `${viewport.width}px`;
+    box.style.height = `${viewport.height}px`;
+
+    let canvas = box.querySelector('canvas');
+    if (!canvas) {
+      canvas = document.createElement('canvas');
+      box.insertBefore(canvas, textLayer);
+    }
+    canvas.width = Math.floor(viewport.width * dpr);
+    canvas.height = Math.floor(viewport.height * dpr);
+    canvas.style.width = `${viewport.width}px`;
+    canvas.style.height = `${viewport.height}px`;
+    const context = canvas.getContext('2d');
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const task = page.render({ canvasContext: context, viewport });
+    activeRenderTasks.set(num, task);
+    try {
+      await task.promise;
+    } catch (err) {
+      if (err?.name === 'RenderingCancelledException') return;
+      throw err;
+    } finally {
+      if (activeRenderTasks.get(num) === task) activeRenderTasks.delete(num);
+    }
+    if (destroyed || mySession !== renderSession) return;
+    virtualizer.markRendered(num);
+
+    if (textLayer.dataset.textScale === String(scale) && textLayer.childNodes.length > 0) return;
+    const textContent = await page.getTextContent();
+    if (destroyed || mySession !== renderSession) return;
+    textLayer.replaceChildren();
+    const plainParts = [];
+    for (const item of textContent.items) {
+      if (!item.str) continue;
+      plainParts.push(item.str);
+      const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+      const fontHeight = Math.hypot(tx[2], tx[3]);
+      const span = document.createElement('span');
+      span.textContent = item.str;
+      span.style.left = `${tx[4]}px`;
+      span.style.top = `${tx[5] - fontHeight}px`;
+      span.style.fontSize = `${Math.max(6, fontHeight)}px`;
+      span.style.fontFamily = 'sans-serif';
+      if (item.width > 0) span.style.letterSpacing = '0px';
+      textLayer.append(span);
+    }
+    textLayer.dataset.textScale = String(scale);
+    pageTextCache.set(num, plainParts.join(' '));
+  }
+
+  const syncWindow = (mySession, anchorPage = currentPage) => {
+    if (!pdfDoc || destroyed || mySession !== renderSession) return;
+    const plan = virtualizer.planUpdate(visiblePages, anchorPage);
+    for (const p of plan.toEvict) evictPageCanvas(p);
+    for (const p of plan.toRender) void renderSinglePage(p, mySession).catch(() => {});
+  };
+
+  async function renderAllPages(keepPage = currentPage) {
     if (!pdfDoc || destroyed) return;
+    const mySession = ++renderSession;
+    for (const task of activeRenderTasks.values()) {
+      try { task.cancel?.(); } catch {}
+    }
+    activeRenderTasks.clear();
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    visiblePages.clear();
+    pageEntries.clear();
+    virtualizer.setTotalPages(pdfDoc.numPages);
+    virtualizer.clearRendered();
     pagesWrap.replaceChildren();
     zoomLabel.textContent = `${Math.round(scale * 100)}%`;
     pageInfo.textContent = `${pdfDoc.numPages} ${t('pdfPage')}`;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-    const maxRender = Math.min(pdfDoc.numPages, 60);
-    for (let num = 1; num <= maxRender; num++) {
-      if (destroyed) return;
-      const page = await pdfDoc.getPage(num);
-      const viewport = page.getViewport({ scale });
+    const p1 = await pdfDoc.getPage(1);
+    if (destroyed || mySession !== renderSession) return;
+    const base1 = p1.getViewport({ scale: 1 });
+    if (!pageBaseDims.has(1)) pageBaseDims.set(1, { width: base1.width, height: base1.height });
 
+    for (let num = 1; num <= pdfDoc.numPages; num++) {
+      const dim = pageBaseDims.get(num) || { width: base1.width, height: base1.height };
       const box = document.createElement('div');
       box.className = 'pdf-page-box';
-      box.style.width = `${viewport.width}px`;
-      box.style.height = `${viewport.height}px`;
+      box.style.width = `${dim.width * scale}px`;
+      box.style.height = `${dim.height * scale}px`;
       box.dataset.pageNum = String(num);
       box.dataset.quoteLoc = `${file.path} · ${t('page', { n: num })}`;
       box.addEventListener('mouseenter', () => { currentPage = num; });
 
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
-      const context = canvas.getContext('2d');
-      context.setTransform(dpr, 0, 0, dpr, 0, 0);
-
       const textLayer = document.createElement('div');
       textLayer.className = 'pdf-text-layer';
-      box.append(canvas, textLayer);
+      box.append(textLayer);
 
       const label = document.createElement('div');
       label.className = 'pdf-page-label';
       label.textContent = `${t('page', { n: num })} / ${pdfDoc.numPages}`;
 
       pagesWrap.append(box, label);
-
-      await page.render({ canvasContext: context, viewport }).promise;
-      if (destroyed) return;
-
-      // Build selectable text layer
-      const textContent = await page.getTextContent();
-      const plainParts = [];
-      for (const item of textContent.items) {
-        if (!item.str) continue;
-        plainParts.push(item.str);
-        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-        const fontHeight = Math.hypot(tx[2], tx[3]);
-        const span = document.createElement('span');
-        span.textContent = item.str;
-        span.style.left = `${tx[4]}px`;
-        span.style.top = `${tx[5] - fontHeight}px`;
-        span.style.fontSize = `${Math.max(6, fontHeight)}px`;
-        span.style.fontFamily = 'sans-serif';
-        if (item.width > 0) {
-          span.style.letterSpacing = '0px';
-        }
-        textLayer.append(span);
-      }
-      pageTextCache.set(num, plainParts.join(' '));
+      pageEntries.set(num, { num, box, textLayer });
     }
+
+    const targetPage = Math.max(1, Math.min(pdfDoc.numPages, Number(keepPage) || 1));
+    currentPage = targetPage;
+    const anchorEntry = pageEntries.get(targetPage);
+    if (anchorEntry && targetPage > 1) {
+      body.scrollTop = Math.max(0, anchorEntry.box.offsetTop - 16);
+    }
+
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (destroyed || mySession !== renderSession) return;
+          for (const ent of entries) {
+            const pNum = Number(ent.target.dataset.pageNum);
+            if (!Number.isInteger(pNum)) continue;
+            if (ent.isIntersecting) {
+              visiblePages.add(pNum);
+              if (ent.intersectionRatio >= 0.25) currentPage = pNum;
+            } else {
+              visiblePages.delete(pNum);
+            }
+          }
+          syncWindow(mySession, currentPage);
+        },
+        { root: body, rootMargin: '400px 0px', threshold: [0.01, 0.25] }
+      );
+      for (const entry of pageEntries.values()) observer.observe(entry.box);
+    }
+
+    visiblePages.add(targetPage);
+    if (targetPage + 1 <= pdfDoc.numPages) visiblePages.add(targetPage + 1);
+    syncWindow(mySession, targetPage);
     quotePageBtn.disabled = false;
   }
 
-  zoomOut.onclick = () => { scale = Math.max(0.5, scale - 0.2); void renderAllPages(); };
-  zoomIn.onclick = () => { scale = Math.min(2.8, scale + 0.2); void renderAllPages(); };
+  zoomOut.onclick = () => { scale = Math.max(0.5, scale - 0.2); void renderAllPages(currentPage); };
+  zoomIn.onclick = () => { scale = Math.min(2.8, scale + 0.2); void renderAllPages(currentPage); };
   fitBtn.onclick = async () => {
     if (!pdfDoc) return;
     const p1 = await pdfDoc.getPage(1);
     const vp = p1.getViewport({ scale: 1 });
     const avail = Math.max(280, body.clientWidth - 48);
     scale = Math.max(0.5, Math.min(2.2, avail / vp.width));
-    void renderAllPages();
+    void renderAllPages(currentPage);
   };
 
   (async () => {
@@ -172,12 +284,11 @@ export function mountPdfViewer({ file, toolbar, body, ctx }) {
         await pdfDoc.destroy();
         return;
       }
-      // Initial fit width
       const p1 = await pdfDoc.getPage(1);
       const vp = p1.getViewport({ scale: 1 });
       const avail = Math.max(280, body.clientWidth - 48);
       scale = Math.max(0.65, Math.min(1.6, avail / vp.width));
-      await renderAllPages();
+      await renderAllPages(1);
     } catch (err) {
       if (!destroyed) {
         pagesWrap.textContent = `PDF error: ${err instanceof Error ? err.message : String(err)}`;
@@ -193,6 +304,16 @@ export function mountPdfViewer({ file, toolbar, body, ctx }) {
     },
     destroy() {
       destroyed = true;
+      renderSession++;
+      for (const task of activeRenderTasks.values()) {
+        try { task.cancel?.(); } catch {}
+      }
+      activeRenderTasks.clear();
+      for (const p of virtualizer.getRenderedPages()) evictPageCanvas(p);
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
       if (pdfDoc) void pdfDoc.destroy().catch(() => {});
     },
   };

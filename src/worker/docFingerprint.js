@@ -10,6 +10,40 @@ const MAX_FINGERPRINT_DOCS = 120;
 const SAME_BATCH_WINDOW_MS = 3 * 60 * 1000;
 
 const fingerprintCache = new Map(); // absPath -> { mtimeMs, size, fp }
+const pairSimCache = new Map();     // pairVersionKey -> edge | null
+const batchResultCache = new Map(); // batchKey -> { docs, simEdges }
+const MAX_PAIR_SIM_CACHE = 16_000;
+const MAX_BATCH_RESULT_CACHE = 16;
+
+const fpCacheStats = {
+  fpHits: 0,
+  fpMisses: 0,
+  pairHits: 0,
+  pairMisses: 0,
+  batchHits: 0,
+  batchMisses: 0,
+};
+
+export function getFingerprintCacheStats() {
+  return {
+    ...fpCacheStats,
+    cachedFingerprints: fingerprintCache.size,
+    cachedPairs: pairSimCache.size,
+    cachedBatches: batchResultCache.size,
+  };
+}
+
+export function resetFingerprintCache() {
+  fingerprintCache.clear();
+  pairSimCache.clear();
+  batchResultCache.clear();
+  fpCacheStats.fpHits = 0;
+  fpCacheStats.fpMisses = 0;
+  fpCacheStats.pairHits = 0;
+  fpCacheStats.pairMisses = 0;
+  fpCacheStats.batchHits = 0;
+  fpCacheStats.batchMisses = 0;
+}
 
 const ARCHIVE_DIR_SEGMENT_RE =
   /^(?:_?archive[sd]?|old(?:[_-]?docs?)?|history|histories|backup[s]?|bak|legacy|deprecated|drafts?[_-]?old|归档|老文档|旧文档|历史(?:版本|文档)?|旧版|老版|备份)$/i;
@@ -264,8 +298,10 @@ async function readDocxSnippet(absPath, size) {
 async function getDocFingerprint(absPath, doc) {
   const cached = fingerprintCache.get(absPath);
   if (cached && cached.mtimeMs === doc.mtimeMs && cached.size === doc.size) {
+    fpCacheStats.fpHits++;
     return cached.fp;
   }
+  fpCacheStats.fpMisses++;
 
   let raw = '';
   try {
@@ -353,7 +389,7 @@ function hasSharedProjectTopic(docA, fpA, docB, fpB, titleSim) {
   return false;
 }
 
-export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
+export function evaluateFingerprintPair(docA, fpA, docB, fpB, opts = {}) {
   if (!fpA || !fpB) return null;
   const minChars = Math.min(fpA.charCount, fpB.charCount);
   if (minChars < 24) return null;
@@ -362,6 +398,29 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
   const exactTitleMatch = Boolean(
     fpA.titleNorm && fpA.titleNorm.length >= 8 && fpA.titleNorm === fpB.titleNorm
   );
+  const titleOverlap = setOverlap(fpA.titleNgrams, fpB.titleNgrams);
+  const titleSim = titleOverlap.jaccard;
+
+  // Same normalized filename across two distinct regular subfolders:
+  // Require explicit body similarity or exact long title evidence to prevent false folding.
+  if (opts.sameStemCrossFolder) {
+    const hasEvidence =
+      exactTitleMatch ||
+      jaccard >= 0.22 ||
+      (containment >= 0.35 && jaccard >= 0.14);
+    if (!hasEvidence) return null;
+    const score = Number(Math.min(1, Math.max(exactTitleMatch ? 0.55 : 0, jaccard, containment * 0.88)).toFixed(3));
+    return {
+      a: docA.path,
+      b: docB.path,
+      score,
+      jaccard: Number(jaccard.toFixed(3)),
+      containment: Number(containment.toFixed(3)),
+      titleSim: Number(titleSim.toFixed(3)),
+      sameStem: true,
+    };
+  }
+
   const sameFolderCrossIter = Boolean(
     docA.folder &&
     docB.folder &&
@@ -373,9 +432,6 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
   if (!exactTitleMatch && !(sameFolderCrossIter && containment >= 0.24) && jaccard < 0.18 && containment < 0.32) {
     return null;
   }
-
-  const titleOverlap = setOverlap(fpA.titleNgrams, fpB.titleNgrams);
-  const titleSim = titleOverlap.jaccard;
 
   const seriesA = extractSeriesMarker(docA.name);
   const seriesB = extractSeriesMarker(docB.name);
@@ -456,6 +512,21 @@ export function evaluateFingerprintPair(docA, fpA, docB, fpB) {
 }
 
 export async function enrichDocumentsWithFingerprints(realRoot, docs) {
+  const batchSig =
+    `${realRoot}\n` +
+    docs
+      .map((d) => `${d.path}|${d.mtimeMs || 0}|${d.size || 0}|${d.folder || ''}|${d.isRepoDoc ? 1 : 0}`)
+      .join('\n');
+  const cachedBatch = batchResultCache.get(batchSig);
+  if (cachedBatch) {
+    fpCacheStats.batchHits++;
+    return {
+      docs: cachedBatch.docs.map((d) => ({ ...d })),
+      simEdges: cachedBatch.simEdges.map((e) => ({ ...e })),
+    };
+  }
+  fpCacheStats.batchMisses++;
+
   const enriched = docs.map((d) => {
     const slot = extractDocSlot(d.name);
     const folderSlot = extractFolderSlot(d.folder, d.path);
@@ -494,15 +565,46 @@ export async function enrichDocumentsWithFingerprints(realRoot, docs) {
     if (!fpA || fpA.charCount < 16) continue;
     for (let j = i + 1; j < candidates.length; j++) {
       const b = candidates[j];
-      if (a.normalizedStem && b.normalizedStem && a.normalizedStem === b.normalizedStem) {
-        continue; // Already grouped by normalized filename
+      const sameStem = Boolean(a.normalizedStem && b.normalizedStem && a.normalizedStem === b.normalizedStem);
+      const sameFolder = (a.folder || '') === (b.folder || '');
+      const hasArchiveOrTemp = Boolean(a.isArchiveFolder || b.isArchiveFolder || a.isTempCopy || b.isTempCopy);
+      if (sameStem && (sameFolder || hasArchiveOrTemp)) {
+        continue; // Same directory or explicit archive/temp copy already groups by stem
       }
       const fpB = fpByPath.get(b.path);
-      const edge = evaluateFingerprintPair(a, fpA, b, fpB);
+      if (!fpB || fpB.charCount < 16) continue;
+
+      const pairMode = sameStem ? 'S' : 'D';
+      const sigA = `${a.path}|${a.mtimeMs || 0}|${a.size || 0}|${a.folder || ''}`;
+      const sigB = `${b.path}|${b.mtimeMs || 0}|${b.size || 0}|${b.folder || ''}`;
+      const pairKey = sigA < sigB ? `${pairMode}\0${sigA}\0${sigB}` : `${pairMode}\0${sigB}\0${sigA}`;
+
+      let edge;
+      if (pairSimCache.has(pairKey)) {
+        fpCacheStats.pairHits++;
+        edge = pairSimCache.get(pairKey);
+      } else {
+        fpCacheStats.pairMisses++;
+        edge = evaluateFingerprintPair(a, fpA, b, fpB, { sameStemCrossFolder: sameStem });
+        pairSimCache.set(pairKey, edge);
+        if (pairSimCache.size > MAX_PAIR_SIM_CACHE) {
+          const oldestKey = pairSimCache.keys().next().value;
+          if (oldestKey) pairSimCache.delete(oldestKey);
+        }
+      }
       if (edge) {
         simEdges.push(edge);
       }
     }
+  }
+
+  batchResultCache.set(batchSig, {
+    docs: enriched.map((d) => ({ ...d })),
+    simEdges: simEdges.map((e) => ({ ...e })),
+  });
+  if (batchResultCache.size > MAX_BATCH_RESULT_CACHE) {
+    const oldestKey = batchResultCache.keys().next().value;
+    if (oldestKey) batchResultCache.delete(oldestKey);
   }
 
   return { docs: enriched, simEdges };

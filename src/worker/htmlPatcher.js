@@ -55,9 +55,9 @@ function normalizeWs(s = '') {
     .trim();
 }
 
-// Decode a raw HTML text node into decoded text + per-char source offset map (start/end inside raw)
+// Decode a raw HTML text node into decoded text + per-UTF-16-code-unit source offset map (start/end inside raw)
 function buildDecodedMap(raw, baseOffset) {
-  const chars = [];
+  const parts = [];
   const starts = [];
   const ends = [];
   const entityRe = /&(?:#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g;
@@ -68,22 +68,43 @@ function buildDecodedMap(raw, baseOffset) {
       const m = entityRe.exec(raw);
       if (m && m.index === i) {
         const decoded = decodeHtmlEntityToken(m[0]);
-        for (const ch of decoded) {
-          chars.push(ch);
-          starts.push(baseOffset + i);
-          ends.push(baseOffset + i + m[0].length);
+        parts.push(decoded);
+        const spanStart = baseOffset + i;
+        const spanEnd = baseOffset + i + m[0].length;
+        // Map every UTF-16 code unit (including both halves of surrogate pairs like Emoji)
+        // to the full entity span so JS string indices always align 1:1 with starts/ends.
+        for (let k = 0; k < decoded.length; k++) {
+          starts.push(spanStart);
+          ends.push(spanEnd);
         }
         i += m[0].length;
         continue;
       }
     }
-    chars.push(raw[i]);
+    const code = raw.charCodeAt(i);
+    if (
+      code >= 0xD800 &&
+      code <= 0xDBFF &&
+      i + 1 < raw.length
+    ) {
+      const low = raw.charCodeAt(i + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        const spanStart = baseOffset + i;
+        const spanEnd = baseOffset + i + 2;
+        parts.push(raw.slice(i, i + 2));
+        starts.push(spanStart, spanStart);
+        ends.push(spanEnd, spanEnd);
+        i += 2;
+        continue;
+      }
+    }
+    parts.push(raw[i]);
     starts.push(baseOffset + i);
     ends.push(baseOffset + i + 1);
     i++;
   }
   return {
-    decoded: chars.join(''),
+    decoded: parts.join(''),
     starts,
     ends,
   };
@@ -217,6 +238,43 @@ function escapeRegex(s) {
 }
 
 // Find all occurrences of needle inside a single visible text node (exact first, then whitespace-collapsed)
+function buildSafeHit(node, idx, len) {
+  const endCodeUnit = idx + len - 1;
+  if (
+    idx < 0 ||
+    len <= 0 ||
+    endCodeUnit >= node.starts.length ||
+    endCodeUnit >= node.ends.length
+  ) {
+    return null;
+  }
+  const srcStart = node.starts[idx];
+  const srcEnd = node.ends[endCodeUnit];
+  if (
+    !Number.isInteger(srcStart) ||
+    !Number.isInteger(srcEnd) ||
+    srcStart < node.start ||
+    srcEnd < srcStart ||
+    srcEnd > node.end
+  ) {
+    return null;
+  }
+  // Never slice through the middle of a surrogate pair or multi-code-unit HTML entity
+  if (idx > 0 && node.starts[idx] === node.starts[idx - 1]) {
+    return null;
+  }
+  if (endCodeUnit + 1 < node.ends.length && node.ends[endCodeUnit] === node.ends[endCodeUnit + 1]) {
+    return null;
+  }
+  return {
+    node,
+    decodedStart: idx,
+    decodedEnd: idx + len,
+    srcStart,
+    srcEnd,
+  };
+}
+
 function findMatchesInNode(node, needle) {
   const hits = [];
   const text = node.decoded;
@@ -226,13 +284,8 @@ function findMatchesInNode(node, needle) {
   while (true) {
     const idx = text.indexOf(needle, from);
     if (idx < 0) break;
-    hits.push({
-      node,
-      decodedStart: idx,
-      decodedEnd: idx + needle.length,
-      srcStart: node.starts[idx],
-      srcEnd: node.ends[idx + needle.length - 1],
-    });
+    const hit = buildSafeHit(node, idx, needle.length);
+    if (hit) hits.push(hit);
     from = idx + 1;
   }
 
@@ -248,13 +301,8 @@ function findMatchesInNode(node, needle) {
     let m;
     while ((m = re.exec(text)) !== null) {
       if (!m[0].length) break;
-      hits.push({
-        node,
-        decodedStart: m.index,
-        decodedEnd: m.index + m[0].length,
-        srcStart: node.starts[m.index],
-        srcEnd: node.ends[m.index + m[0].length - 1],
-      });
+      const hit = buildSafeHit(node, m.index, m[0].length);
+      if (hit) hits.push(hit);
       if (hits.length > 80) break;
     }
   } catch {}
@@ -324,11 +372,24 @@ function scoreContextMatch(hit, nodeIndex, streamCtx, patch) {
 export function patchHtmlVisibleText(html, patches = []) {
   let current = String(html ?? '');
   let appliedCount = 0;
+  const appliedIds = [];
+  const unmatchedIds = [];
+  const failedIds = [];
+  const results = [];
+  let lastFailReason = '';
+  let lastFailMessage = '';
+  let lastMatchCount = 0;
 
-  for (const patch of patches) {
+  for (let idx = 0; idx < patches.length; idx++) {
+    const patch = patches[idx];
+    const patchId = patch?.id !== undefined && patch?.id !== null ? String(patch.id) : String(idx);
     const oldText = String(patch?.oldText ?? '');
     const newText = String(patch?.newText ?? '');
-    if (!oldText) continue;
+    if (!oldText) {
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'empty', message: '原文本为空' });
+      continue;
+    }
 
     const nodes = scanVisibleHtmlTextNodes(current);
     const streamCtx = buildStreamContext(nodes);
@@ -351,28 +412,26 @@ export function patchHtmlVisibleText(html, patches = []) {
         (normNeedle && normStream.includes(normNeedle)) ||
         (compactNeedle.length >= 2 && compactStream.includes(compactNeedle))
       ) {
-        return {
-          ok: false,
-          reason: 'cross-tag',
-          appliedCount,
-          message: '所选文字横跨多个 HTML 标签，为保护版式未写入；请缩小选词范围或切到「源码直编」修改',
-        };
+        lastFailReason = 'cross-tag';
+        lastFailMessage = '所选文字横跨多个 HTML 标签，为保护版式未写入；请缩小选词范围或切到「源码直编」修改';
+        failedIds.push(patchId);
+        results.push({ id: patchId, status: 'failed', reason: 'cross-tag', message: lastFailMessage });
+        continue;
       }
-      return {
-        ok: false,
-        reason: 'not-found',
-        appliedCount,
-        message: '未在 HTML 可见正文中找到对应文字（样式、脚本与标签属性受保护不可改）',
-      };
+      lastFailReason = 'not-found';
+      lastFailMessage = '未在 HTML 可见正文中找到对应文字（样式、脚本与标签属性受保护不可改）';
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'not-found', message: lastFailMessage });
+      continue;
     }
 
     let chosen = null;
     if (candidates.length === 1) {
       chosen = candidates[0];
     } else {
-      const scored = candidates.map((c, idx) => ({
+      const scored = candidates.map((c, cIdx) => ({
         candidate: c,
-        idx,
+        idx: cIdx,
         score: scoreContextMatch(c, c.nodeIndex, streamCtx, patch),
       }));
       scored.sort((a, b) => b.score - a.score);
@@ -387,36 +446,90 @@ export function patchHtmlVisibleText(html, patches = []) {
       ) {
         chosen = candidates[patch.occurrenceIndex];
       } else {
-        return {
-          ok: false,
+        lastFailReason = 'ambiguous';
+        lastMatchCount = candidates.length;
+        lastFailMessage = `页面正文中共有 ${candidates.length} 处相同文案且无法唯一定位，为避免误改已取消写入；请扩大选词范围或切到「源码直编」修改`;
+        unmatchedIds.push(patchId);
+        results.push({
+          id: patchId,
+          status: 'unmatched',
           reason: 'ambiguous',
           matchCount: candidates.length,
-          appliedCount,
-          message: `页面正文中共有 ${candidates.length} 处相同文案且无法唯一定位，为避免误改已取消写入；请扩大选词范围或切到「源码直编」修改`,
-        };
+          message: lastFailMessage,
+        });
+        continue;
       }
     }
 
+    if (
+      !Number.isInteger(chosen.srcStart) ||
+      !Number.isInteger(chosen.srcEnd) ||
+      chosen.srcStart < 0 ||
+      chosen.srcEnd < chosen.srcStart ||
+      chosen.srcEnd > current.length
+    ) {
+      lastFailReason = 'bounds-error';
+      lastFailMessage = 'HTML 文本偏移校验越界，已阻止写入以保护原文件';
+      failedIds.push(patchId);
+      results.push({ id: patchId, status: 'failed', reason: 'bounds-error', message: lastFailMessage });
+      continue;
+    }
+
     const escapedReplacement = escapeHtmlText(newText);
-    current =
+    const nextHtml =
       current.slice(0, chosen.srcStart) +
       escapedReplacement +
       current.slice(chosen.srcEnd);
+
+    // Round-trip consistency verification: re-scan visible text nodes and verify expected node text & structure
+    const expectedNodeDecoded =
+      chosen.node.decoded.slice(0, chosen.decodedStart) +
+      newText +
+      chosen.node.decoded.slice(chosen.decodedEnd);
+    const verifyNodes = scanVisibleHtmlTextNodes(nextHtml);
+    let roundTripOk = false;
+    if (!expectedNodeDecoded.trim()) {
+      roundTripOk = verifyNodes.length === nodes.length - 1;
+    } else if (verifyNodes.length === nodes.length) {
+      const targetAfter = verifyNodes[chosen.nodeIndex];
+      roundTripOk = Boolean(targetAfter && targetAfter.decoded === expectedNodeDecoded);
+    }
+
+    if (!roundTripOk) {
+      lastFailReason = 'verify-failed';
+      lastFailMessage = 'HTML 局部替换回读校验未通过，已阻止写入以防止页面错位';
+      failedIds.push(patchId);
+      results.push({ id: patchId, status: 'failed', reason: 'verify-failed', message: lastFailMessage });
+      continue;
+    }
+
+    current = nextHtml;
     appliedCount++;
+    appliedIds.push(patchId);
+    results.push({ id: patchId, status: 'applied' });
   }
 
   if (appliedCount === 0) {
     return {
       ok: false,
-      reason: 'empty',
+      reason: lastFailReason || 'empty',
+      ...(lastMatchCount > 0 ? { matchCount: lastMatchCount } : {}),
       appliedCount: 0,
-      message: '没有需要替换的 HTML 文案',
+      appliedIds,
+      unmatchedIds,
+      failedIds,
+      results,
+      message: lastFailMessage || '没有需要替换的 HTML 文案',
     };
   }
 
   return {
     ok: true,
     appliedCount,
+    appliedIds,
+    unmatchedIds,
+    failedIds,
+    results,
     content: current,
   };
 }

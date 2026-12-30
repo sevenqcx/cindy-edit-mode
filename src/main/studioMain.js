@@ -291,6 +291,45 @@ function utf8ByteLength(str) {
 
 const ALLOWED_VIEW_MODES = new Set(['word', 'md', 'txt', 'srt', 'html', 'pdf']);
 const ALLOWED_SUB_MODES = new Set(['read', 'source', 'preview']);
+const EDITABLE_DOC_EXTS = new Set(['.docx', '.md', '.txt', '.srt', '.html', '.htm']);
+const EDITABLE_TEXT_EXTS = new Set(['.md', '.txt', '.srt', '.html', '.htm']);
+
+function getLowerFileExt(filePath = '') {
+  const raw = String(filePath || '').trim().replace(/\\/g, '/');
+  const base = raw.slice(raw.lastIndexOf('/') + 1);
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0) return '';
+  return base.slice(dotIdx).toLowerCase();
+}
+
+function validateEditablePath(filePath, category = 'any') {
+  const ext = getLowerFileExt(filePath);
+  if (ext === '.pdf') {
+    return 'PDF 为只读文档，禁止直接写入修改';
+  }
+  if (category === 'docx') {
+    if (ext !== '.docx') return `仅允许向 .docx 文档执行 Word 写入（当前为 ${ext || '无扩展名'}）`;
+    return null;
+  }
+  if (category === 'html') {
+    if (ext !== '.html' && ext !== '.htm') return `仅允许向 .html/.htm 文档执行 HTML 局改（当前为 ${ext || '无扩展名'}）`;
+    return null;
+  }
+  if (category === 'srt') {
+    if (ext !== '.srt') return `仅允许向 .srt 文档执行字幕局改（当前为 ${ext || '无扩展名'}）`;
+    return null;
+  }
+  if (category === 'text') {
+    if (!EDITABLE_TEXT_EXTS.has(ext)) {
+      return `不支持以文本方式写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt/.html/.htm`;
+    }
+    return null;
+  }
+  if (!EDITABLE_DOC_EXTS.has(ext)) {
+    return `不支持写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt/.html/.htm`;
+  }
+  return null;
+}
 
 function sanitizeDocState(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -322,7 +361,20 @@ function sanitizeDocState(raw) {
 
   const mdDirty = Boolean(raw.mdDirty);
   const mdUndoStack = Array.isArray(raw.mdUndoStack)
-    ? raw.mdUndoStack.filter((s) => typeof s === 'string').slice(-20)
+    ? raw.mdUndoStack
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object' && typeof item.content === 'string') {
+          return {
+            content: item.content,
+            afterVersion: typeof item.afterVersion === 'string' ? item.afterVersion : null,
+            afterHash: typeof item.afterHash === 'string' ? item.afterHash : null,
+          };
+        }
+        return null;
+      })
+      .filter(Boolean)
+      .slice(-20)
     : [];
   const mdDraft = (mdDirty || mdUndoStack.length > 0) && typeof raw.mdDraft === 'string'
     ? raw.mdDraft
@@ -477,7 +529,10 @@ function buildCompactKvPayload() {
       for (const [docPath, d] of docEntries) {
         const keepDraft = opts.maxDraftLen > 0 && typeof d.mdDraft === 'string' && d.mdDraft.length <= opts.maxDraftLen;
         const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack)
-          ? d.mdUndoStack.slice(-opts.maxUndo).filter((s) => s.length <= opts.maxDraftLen)
+          ? d.mdUndoStack.slice(-opts.maxUndo).filter((item) => {
+              const str = typeof item === 'string' ? item : item?.content;
+              return typeof str === 'string' && str.length <= opts.maxDraftLen;
+            })
           : [];
         docsOut[docPath] = {
           updatedAt: d.updatedAt,
@@ -619,20 +674,31 @@ cindy.onHostMessage(async (msg) => {
         await replyErr(callId, '缺少文档路径或 patches 替换列表。');
         return;
       }
-      const lowerPath = relPath.toLowerCase();
-      const workerMethod = lowerPath.endsWith('.docx')
+      const extErr = validateEditablePath(relPath, 'any');
+      if (extErr) {
+        await replyErr(callId, extErr);
+        return;
+      }
+      const ext = getLowerFileExt(relPath);
+      const workerMethod = ext === '.docx'
         ? 'fs/patchDocx'
-        : (lowerPath.endsWith('.html') || lowerPath.endsWith('.htm'))
+        : (ext === '.html' || ext === '.htm')
           ? 'fs/patchHtml'
-          : lowerPath.endsWith('.srt')
+          : ext === '.srt'
             ? 'fs/patchSrt'
             : 'fs/patchText';
       const data = await callWorker(workerMethod, {
         workingDir: ctx.workdir,
         path: relPath,
         patches,
+        ...(typeof args.expectedVersion === 'string' ? { expectedVersion: args.expectedVersion } : {}),
+        ...(typeof args.expectedHash === 'string' ? { expectedHash: args.expectedHash } : {}),
         ...getAuthPayload(ctx.session_id || '', ctx.workdir),
       });
+      if (data?.conflict) {
+        await replyErr(callId, data.message || '检测到文档已被外部修改，已阻止静默覆盖，请重新读取最新版本后再提交修改。');
+        return;
+      }
       if (!data?.ok) {
         await replyErr(callId, data?.message || '未能在文档中匹配到需要替换的原文。');
         return;
@@ -1026,18 +1092,29 @@ cindy.onHostMessage(async (msg) => {
       const scopeKey = resolveScopeKey(sid, p.workingDir);
 
       if (op === 'saveText') {
+        const extErr = validateEditablePath(p.path, 'text');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/saveText', {
           workingDir: p.workingDir,
           path: p.path,
           content: p.content,
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          readToken: p.readToken,
+          truncated: p.truncated,
+          readOnly: p.readOnly,
+          exclusive: Boolean(p.exclusive),
+          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
-        await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+        await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Saved ${data.path} (${data.bytes} bytes).`);
         return;
       }
 
       if (op === 'saveDocx') {
+        const extErr = validateEditablePath(p.path, 'docx');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/saveDocx', {
           workingDir: p.workingDir,
@@ -1045,53 +1122,81 @@ cindy.onHostMessage(async (msg) => {
           paragraphEdits: p.paragraphEdits || [],
           tableEdits: p.tableEdits || [],
           appendParagraphs: p.appendParagraphs || [],
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
-        await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+        await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Saved ${data.path} (${data.bytes} bytes).`);
         return;
       }
 
       if (op === 'patchDocx') {
+        const extErr = validateEditablePath(p.path, 'docx');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/patchDocx', {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
-        await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+        await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
         return;
       }
 
       if (op === 'undoDocx') {
+        const extErr = validateEditablePath(p.path, 'docx');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/undoDocx', {
           workingDir: p.workingDir,
           path: p.path,
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
           ...getAuthPayload(sid, p.workingDir),
         });
-        await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+        await replyOk(callId, data, data?.conflict ? (data.message || 'Undo conflict.') : `Restored previous version of ${data.path}.`);
         return;
       }
 
       if (op === 'patchText') {
+        const extErr = validateEditablePath(p.path, 'text');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/patchText', {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          readToken: p.readToken,
+          truncated: p.truncated,
+          readOnly: p.readOnly,
+          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
-        await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+        await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
         return;
       }
 
       if (op === 'patchHtml') {
+        const extErr = validateEditablePath(p.path, 'html');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/patchHtml', {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          readToken: p.readToken,
+          truncated: p.truncated,
+          readOnly: p.readOnly,
+          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : (data.message || 'HTML patch skipped.'));
@@ -1099,11 +1204,19 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'patchSrt') {
+        const extErr = validateEditablePath(p.path, 'srt');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/patchSrt', {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          readToken: p.readToken,
+          truncated: p.truncated,
+          readOnly: p.readOnly,
+          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : (data.message || 'SRT patch skipped.'));
@@ -1111,13 +1224,20 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'undoText') {
+        const extErr = validateEditablePath(p.path, 'text');
+        if (extErr) { await replyErr(callId, extErr); return; }
         await hydrateSessionStoreFromKv();
         const data = await callWorker('fs/undoText', {
           workingDir: p.workingDir,
           path: p.path,
+          expectedVersion: p.expectedVersion,
+          expectedHash: p.expectedHash,
+          readToken: p.readToken,
+          truncated: p.truncated,
+          readOnly: p.readOnly,
           ...getAuthPayload(sid, p.workingDir),
         });
-        await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+        await replyOk(callId, data, data?.conflict ? (data.message || 'Undo conflict.') : `Restored previous version of ${data.path}.`);
         return;
       }
 
@@ -1411,6 +1531,9 @@ cindy.onHostMessage(async (msg) => {
           original: it.selectedText,
           replacement: editMap.get(String(it.id)),
         }));
+      const missingIds = items
+        .filter((it) => !editMap.has(String(it.id)))
+        .map((it) => String(it.id));
 
       if (edits.length === 0) {
         await replyErr(callId, '未解析到有效的局部修改结果，请重试');
@@ -1419,7 +1542,7 @@ cindy.onHostMessage(async (msg) => {
 
       await replyOk(
         callId,
-        { edits, model: aiRes.model || null, usedChatContext: Boolean(chatContextBlock) },
+        { edits, missingIds, model: aiRes.model || null, usedChatContext: Boolean(chatContextBlock) },
         `Generated ${edits.length} inline edit(s).`
       );
       return;

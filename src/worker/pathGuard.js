@@ -363,6 +363,57 @@ export function isBroadSystemDir(absDir) {
   return false;
 }
 
+const dirScanCache = new Map(); // dirAbs -> { dirMtimeMs, isNestedProjectRoot, subDirs: string[], docFiles: Array<{ name, ext, kind }> }
+const MAX_DIR_SCAN_CACHE = 2000;
+const pathGuardCacheStats = {
+  dirHits: 0,
+  dirMisses: 0,
+};
+
+export function getPathGuardCacheStats() {
+  return { ...pathGuardCacheStats, cachedDirs: dirScanCache.size };
+}
+
+export function resetPathGuardCache() {
+  dirScanCache.clear();
+  pathGuardCacheStats.dirHits = 0;
+  pathGuardCacheStats.dirMisses = 0;
+}
+
+export function exclusiveWriteTextFile(absPath, data) {
+  const dir = path.dirname(absPath);
+  const ext = path.extname(absPath);
+  const base = path.basename(absPath, ext);
+  fs.mkdirSync(dir, { recursive: true });
+
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    const fileName = attempt === 0 ? `${base}${ext}` : `${base} (${attempt + 1})${ext}`;
+    const candidate = path.join(dir, fileName);
+    let fd = null;
+    try {
+      fd = fs.openSync(candidate, 'wx');
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(String(data ?? ''), 'utf8');
+      fs.writeFileSync(fd, buf);
+      fs.closeSync(fd);
+      fd = null;
+      const st = fs.statSync(candidate);
+      return {
+        absPath: candidate,
+        renamed: attempt > 0,
+        bytes: st.size,
+        mtimeMs: st.mtimeMs,
+      };
+    } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+      if (err && err.code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  throw new Error(`无法为 ${path.basename(absPath)} 生成不重名的导出文件名`);
+}
+
 export function atomicWriteFile(absPath, data) {
   const dir = path.dirname(absPath);
   fs.mkdirSync(dir, { recursive: true });
@@ -490,52 +541,90 @@ export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
   while (queue.length > 0 && scannedDirs < 320) {
     const { dirAbs, depth, inNestedRepo } = queue.shift();
     scannedDirs++;
-    let entries;
+    let dirStat;
     try {
-      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+      dirStat = fs.statSync(dirAbs);
     } catch {
+      dirScanCache.delete(dirAbs);
       continue;
+    }
+
+    let cachedDir = dirScanCache.get(dirAbs);
+    if (cachedDir && cachedDir.dirMtimeMs === dirStat.mtimeMs) {
+      pathGuardCacheStats.dirHits++;
+    } else {
+      pathGuardCacheStats.dirMisses++;
+      let entries;
+      try {
+        entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const isNestedProjectRoot = entries.some(
+        (e) => e.name === '.git' || e.name === 'package.json' || e.name === 'ghost.json'
+      );
+      const subDirs = [];
+      const docFiles = [];
+      for (const ent of entries) {
+        if (ent.name.startsWith('.') || DEFAULT_IGNORED_DIRS.has(ent.name)) continue;
+        if (ent.isSymbolicLink()) continue;
+        if (ent.isDirectory()) {
+          subDirs.push(ent.name);
+        } else if (ent.isFile()) {
+          const ext = path.extname(ent.name).toLowerCase();
+          if (!DOC_EXTS.has(ext)) continue;
+          docFiles.push({
+            name: ent.name,
+            ext,
+            kind: classifyDocKind(ext),
+            isRepoName: REPO_DOC_NAME_RE.test(ent.name),
+          });
+        }
+      }
+      cachedDir = {
+        dirMtimeMs: dirStat.mtimeMs,
+        isNestedProjectRoot,
+        subDirs,
+        docFiles,
+      };
+      dirScanCache.set(dirAbs, cachedDir);
+      if (dirScanCache.size > MAX_DIR_SCAN_CACHE) {
+        const oldestKey = dirScanCache.keys().next().value;
+        if (oldestKey) dirScanCache.delete(oldestKey);
+      }
     }
 
     // Detect nested git repositories or plugin/package subprojects so internal dev docs
     // don't drown out the user's actual documents.
-    const isNestedProjectRoot =
-      depth > 0 &&
-      entries.some((e) => e.name === '.git' || e.name === 'package.json' || e.name === 'ghost.json');
-    const nextInNestedRepo = inNestedRepo || isNestedProjectRoot;
+    const nextInNestedRepo = inNestedRepo || (depth > 0 && cachedDir.isNestedProjectRoot);
+    const branchMaxDepth = nextInNestedRepo ? Math.min(maxDepth, depth + 1) : maxDepth;
 
-    for (const ent of entries) {
-      if (ent.name.startsWith('.') || DEFAULT_IGNORED_DIRS.has(ent.name)) continue;
-      if (ent.isSymbolicLink()) continue;
-      const abs = path.join(dirAbs, ent.name);
-      if (ent.isDirectory()) {
-        // Keep scanning nested repos shallowly so they don't exhaust directory budget
-        const branchMaxDepth = nextInNestedRepo ? Math.min(maxDepth, depth + 1) : maxDepth;
-        if (depth < branchMaxDepth) {
-          queue.push({ dirAbs: abs, depth: depth + 1, inNestedRepo: nextInNestedRepo });
-        }
-      } else if (ent.isFile()) {
-        const ext = path.extname(ent.name).toLowerCase();
-        if (!DOC_EXTS.has(ext)) continue;
-        try {
-          const st = fs.statSync(abs);
-          const relPath = path.relative(realRoot, abs).replace(/\\/g, '/');
-          const kind = classifyDocKind(ext);
-          const isRepoDoc =
-            (kind === 'markdown' || kind === 'text' || kind === 'html') &&
-            (nextInNestedRepo || REPO_DOC_NAME_RE.test(ent.name));
-          docs.push({
-            name: ent.name,
-            path: relPath,
-            folder: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '',
-            kind,
-            ext,
-            isRepoDoc,
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-          });
-        } catch {}
+    if (depth < branchMaxDepth) {
+      for (const subName of cachedDir.subDirs) {
+        queue.push({ dirAbs: path.join(dirAbs, subName), depth: depth + 1, inNestedRepo: nextInNestedRepo });
       }
+    }
+
+    for (const f of cachedDir.docFiles) {
+      const abs = path.join(dirAbs, f.name);
+      try {
+        const st = fs.statSync(abs);
+        if (!st.isFile()) continue;
+        const relPath = path.relative(realRoot, abs).replace(/\\/g, '/');
+        const isRepoDoc =
+          (f.kind === 'markdown' || f.kind === 'text' || f.kind === 'html') &&
+          (nextInNestedRepo || f.isRepoName);
+        docs.push({
+          name: f.name,
+          path: relPath,
+          folder: relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '',
+          kind: f.kind,
+          ext: f.ext,
+          isRepoDoc,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      } catch {}
     }
   }
 

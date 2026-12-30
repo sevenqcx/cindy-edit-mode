@@ -203,44 +203,126 @@ export function updateSrtCueText(raw, cueIndex, newText) {
 
 export function patchSrtCues(raw, patches = []) {
   const parsed = parseSrt(raw);
+  const appliedIds = [];
+  const unmatchedIds = [];
+  const failedIds = [];
+  const results = [];
+
   if (parsed.cues.length === 0) {
-    return { ok: false, appliedCount: 0, message: '未解析到标准 SRT 字幕条目，请切到「源码直编」修改' };
+    const allIds = patches.map((p, idx) => (p?.id !== undefined && p?.id !== null ? String(p.id) : String(idx)));
+    return {
+      ok: false,
+      appliedCount: 0,
+      appliedIds: [],
+      unmatchedIds: allIds,
+      failedIds: [],
+      results: allIds.map((id) => ({ id, status: 'unmatched', reason: 'no-cues' })),
+      message: '未解析到标准 SRT 字幕条目，请切到「源码直编」修改',
+    };
   }
 
+  const applyAt = (cue, start, end, newText) => {
+    cue.text = cue.text.slice(0, start) + newText + cue.text.slice(end);
+    cue.charCount = countSubtitleChars(cue.text);
+    cue.isOverLimit = cue.charCount > 20;
+  };
+
   let appliedCount = 0;
-  for (const patch of patches) {
+  for (let patchIdx = 0; patchIdx < patches.length; patchIdx++) {
+    const patch = patches[patchIdx];
+    const patchId = patch?.id !== undefined && patch?.id !== null ? String(patch.id) : String(patchIdx);
     const oldText = String(patch?.oldText ?? '');
     const newText = String(patch?.newText ?? '')
       .replace(/\r\n/g, '\n')
       .replace(/\n{2,}/g, '\n');
-    if (!oldText) continue;
-
-    // Protect timeline/index: reject patches targeting a timecode pattern
-    if (TIMECODE_LINE_RE.test(oldText.trim())) {
+    if (!oldText) {
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'empty', message: '原台词为空' });
       continue;
     }
 
-    if (Number.isInteger(patch?.cueIndex) && parsed.cues[patch.cueIndex]) {
-      const cue = parsed.cues[patch.cueIndex];
-      const idx = cue.text.indexOf(oldText);
-      if (idx >= 0) {
-        cue.text = cue.text.slice(0, idx) + newText + cue.text.slice(idx + oldText.length);
-        cue.charCount = countSubtitleChars(cue.text);
-        cue.isOverLimit = cue.charCount > 20;
-        appliedCount++;
+    // Protect timeline/index: reject patches targeting a timecode pattern
+    if (TIMECODE_LINE_RE.test(oldText.trim())) {
+      failedIds.push(patchId);
+      results.push({ id: patchId, status: 'failed', reason: 'timecode-locked', message: '序号与时间码已锁定禁止修改' });
+      continue;
+    }
+
+    // Strict coordinate targeting: when cueIndex is provided, NEVER fall back to searching other cues!
+    const hasCueCoord = patch?.cueIndex !== undefined && patch?.cueIndex !== null;
+    if (hasCueCoord) {
+      const cueIdx = Number(patch.cueIndex);
+      const cue = Number.isInteger(cueIdx) ? parsed.cues[cueIdx] : null;
+      if (!cue) {
+        unmatchedIds.push(patchId);
+        results.push({ id: patchId, status: 'unmatched', reason: 'cue-not-found', message: `未找到指定字幕条 #${cueIdx + 1}` });
         continue;
       }
-      // Full-cue replacement fallback when cueIndex is explicitly specified
-      if (cue.text.trim() === oldText.trim()) {
+
+      const hasOffsets = Number.isInteger(patch?.startOffset) && Number.isInteger(patch?.endOffset);
+      if (hasOffsets) {
+        const s = patch.startOffset;
+        const e = patch.endOffset;
+        if (s >= 0 && e >= s && e <= cue.text.length && cue.text.slice(s, e) === oldText) {
+          applyAt(cue, s, e, newText);
+          appliedCount++;
+          appliedIds.push(patchId);
+          results.push({ id: patchId, status: 'applied' });
+        } else {
+          unmatchedIds.push(patchId);
+          results.push({ id: patchId, status: 'unmatched', reason: 'offset-mismatch', message: `字幕条 #${cueIdx + 1} 选区偏移失配，已保留待改项` });
+        }
+        continue;
+      }
+
+      const cueHits = [];
+      let from = 0;
+      while (true) {
+        const idx = cue.text.indexOf(oldText, from);
+        if (idx < 0) break;
+        cueHits.push(idx);
+        from = idx + 1;
+      }
+
+      if (cueHits.length === 1) {
+        applyAt(cue, cueHits[0], cueHits[0] + oldText.length, newText);
+        appliedCount++;
+        appliedIds.push(patchId);
+        results.push({ id: patchId, status: 'applied' });
+        continue;
+      }
+
+      if (cueHits.length > 1) {
+        const occ = Number.isInteger(patch?.occurrence) ? patch.occurrence : null;
+        if (occ !== null && occ >= 0 && occ < cueHits.length) {
+          applyAt(cue, cueHits[occ], cueHits[occ] + oldText.length, newText);
+          appliedCount++;
+          appliedIds.push(patchId);
+          results.push({ id: patchId, status: 'applied' });
+        } else {
+          unmatchedIds.push(patchId);
+          results.push({ id: patchId, status: 'unmatched', reason: 'ambiguous-in-cue', message: `字幕条 #${cueIdx + 1} 内有 ${cueHits.length} 处相同文案且无精确次序，已保留待改项` });
+        }
+        continue;
+      }
+
+      // Full-cue trim fallback only when no occurrence constraint was requested
+      if (!Number.isInteger(patch?.occurrence) && cue.text.trim() === oldText.trim()) {
         cue.text = newText;
         cue.charCount = countSubtitleChars(cue.text);
         cue.isOverLimit = cue.charCount > 20;
         appliedCount++;
+        appliedIds.push(patchId);
+        results.push({ id: patchId, status: 'applied' });
         continue;
       }
+
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'not-found-in-cue', message: `指定字幕条 #${cueIdx + 1} 中未找到原文，已保留待改项（禁止误改其他字幕条）` });
+      continue;
     }
 
-    // Search only inside cue dialogue texts (never index/timecode)
+    // No cueIndex specified: search only inside cue dialogue texts (never index/timecode), require unique match
     const matches = [];
     for (const cue of parsed.cues) {
       let from = 0;
@@ -251,11 +333,17 @@ export function patchSrtCues(raw, patches = []) {
         from = idx + 1;
       }
     }
-    if (matches.length === 0) continue;
+    if (matches.length === 0) {
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'not-found', message: '未在字幕台词中找到原文本' });
+      continue;
+    }
 
     let chosen = null;
     if (matches.length === 1) {
       chosen = matches[0];
+    } else if (Number.isInteger(patch?.occurrence) && patch.occurrence >= 0 && patch.occurrence < matches.length) {
+      chosen = matches[patch.occurrence];
     } else if (patch?.context) {
       const ctxNorm = String(patch.context).trim();
       const ctxHits = matches.filter((m) => m.cue.text.includes(ctxNorm) || ctxNorm.includes(m.cue.text.trim()));
@@ -263,11 +351,13 @@ export function patchSrtCues(raw, patches = []) {
     }
 
     if (chosen) {
-      const { cue, idx } = chosen;
-      cue.text = cue.text.slice(0, idx) + newText + cue.text.slice(idx + oldText.length);
-      cue.charCount = countSubtitleChars(cue.text);
-      cue.isOverLimit = cue.charCount > 20;
+      applyAt(chosen.cue, chosen.idx, chosen.idx + oldText.length, newText);
       appliedCount++;
+      appliedIds.push(patchId);
+      results.push({ id: patchId, status: 'applied' });
+    } else {
+      unmatchedIds.push(patchId);
+      results.push({ id: patchId, status: 'unmatched', reason: 'ambiguous', message: `共有 ${matches.length} 条字幕包含相同文本且无法唯一定位` });
     }
   }
 
@@ -275,13 +365,21 @@ export function patchSrtCues(raw, patches = []) {
     return {
       ok: false,
       appliedCount: 0,
-      message: '未能在字幕台词正文中唯一定位目标文案（序号与时间码已锁定防误改）',
+      appliedIds,
+      unmatchedIds,
+      failedIds,
+      results,
+      message: results[0]?.message || '未能在字幕台词正文中唯一定位目标文案（序号与时间码已锁定防误改）',
     };
   }
 
   return {
     ok: true,
     appliedCount,
+    appliedIds,
+    unmatchedIds,
+    failedIds,
+    results,
     content: serializeSrt(parsed),
     parsed,
   };
