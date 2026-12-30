@@ -46,8 +46,6 @@ const EXT_KIND = {
   '.jsx': 'code',
   '.json': 'code',
   '.jsonc': 'code',
-  '.html': 'html',
-  '.htm': 'html',
   '.srt': 'srt',
   '.css': 'code',
   '.scss': 'code',
@@ -97,8 +95,6 @@ const MIME_BY_EXT = {
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
   '.srt': 'application/x-subrip; charset=utf-8',
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -520,7 +516,7 @@ export function scanTree(workingDir, { maxDepth = 4, maxEntries = 600, showHidde
   };
 }
 
-const DOC_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.html', '.htm', '.pdf']);
+const DOC_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.pdf']);
 const REPO_DOC_NAME_RE =
   /^(?:(?:readme(?:\.[a-z-]+)?|agents|claude|soul|identity|user|memory|tools|heartbeat|boot|bootstrap|skill|changelog|license|third_party_notices|contributing|security|code_of_conduct|testing|glossary|locale_notes|mobile-parity-checklist)\.md|(?:license|notice|authors|contributors|requirements|constraints|cmakelists|robots)\.txt)$/i;
 
@@ -530,7 +526,6 @@ export function classifyDocKind(ext = '') {
   if (lower === '.md' || lower === '.markdown') return 'markdown';
   if (lower === '.txt') return 'text';
   if (lower === '.srt') return 'srt';
-  if (lower === '.html' || lower === '.htm') return 'html';
   if (lower === '.pdf') return 'pdf';
   return 'text';
 }
@@ -615,7 +610,7 @@ export function listDocuments(workingDir, { maxDepth = 4, limit = 120 } = {}) {
         if (!st.isFile()) continue;
         const relPath = path.relative(realRoot, abs).replace(/\\/g, '/');
         const isRepoDoc =
-          (f.kind === 'markdown' || f.kind === 'text' || f.kind === 'html') &&
+          (f.kind === 'markdown' || f.kind === 'text') &&
           (nextInNestedRepo || f.isRepoName);
         docs.push({
           name: f.name,

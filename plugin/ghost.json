@@ -4,12 +4,12 @@
   "id": "sidecar-studio",
   "name": "协同编辑台",
   "mainView": { "title": "中书省", "icon": "chart-column", "navIcon": "assets/nav.svg", "html": "ui/chancery.html" },
-  "description": "左侧「中书省」直达全局工作流。全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
-  "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
-  "version": "3.17.5",
+  "description": "左侧「中书省」直达全局工作流。全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、PDF 多格式文档编辑及可控 AI 局部改稿。",
+  "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
+  "version": "3.18.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "相较已上架的 3.11.0，本次更新带来全局工作流主视图与多项可靠性升级：\n1. 新增左侧一级主视图「中书省」与右侧「全局」双端同步工作流画布，支持默认展开居中适配、手动折叠记忆、解锁拖拽排序与单行子层收折胶囊，活跃伙伴优先置顶展示。\n2. 新增「对话合流」队列抽屉、节点实时动作与一句话阶段摘要，优化基于真实派单关系的轮次统计，并对动态摘要中的多行凭据自动脱敏。\n3. 新增任务控制权限（control）：收起已完工主对话或独立工单时，先逐层核验安全条件与待处理状态，确认无误后联动收件箱同步标完成或归档（更新时需在 Cindy 权限提示中确认新增的 control 权限）。\n4. 改为分页拉全活跃会话并按需补齐缺失子会话状态，修复历史归档会话过多时活跃协同队员漏显示的问题，同时精准过滤空闲伙伴、定时任务与已归档历史项。\n5. 收起归档时的并发变更检测精准收口到当前目标及关联子任务，统一会话与任务时间戳口径，修复后台存在其他无关运行会话、伙伴心跳或标题栏刷新时误报「任务状态刚有变化」无法归档的问题。\n6. 适配 Cindy 原生壁纸与透明底契约：「中书省」与右侧边栏协同编辑台同步采用透明原生底色与无点阵清爽画布，移除顶栏与画布实底及点阵网格，开启壁纸时直接透出原生壁纸、关闭壁纸时自然贴合浅/深主题底色，同时优化顶栏胶囊、卡片、文档纸面、侧栏工具条、连线与浮层在壁纸上的清晰对比度，并修复右侧边栏中窄屏（540px–720px）下文档预览挤出右侧工具栏导致裁切的问题。",
+  "releaseNotes": "v3.18.0 更新说明：\n1. 移除 HTML（.html/.htm）文档预览与编辑功能，避免工程目录内的网页源码文件干扰「文档」列表与沙箱预览裂图；网页预览请直接使用 Cindy 原生 HTML 预览能力，协同编辑台文档能力聚焦 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT 字幕（.srt）与 PDF（.pdf）。\n2. 延续 v3.17.x 全局「中书省」与右侧「全局」双端同步工作流画布、透明原生壁纸适配、中窄屏右侧边栏防裁切布局，以及多智能体任务归档与并发变更精准校验。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -47,7 +47,7 @@
   "tools": [
     {
       "name": "open_studio",
-      "description": "打开右侧边栏协同编辑台，可选直接定位并打开当前工作区内的 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）、HTML（.html/.htm）或 PDF（.pdf）文档；传入 path 时同时返回该文件当前的 version 与 hash（SHA-256），供后续 patch_document 做版本防冲突校验。",
+      "description": "打开右侧边栏协同编辑台，可选直接定位并打开当前工作区内的 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）或 PDF（.pdf）文档；传入 path 时同时返回该文件当前的 version 与 hash（SHA-256），供后续 patch_document 做版本防冲突校验。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -80,13 +80,13 @@
     },
     {
       "name": "studio_write",
-      "description": "App-only write gateway for saving Word (.docx), Markdown (.md), TXT, SRT, and HTML documents.",
+      "description": "App-only write gateway for saving Word (.docx), Markdown (.md), TXT, and SRT documents.",
       "parameters": {
         "type": "object",
         "properties": {
           "op": {
             "type": "string",
-            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "patchHtml", "patchSrt", "undoText", "saveSessionState", "pickFolder", "removeFolder", "registerExternal", "importFile"]
+            "enum": ["saveText", "saveDocx", "patchDocx", "undoDocx", "patchText", "patchSrt", "undoText", "saveSessionState", "pickFolder", "removeFolder", "registerExternal", "importFile"]
           },
           "payload": {
             "type": "object"
@@ -127,13 +127,13 @@
     },
     {
       "name": "patch_document",
-      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT (.txt), SRT (.srt), or HTML (.html/.htm) document without rewriting the whole file. Preserves Word layout, SRT timeline locks, and HTML markup while recording an Undo snapshot. Requires at least one version guard parameter: expectedHash (current file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).",
+      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT (.txt), or SRT (.srt) document without rewriting the whole file. Preserves Word layout and SRT timeline locks while recording an Undo snapshot. Requires at least one version guard parameter: expectedHash (current file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
-            "description": "Relative path of the .docx, .md, .txt, .srt, or .html document inside the workspace.",
+            "description": "Relative path of the .docx, .md, .txt, or .srt document inside the workspace.",
             "maxLength": 1024
           },
           "expectedVersion": {

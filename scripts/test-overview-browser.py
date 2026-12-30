@@ -650,7 +650,25 @@ def worker_names(browser,width,theme):
     page.close()
 
 def doc_layout_guard(browser):
-    chancery_html = (ui / 'chancery.html').read_text()
+    sample_md = """# 城市记忆 · 终审改稿清单
+
+这是一份用于验证右侧边栏中窄屏（580px / 640px）与宽屏（760px）文档排版的 Markdown 样稿，包含长段落、表格与代码块，确保窄屏上下堆叠、宽屏双栏并排且工具栏零裁切。
+
+## 一、核心修订要点
+
+- 统一全片人名、地名与时间轴口径，保持口播与字幕逐句一致。
+- 保留原文档结构与标题层级，仅对划词片段执行可控局部改写。
+
+| 场次 | 审校重点 | 当前状态 | 备注说明 |
+| :--- | :--- | :--- | :--- |
+| 第一场 | 开场旁白与画面节拍对齐 | 已定稿 | 语速 240 字/分 |
+| 第二场 | 采访人字幕断句与标点规范 | 校对中 | 单条不超 20 字 |
+
+```text
+00:00:01,000 --> 00:00:04,200
+清晨五点的老城墙下，第一缕光刚刚越过檐角。
+```
+"""
     for width, theme in [(580, 'light'), (640, 'dark'), (760, 'light'), (760, 'dark')]:
         page = browser.new_page(viewport={'width': width, 'height': 810}, color_scheme=theme, device_scale_factor=1.5)
         errors = []
@@ -660,16 +678,16 @@ def doc_layout_guard(browser):
         page.set_content('<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe src="https://studio.test/studio.html"></iframe>')
         f = page.frames[1]
         f.wait_for_function('!!window.__SIDECAR_STUDIO_TEST__')
-        f.evaluate('([name, content]) => window.__SIDECAR_STUDIO_TEST__.injectDemoDoc(name, content, "html")', ['chancery.html', chancery_html])
+        f.evaluate('([name, content]) => window.__SIDECAR_STUDIO_TEST__.injectDemoDoc(name, content, "markdown")', ['review-notes.md', sample_md])
         f.locator('#right-rail').wait_for(state='visible')
-        f.locator('.paper.html-paper .html-preview-shell').wait_for(state='visible')
+        f.locator('.paper .md-article').wait_for(state='visible')
         metrics = f.evaluate("""()=>{
           const vw = window.innerWidth;
           const cs = el => getComputedStyle(el);
           const stage = document.querySelector('#doc-stage-container');
           const scroll = document.querySelector('#doc-scroll');
-          const paper = document.querySelector('.paper.html-paper');
-          const shell = document.querySelector('.html-preview-shell');
+          const paper = document.querySelector('.paper');
+          const article = document.querySelector('.paper .md-article');
           const rail = document.querySelector('#right-rail');
           const rect = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width }; };
           const railRect = rect(rail);
@@ -686,7 +704,7 @@ def doc_layout_guard(browser):
             railClientWidth: rail.clientWidth,
             scrollRect: rect(scroll),
             paperRect: rect(paper),
-            shellRect: rect(shell),
+            articleRect: rect(article),
             railBtns,
             topBtns,
           };
@@ -700,7 +718,7 @@ def doc_layout_guard(browser):
         assert metrics['railRect']['left'] >= -0.5 and metrics['railRect']['right'] <= width + 0.5, (width, theme, metrics['railRect'])
         assert metrics['railScrollWidth'] <= metrics['railClientWidth'] + 1, (width, theme, metrics['railScrollWidth'], metrics['railClientWidth'])
         assert metrics['paperRect']['right'] <= width + 0.5, (width, theme, metrics['paperRect'])
-        assert metrics['shellRect']['right'] <= width + 0.5, (width, theme, metrics['shellRect'])
+        assert metrics['articleRect']['right'] <= width + 0.5, (width, theme, metrics['articleRect'])
         if expected_dir == 'row':
             assert metrics['scrollRect']['right'] <= metrics['railRect']['left'] + 1, (width, theme, metrics['scrollRect'], metrics['railRect'])
         assert len(metrics['railBtns']) >= 4, (width, theme, metrics['railBtns'])
@@ -709,7 +727,7 @@ def doc_layout_guard(browser):
         for btn in metrics['topBtns']:
             assert btn['right'] <= width + 0.5, (width, theme, btn)
         page.close()
-    print('Doc HTML preview mid-width & side-by-side layout guard PASS (580/640/760 light+dark)')
+    print('Doc Markdown mid-width & side-by-side layout guard PASS (580/640/760 light+dark)')
 
 if __name__ == '__main__':
     with sync_playwright() as pw:

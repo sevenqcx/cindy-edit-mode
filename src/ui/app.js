@@ -19,12 +19,11 @@ import {
   computeTextStats,
   extractSrtPlainText,
   mountPdfReviewView,
-  renderHtmlSandboxedPreview,
   renderSrtStructuredView,
   renderTxtReadView,
 } from './richFormatViews.js';
 
-const app = new App({ name: '协同编辑台', version: '3.17.5' }, {}, { autoResize: false });
+const app = new App({ name: '协同编辑台', version: '3.18.0' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -127,7 +126,7 @@ const pdfSelCancel = document.querySelector('#pdf-sel-cancel');
 const toastEl = document.querySelector('#toast');
 
 const QUICK_CHIPS = ['改得更精炼', '语气更正式', '表达更自然', '扩写补充细节', '修正错别字'];
-const EDITABLE_TEXT_KINDS = new Set(['markdown', 'text', 'srt', 'html']);
+const EDITABLE_TEXT_KINDS = new Set(['markdown', 'text', 'srt']);
 const WPM_PRESETS = [240, 280, 220];
 
 const DOC_KIND_META = {
@@ -135,13 +134,12 @@ const DOC_KIND_META = {
   markdown: { label: 'MD', groupLabel: 'Markdown 文稿', badge: 'MD', badgeClass: 'md' },
   text: { label: 'TXT', groupLabel: '纯文本 / 剧本稿', badge: 'TXT', badgeClass: 'txt' },
   srt: { label: 'SRT', groupLabel: 'SRT 字幕文件', badge: 'SRT', badgeClass: 'srt' },
-  html: { label: 'HTML', groupLabel: 'HTML 单页报告', badge: 'HTML', badgeClass: 'html' },
   pdf: { label: 'PDF', groupLabel: 'PDF 文档（只读）', badge: 'PDF', badgeClass: 'pdf' },
   xlsx: { label: 'Excel', groupLabel: 'Excel 表格', badge: 'XLSX', badgeClass: 'md' },
   pptx: { label: 'PPT', groupLabel: 'PPT 演示文稿', badge: 'PPTX', badgeClass: 'md' },
 };
 
-const DOC_KIND_ORDER = ['docx', 'markdown', 'text', 'srt', 'html', 'pdf', 'xlsx', 'pptx'];
+const DOC_KIND_ORDER = ['docx', 'markdown', 'text', 'srt', 'pdf', 'xlsx', 'pptx'];
 
 function getKindMeta(kind) {
   return DOC_KIND_META[kind] || {
@@ -1232,7 +1230,6 @@ function updateTopActions() {
       markdown: '保存 MD',
       text: '保存 TXT',
       srt: '保存 SRT',
-      html: '保存 HTML',
     };
     btnSave.hidden = !dirty;
     btnSave.textContent = saveLabels[state.activeDoc.kind] || '保存';
@@ -1428,17 +1425,6 @@ function syncModeRail() {
     optModeHint.textContent = state.mdSub !== 'source'
       ? '序号与时间码已锁定防误改，只改台词正文并保留原换行'
       : '应急源码模式：可手动调整时间码与原始结构';
-  } else if (kind === 'html') {
-    if (railModeLabel) railModeLabel.textContent = '网页视图';
-    optWord.textContent = '页面预览';
-    optMd.textContent = '源码直编';
-    optWord.disabled = false;
-    optWord.classList.toggle('active', state.mdSub !== 'source');
-    optMd.classList.toggle('active', state.mdSub === 'source');
-    mdSubmode.hidden = true;
-    optModeHint.textContent = state.mdSub !== 'source'
-      ? '沙箱隔离预览，划词改字只替换源码中可见文本节点'
-      : '直接编辑 HTML 源码，实时双向同步并保留撤销';
   }
 
   syncEngineRail();
@@ -3127,35 +3113,6 @@ function renderSrtPaperMode() {
   renderStashMarksInDoc();
 }
 
-function renderHtmlPreviewMode() {
-  if (state.mdSub === 'source') {
-    renderRawSourceMode('HTML 源码直编', '直接编辑 HTML 原文 · 支持划词改写与一键撤销');
-    return;
-  }
-  const paper = document.createElement('article');
-  paper.className = 'paper';
-  activeViewerHandle = renderHtmlSandboxedPreview({
-    content: state.mdDraft,
-    paper,
-    readOnly: isActiveDocReadOnly(),
-    onSelectText: (sel) => {
-      if (isActiveDocReadOnly()) return;
-      showSelectionPopover(sel.cx, sel.topY, sel.bottomY, {
-        text: sel.text,
-        location: sel.location,
-        context: sel.context,
-        target: sel.target,
-        charOffset: -1,
-      });
-    },
-    onClearSelection: () => {
-      hidePopover();
-    },
-  });
-  docStage.replaceChildren(paper);
-  injectSafetyBannersIntoStage();
-}
-
 function renderPdfReviewMode() {
   const file = state.activeDoc;
   activeViewerHandle = mountPdfReviewView({
@@ -3191,7 +3148,7 @@ function renderActiveDocument() {
   syncTriggerHeader();
   syncModeRail();
   const kind = state.activeDoc.kind;
-  docStage.classList.toggle('wide-stage', kind === 'html' || kind === 'pdf');
+  docStage.classList.toggle('wide-stage', kind === 'pdf');
 
   if (state.viewMode === 'word' && kind === 'docx') {
     renderWordMode();
@@ -3199,8 +3156,6 @@ function renderActiveDocument() {
     renderTxtPaperMode();
   } else if (kind === 'srt') {
     renderSrtPaperMode();
-  } else if (kind === 'html') {
-    renderHtmlPreviewMode();
   } else if (kind === 'pdf') {
     renderPdfReviewMode();
   } else {
@@ -3814,89 +3769,6 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       return { ok: true, ...summary, reasonMap };
     }
 
-    if (targetKind === 'html' && state.mdSub !== 'source') {
-      let curVersion = state.activeDoc.version || baseVersion;
-      let curHash = state.activeDoc.hash || baseHash;
-      let curReadToken = state.activeDoc.readToken ?? baseReadToken;
-
-      const patches = [];
-      for (const ed of edits) {
-        const entry = byId.get(ed.id);
-        if (!entry) continue;
-        patches.push({
-          id: entry.id,
-          oldText: entry.text,
-          newText: ed.replacement,
-          context: entry.context || '',
-          contextBefore: entry.target?.contextBefore || '',
-          contextAfter: entry.target?.contextAfter || '',
-          ...(Number.isInteger(entry.target?.occurrenceIndex) ? { occurrenceIndex: entry.target.occurrenceIndex } : {}),
-        });
-      }
-      const baseHtmlSnapshot = state.mdDraft;
-      const pre = await flushDirtyTextBeforePatch({ version: curVersion, hash: curHash, readToken: curReadToken }, state.mdDraft);
-      if (pre.abort) return pre.abort;
-      const patchRes = await callStudio('studio_write', 'patchHtml', {
-        workingDir: targetDir,
-        path: targetPath,
-        patches,
-        baseContent: baseHtmlSnapshot,
-        ...verFields(pre.ver),
-      });
-      if (isStale()) return emptyRes;
-
-      if (patchRes?.conflict) {
-        const proposedAppliedIds = Array.isArray(patchRes.proposedAppliedIds) ? patchRes.proposedAppliedIds.map(String) : [];
-        const writableHtml = Boolean(
-          patchRes.proposedWritable !== false &&
-          typeof patchRes.proposedContent === 'string' &&
-          patchRes.proposedContent.length > 0 &&
-          proposedAppliedIds.length > 0
-        );
-        const summary = typeof patchRes.proposedSummary === 'string' && patchRes.proposedSummary
-          ? patchRes.proposedSummary
-          : buildPatchFallbackDiffPreview(patches);
-        return handleWriteConflict(
-          patchRes,
-          writableHtml ? patchRes.proposedContent : null,
-          writableHtml
-            ? makeTextConflictRetry(patchRes.proposedContent, '已按确认版本覆盖写入 HTML 建议稿', '应用 HTML 修改失败', proposedAppliedIds)
-            : null,
-          writableHtml ? proposedAppliedIds : [],
-          { proposedWritable: writableHtml, proposedSummary: summary }
-        );
-      }
-
-      const summary = collectPatchResults(patchRes);
-      if (!patchRes?.ok || !patchRes.appliedCount) {
-        toast(patchRes?.message || '未能唯一定位 HTML 文本节点，已保留待改项', 4600);
-        return { ok: false, ...summary, reasonMap };
-      }
-
-      state.pendingConflict = null;
-      pushMdUndoEntry(state.mdDraft, patchRes.version, patchRes.hash);
-      if (typeof patchRes.content === 'string') {
-        state.mdDraft = patchRes.content;
-        state.activeDoc.content = patchRes.content;
-      }
-      state.mdDirty = false;
-      state.canUndoDisk = Boolean(patchRes.canUndo);
-      applySavedVersionToActiveDoc(patchRes, targetPath);
-      syncListedDocMeta(targetPath, patchRes.mtimeMs, patchRes.bytes);
-      markManualEdited(targetPath);
-      renderActiveDocument();
-      docScroll.scrollTop = savedScroll;
-      schedulePersistSessionState(true);
-      const remainCount = summary.unmatchedIds.length + summary.failedIds.length;
-      toast(
-        remainCount > 0
-          ? `已安全替换 HTML 文案 ${patchRes.appliedCount} 处${modelTag}，另有 ${remainCount} 处已保留`
-          : `已安全替换 HTML 可见文案 ${patchRes.appliedCount} 处${modelTag}，可随时撤销`,
-        3600
-      );
-      return { ok: true, ...summary, reasonMap };
-    }
-
     if (targetKind === 'srt' && state.mdSub !== 'source') {
       let curVersion = state.activeDoc.version || baseVersion;
       let curHash = state.activeDoc.hash || baseHash;
@@ -4354,7 +4226,7 @@ function resolveStashContainer(item) {
 function renderStashMarksInDoc() {
   clearStashMarks();
   if (!docStage || !state.stash.length || !state.activeDoc) return;
-  if (state.activeDoc.kind === 'pdf' || state.activeDoc.kind === 'html') return;
+  if (state.activeDoc.kind === 'pdf') return;
   if (state.mdSub === 'source') return;
 
   state.stash.forEach((item, idx) => {
@@ -4492,9 +4364,7 @@ function buildBatchPrompt() {
     ? '（请保留原 Word 排版，仅局部修改指定内容）'
     : kind === 'srt'
       ? '（请严守原 SRT 序号、时间码和换行格式，仅修改台词正文）'
-      : kind === 'html'
-        ? '（请保留 HTML 样式、脚本与标签结构，仅替换对应可见文本节点）'
-        : '（请仅局部修改指定内容，不要重写全文）';
+      : '（请仅局部修改指定内容，不要重写全文）';
   const lines = [`请帮我局部修改文档 \`${docPath}\` 中的以下 ${state.stash.length} 处内容${modeHint}：\n`];
   state.stash.forEach((item, idx) => {
     lines.push(`${idx + 1}. 【${item.location || `第 ${idx + 1} 处`}】`);
@@ -4895,7 +4765,7 @@ document.addEventListener('mouseup', (e) => {
   if (selPopover.contains(e.target) || docPopover.contains(e.target) || pdfSelPopover?.contains(e.target)) return;
   if (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   if (e.target.isContentEditable || e.target.closest?.('.word-block.editing, .md-editable-block.editing, .txt-block.editing, .srt-cue.editing')) return;
-  if (e.target.closest?.('.pdf-viewer-root, .html-preview-shell')) return;
+  if (e.target.closest?.('.pdf-viewer-root')) return;
   if (e.detail >= 2 && e.target.closest?.('.word-block, .md-editable-block, .txt-block, .srt-cue-text')) return;
   if (isActiveDocReadOnly()) {
     hidePopover();
@@ -5015,7 +4885,7 @@ document.addEventListener('mousedown', (e) => {
 // Mode & Engine switchers
 optWord.onclick = () => {
   const kind = state.activeDoc?.kind;
-  if (kind === 'text' || kind === 'srt' || kind === 'html') {
+  if (kind === 'text' || kind === 'srt') {
     state.mdSub = 'read';
     renderActiveDocument();
     schedulePersistSessionState(true);
@@ -5031,7 +4901,7 @@ optWord.onclick = () => {
 };
 optMd.onclick = () => {
   const kind = state.activeDoc?.kind;
-  if (kind === 'text' || kind === 'srt' || kind === 'html') {
+  if (kind === 'text' || kind === 'srt') {
     state.mdSub = 'source';
     renderActiveDocument();
     schedulePersistSessionState(true);
@@ -5346,7 +5216,7 @@ async function saveCurrent(opts = {}) {
       updateTopActions();
       saveSessionViewCache();
       schedulePersistSessionState(true);
-      const kindNames = { markdown: 'MD', text: 'TXT', srt: 'SRT 字幕', html: 'HTML' };
+      const kindNames = { markdown: 'MD', text: 'TXT', srt: 'SRT 字幕' };
       const kn = kindNames[state.activeDoc.kind] || '文档';
       toast(auto ? `已自动同步到本地 ${kn}` : `${kn}已保存`, 1700);
       return true;
@@ -5839,7 +5709,7 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
     } else if (file.kind === 'pdf') {
       state.mdDraft = '';
       state.viewMode = 'pdf';
-    } else if (file.kind === 'text' || file.kind === 'srt' || file.kind === 'html') {
+    } else if (file.kind === 'text' || file.kind === 'srt') {
       state.mdDraft = file.content || '';
       state.viewMode = file.kind === 'text' ? 'txt' : file.kind;
     } else {
@@ -6091,9 +5961,9 @@ window.addEventListener('drop', async (e) => {
   }
 
   // 2. Sandbox iframe fallback: import dropped document bytes into active folder (or workspace)
-  const supported = droppedFiles.filter((f) => /\.(docx|md|markdown|txt|srt|html|htm|pdf)$/i.test(f.name || ''));
+  const supported = droppedFiles.filter((f) => /\.(docx|md|markdown|txt|srt|pdf)$/i.test(f.name || ''));
   if (supported.length === 0) {
-    toast('请拖入 Word、Markdown、TXT、SRT、HTML 或 PDF 文档');
+    toast('请拖入 Word、Markdown、TXT、SRT 或 PDF 文档');
     return;
   }
 
@@ -6682,7 +6552,8 @@ async function boot() {
       if (flowController) flowController.injectSnapshotForTest(snap, opts);
     },
     injectDemoDoc: (title, content, kind = 'markdown') => {
-      const ext = kind === 'html' ? '.html' : '.md';
+      const extByKind = { markdown: '.md', text: '.txt', srt: '.srt' };
+      const ext = extByKind[kind] || '.md';
       const fileName = title.endsWith(ext) ? title : `${title}${ext}`;
       state.activeDoc = {
         path: fileName,
@@ -6694,7 +6565,7 @@ async function boot() {
       };
       state.docs = [{ ...state.activeDoc, folder: '' }];
       updateDocTabCountBadge();
-      state.viewMode = kind === 'html' ? 'word' : 'md';
+      state.viewMode = kind === 'text' ? 'txt' : (kind === 'srt' ? 'srt' : 'md');
       state.mdSub = 'read';
       state.mdDraft = content;
       setStudioTab('doc');

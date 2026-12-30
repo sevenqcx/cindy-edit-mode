@@ -4,7 +4,7 @@ import { toolPhrase } from './feedText.js';
 // Strictly removes tool/function names, JSON blobs, UUIDs, CLI commands, and model codes
 // from primary workflow cards and drawer summaries.
 
-export const DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
+export const DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|pdf)$/i;
 
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey|queue_id|queued_message_id|workflow_id|task_id)\s*[:：=]?\s*[a-zA-Z0-9_-]{4,}/gi;
@@ -492,10 +492,10 @@ export function extractDocPathsFromText(text, workingDir = '') {
   const seen = new Set();
 
   const patterns = [
-    /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))>/gi,
-    /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))\)/gi,
-    /["'`]((?:\/Users\/|\/Volumes\/|\/home\/|~\/|[A-Za-z0-9_\u4e00-\u9fff./-]+)[^"'`\r\n]{1,320}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))["'`]/gi,
-    /((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？)\]}）】》]{2,320}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))/gi,
+    /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,360}\.(?:docx|md|markdown|txt|srt|pdf))>/gi,
+    /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,360}\.(?:docx|md|markdown|txt|srt|pdf))\)/gi,
+    /["'`]((?:\/Users\/|\/Volumes\/|\/home\/|~\/|[A-Za-z0-9_\u4e00-\u9fff./-]+)[^"'`\r\n]{1,320}\.(?:docx|md|markdown|txt|srt|pdf))["'`]/gi,
+    /((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？)\]}）】》]{2,320}\.(?:docx|md|markdown|txt|srt|pdf))/gi,
   ];
 
   const pushPath = (raw) => {

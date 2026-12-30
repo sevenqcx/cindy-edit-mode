@@ -1,11 +1,11 @@
 {
   "name": "协同编辑台",
   "mainView": { "title": "中书省" },
-  "description": "左侧「中书省」直达全局工作流。全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
-  "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
+  "description": "左侧「中书省」直达全局工作流。全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、PDF 多格式文档编辑及可控 AI 局部改稿。",
+  "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
   "tools": {
     "open_studio": {
-      "description": "打开右侧边栏协同编辑台，可选直接定位并切入文档页签打开当前工作区内的 Word、Markdown、TXT、SRT、HTML 或 PDF 文档；传入 path 时同时返回文件当前的 version 与 hash（SHA-256），供 patch_document 版本校验使用。",
+      "description": "打开右侧边栏协同编辑台，可选直接定位并切入文档页签打开当前工作区内的 Word、Markdown、TXT、SRT 或 PDF 文档；传入 path 时同时返回文件当前的 version 与 hash（SHA-256），供 patch_document 版本校验使用。",
       "parameters": {
         "/properties/path": {
           "description": "可选：工作区内要直接打开的相对文件路径（同时返回当前 version 与 hash）。"
@@ -13,10 +13,10 @@
       }
     },
     "patch_document": {
-      "description": "在不重写全文的前提下，精准局部替换工作区内 Word（.docx）、Markdown（.md）、TXT、SRT（锁时间轴）或 HTML（仅可见文本）中的指定片段，保留原有排版并记录撤销快照。调用时必须至少提供 expectedHash（目标文件当前 SHA-256）或 expectedVersion（由 open_studio({ path }) 返回）之一以防静默覆盖。",
+      "description": "在不重写全文的前提下，精准局部替换工作区内 Word（.docx）、Markdown（.md）、TXT 或 SRT（锁时间轴）中的指定片段，保留原有排版并记录撤销快照。调用时必须至少提供 expectedHash（目标文件当前 SHA-256）或 expectedVersion（由 open_studio({ path }) 返回）之一以防静默覆盖。",
       "parameters": {
         "/properties/path": {
-          "description": "工作区内目标 .docx / .md / .txt / .srt / .html 文档的相对路径。"
+          "description": "工作区内目标 .docx / .md / .txt / .srt 文档的相对路径。"
         },
         "/properties/expectedVersion": {
           "description": "未传 expectedHash 时必填：由 open_studio({ path }) 返回的文件版本令牌，用于防并发覆盖校验。"

@@ -17,7 +17,6 @@ import {
   isArchiveFolderPath,
 } from '../src/worker/docFingerprint.js';
 import { readDocx, readDocxMediaChunk } from '../src/worker/docxHandler.js';
-import { extractHtmlVisibleText, patchHtmlVisibleText } from '../src/worker/htmlPatcher.js';
 import { discoverExternalCandidates, listDocumentsMulti } from '../src/worker/pathGuard.js';
 import {
   extractSrtPlainText,
@@ -467,60 +466,31 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   assert.equal(extractSrtPlainText(patched.content), '第一句原台词\n第二句新台词');
 }
 
-// 11. HTML visible text node patcher: skips <style>/<script>/comments/attributes, disambiguates by context, rejects ambiguity
+// 11. v3.18.0 negative guard: HTML/HTM files are excluded from discovery & external candidate tracking
 {
-  const sampleHtml = `<!doctype html>
-<html>
-<head>
-  <title>核心提案</title>
-  <style>.hero::after { content: "核心提案"; color: #333; }</style>
-</head>
-<body>
-  <!-- 核心提案 注释不可改 -->
-  <section data-label="核心提案" title="核心提案">
-    <h1>第一章节：核心提案</h1>
-    <p>这是开篇导语中的核心提案，用于说明整体方向。</p>
-    <p>这是结尾总结中的核心提案，用于收束全文观点。</p>
-    <p>跨标签测试：<strong>关键</strong>指标提升</p>
-  </section>
-  <script>const label = "核心提案"; console.log(label);</script>
-</body>
-</html>`;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-v318-nohtml-'));
+  const wsDir = path.join(tmpRoot, 'ws');
+  const extDir = path.join(tmpRoot, 'ext');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(extDir, { recursive: true });
+  const wsHtml = path.join(wsDir, 'index.html');
+  const wsHtm = path.join(wsDir, 'legacy.htm');
+  const wsMd = path.join(wsDir, 'notes.md');
+  const extHtml = path.join(extDir, 'deck.html');
+  const extHtm = path.join(extDir, 'slide.htm');
+  fs.writeFileSync(wsHtml, '<!doctype html><body><h1>App</h1></body>', 'utf8');
+  fs.writeFileSync(wsHtm, '<html><body><p>Old</p></body></html>', 'utf8');
+  fs.writeFileSync(wsMd, '# Valid Note\nBody', 'utf8');
+  fs.writeFileSync(extHtml, '<!doctype html><body><p>External</p></body>', 'utf8');
+  fs.writeFileSync(extHtm, '<html><body><p>External HTM</p></body></html>', 'utf8');
 
-  // Ambiguous match without context must fail safely without corrupting file
-  const ambig = patchHtmlVisibleText(sampleHtml, [{ oldText: '核心提案', newText: '升级方案' }]);
-  assert.equal(ambig.ok, false);
-  assert.equal(ambig.reason, 'ambiguous');
-  assert.equal(ambig.matchCount, 3, 'Must only count 3 visible body occurrences (excluding title/style/script/comment/attrs)');
+  const listed = listDocumentsMulti(wsDir, { extraRoots: [extDir], extraFiles: [extHtml, extHtm] });
+  assert.deepEqual(listed.docs.map((d) => d.name), ['notes.md'], 'HTML/HTM files must never be discovered in workspace or external roots/files');
 
-  // Context-disambiguated replacement updates ONLY the targeted visible text node
-  const disamb = patchHtmlVisibleText(sampleHtml, [
-    {
-      oldText: '核心提案',
-      newText: '升级方案 & 路线图',
-      contextBefore: '这是结尾总结中的',
-      contextAfter: '，用于收束全文观点',
-    },
-  ]);
-  assert.equal(disamb.ok, true);
-  assert.equal(disamb.appliedCount, 1);
-  assert.ok(disamb.content.includes('<style>.hero::after { content: "核心提案";'), 'Style content must remain untouched');
-  assert.ok(disamb.content.includes('const label = "核心提案";'), 'Script content must remain untouched');
-  assert.ok(disamb.content.includes('<!-- 核心提案 注释不可改 -->'), 'Comment must remain untouched');
-  assert.ok(disamb.content.includes('data-label="核心提案" title="核心提案"'), 'Tag attributes must remain untouched');
-  assert.ok(disamb.content.includes('这是开篇导语中的核心提案'), 'Non-targeted visible paragraph must remain untouched');
-  assert.ok(disamb.content.includes('这是结尾总结中的升级方案 &amp; 路线图，用于收束全文观点'), 'Target node must update with safe HTML escaping');
-
-  // Cross-tag selection must be rejected safely instead of breaking HTML tags
-  const crossTag = patchHtmlVisibleText(sampleHtml, [{ oldText: '关键指标提升', newText: '核心指标翻倍' }]);
-  assert.equal(crossTag.ok, false);
-  assert.equal(crossTag.reason, 'cross-tag');
-
-  // Visible text extraction excludes script/style noise
-  const vis = extractHtmlVisibleText(sampleHtml);
-  assert.ok(vis.includes('第一章节：核心提案'));
-  assert.ok(!vis.includes('console.log'));
-  assert.ok(!vis.includes('.hero::after'));
+  const disc = discoverExternalCandidates(wsDir, [extHtml, extHtm]);
+  assert.deepEqual(disc.files, [], 'External .html/.htm paths must be ignored by discoverExternalCandidates');
+  assert.deepEqual(disc.dirs, [], 'Parent directories of ignored .html/.htm paths must not be auto-mounted');
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
 
 // 12. Real Worker RPC test: PDF chunked streaming (< 920 KB/frame) from external path + checkFileOpenerTarget
@@ -603,13 +573,36 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
     assert.equal(chkSrt.ext, '.srt');
     assert.equal(chkHtml.ok, false, 'fileOpener must never hijack .html');
     assert.equal(chkPdf.ok, false, 'fileOpener must never hijack .pdf');
+
+    // v3.18.0: Worker must explicitly reject .html across open/stat/save/patch/import/patchHtml with zero disk writes
+    await assert.rejects(
+      rpc('fs/open', { workingDir: wsDir, path: sampleHtmlPath, extraFiles: [sampleHtmlPath] }),
+      /不再支持 HTML 文档/
+    );
+    await assert.rejects(
+      rpc('fs/stat', { workingDir: wsDir, path: sampleHtmlPath, extraFiles: [sampleHtmlPath] }),
+      /不再支持 HTML 文档/
+    );
+    await assert.rejects(
+      rpc('fs/saveText', { workingDir: wsDir, path: sampleHtmlPath, content: '<p>mutated</p>', extraFiles: [sampleHtmlPath] }),
+      /不再支持 HTML 文档/
+    );
+    await assert.rejects(
+      rpc('fs/patchHtml', { workingDir: wsDir, path: sampleHtmlPath, patches: [{ oldText: '提案正文', newText: '改写' }], extraFiles: [sampleHtmlPath] }),
+      /Method not found/
+    );
+    await assert.rejects(
+      rpc('fs/importFile', { workingDir: wsDir, fileName: 'deck.html', base64: Buffer.from('<p>x</p>').toString('base64') }),
+      /不再支持 HTML 文档/
+    );
+    assert.equal(fs.readFileSync(sampleHtmlPath, 'utf8'), '<!doctype html><body><p>提案正文</p></body>', 'HTML file on disk must remain untouched');
   } finally {
     child.kill();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }
 
-// 13. Multi-format discovery, fingerprinting & dynamic archiving across DOCX/MD/TXT/SRT/HTML/PDF
+// 13. Multi-format discovery, fingerprinting & dynamic archiving across DOCX/MD/TXT/SRT/PDF (excluding HTML/HTM)
 {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sidecar-v28-multi-'));
   const wsDir = path.join(tmpRoot, 'ws');
@@ -617,6 +610,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   fs.writeFileSync(path.join(wsDir, '口播脚本.txt'), '大家好，这是示例专题片口播脚本正文内容，用于测试纯文本发现与指纹归档。\n\n第二段继续讲述项目亮点与执行计划。', 'utf8');
   fs.writeFileSync(path.join(wsDir, '口播脚本.srt'), '1\n00:00:01,000 --> 00:00:04,000\n大家好，这是示例专题片口播脚本正文内容\n\n2\n00:00:04,500 --> 00:00:08,000\n第二段继续讲述项目亮点与执行计划。\n', 'utf8');
   fs.writeFileSync(path.join(wsDir, '汇报单页.html'), '<!doctype html><html><head><title>专题片视觉汇报</title></head><body><h1>专题片视觉汇报</h1><p>整体美术方向采用东方云瓷黛青风格。</p></body></html>', 'utf8');
+  fs.writeFileSync(path.join(wsDir, '旧版页面.htm'), '<html><body><p>Old page</p></body></html>', 'utf8');
   fs.writeFileSync(path.join(wsDir, '申报附件.pdf'), '%PDF-1.4\n%stub\n', 'utf8');
   fs.writeFileSync(path.join(wsDir, 'LICENSE.txt'), 'MIT License', 'utf8');
 
@@ -624,22 +618,22 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   const byName = new Map(listed.docs.map((d) => [d.name, d]));
   assert.equal(byName.get('口播脚本.txt')?.kind, 'text');
   assert.equal(byName.get('口播脚本.srt')?.kind, 'srt');
-  assert.equal(byName.get('汇报单页.html')?.kind, 'html');
+  assert.equal(byName.has('汇报单页.html'), false, '.html must not be discovered in document list');
+  assert.equal(byName.has('旧版页面.htm'), false, '.htm must not be discovered in document list');
   assert.equal(byName.get('申报附件.pdf')?.kind, 'pdf');
   assert.equal(byName.get('LICENSE.txt')?.isRepoDoc, true, 'Repo LICENSE.txt must be classified as repo doc');
 
   const enriched = await enrichDocumentsWithFingerprints(listed.workingDir, listed.docs);
-  const htmlDoc = enriched.docs.find((d) => d.name === '汇报单页.html');
-  assert.equal(htmlDoc?.docTitle, '专题片视觉汇报');
+  assert.equal(enriched.docs.some((d) => d.kind === 'html' || /\.html?$/i.test(d.name)), false);
   const org = organizeDocuments(enriched.docs.filter((d) => !d.isRepoDoc), enriched.simEdges, {});
-  assert.ok(org.current.length >= 3, 'Distinct formats should organize cleanly into active families');
+  assert.ok(org.current.length >= 2, 'Distinct formats should organize cleanly into active families');
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
 
 // 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.17.5');
+  assert.equal(manifest.version, '3.18.0');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.id, 'sidecar-studio');
   assert.equal(manifest.command, 'edit');

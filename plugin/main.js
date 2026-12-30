@@ -236,7 +236,7 @@
   }
 
   // src/flow/humanizer.js
-  var DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
+  var DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|pdf)$/i;
   var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
   var SHORT_ID_RE = /\b(?:worker_id|session_id|conversationId|toolUseId|requestKey|queue_id|queued_message_id|workflow_id|task_id)\s*[:：=]?\s*[a-zA-Z0-9_-]{4,}/gi;
   var QUEUE_ID_ZH_RE = /(?:[，,、；;：:\s]*)(?:队列|消息|任务|工单|会话|成员|批处理)\s*ID\s*[:：=]?\s*[a-zA-Z0-9_-]{6,}/gi;
@@ -594,10 +594,10 @@
     const found = [];
     const seen = /* @__PURE__ */ new Set();
     const patterns = [
-      /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))>/gi,
-      /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))\)/gi,
-      /["'`]((?:\/Users\/|\/Volumes\/|\/home\/|~\/|[A-Za-z0-9_\u4e00-\u9fff./-]+)[^"'`\r\n]{1,320}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))["'`]/gi,
-      /((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？)\]}）】》]{2,320}\.(?:docx|md|markdown|txt|srt|html|htm|pdf))/gi
+      /<((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)[^<>\r\n]{3,360}\.(?:docx|md|markdown|txt|srt|pdf))>/gi,
+      /\]\(((?:file:\/\/|\/Users\/|\/Volumes\/|\/home\/|~\/)(?:[^()\r\n]|\([^()\r\n]*\)){3,360}\.(?:docx|md|markdown|txt|srt|pdf))\)/gi,
+      /["'`]((?:\/Users\/|\/Volumes\/|\/home\/|~\/|[A-Za-z0-9_\u4e00-\u9fff./-]+)[^"'`\r\n]{1,320}\.(?:docx|md|markdown|txt|srt|pdf))["'`]/gi,
+      /((?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？)\]}）】》]{2,320}\.(?:docx|md|markdown|txt|srt|pdf))/gi
     ];
     const pushPath = (raw) => {
       let p = String(raw || "").trim().replace(/^file:\/\//i, "").replace(/\\+$/, "");
@@ -8031,7 +8031,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
     }
     return parts.join("\n");
   }
-  var DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)$/i;
+  var DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|pdf|xlsx|pptx|csv)$/i;
   function extractCandidatePathsFromCorpus(corpus) {
     if (!corpus || typeof corpus !== "string") return [];
     const docCandidates = /* @__PURE__ */ new Set();
@@ -8060,7 +8060,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       // 5. Bare file:// URLs
       /file:\/\/[^\s"'<>|`\r\n,;，；。！？]+/gi,
       // 6. Bare paths with spaces ending in a known document extension
-      /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
+      /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
       // 7. Generic bare path fallback (allows CJK parens inside folder/file names)
       /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()\[\]【】]{3,320}/g
     ];
@@ -8086,10 +8086,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
       return str2.length * 2;
     }
   }
-  var ALLOWED_VIEW_MODES = /* @__PURE__ */ new Set(["word", "md", "txt", "srt", "html", "pdf"]);
+  var ALLOWED_VIEW_MODES = /* @__PURE__ */ new Set(["word", "md", "txt", "srt", "pdf"]);
   var ALLOWED_SUB_MODES = /* @__PURE__ */ new Set(["read", "source", "preview"]);
-  var EDITABLE_DOC_EXTS = /* @__PURE__ */ new Set([".docx", ".md", ".txt", ".srt", ".html", ".htm"]);
-  var EDITABLE_TEXT_EXTS = /* @__PURE__ */ new Set([".md", ".txt", ".srt", ".html", ".htm"]);
+  var EDITABLE_DOC_EXTS = /* @__PURE__ */ new Set([".docx", ".md", ".txt", ".srt"]);
+  var EDITABLE_TEXT_EXTS = /* @__PURE__ */ new Set([".md", ".txt", ".srt"]);
+  var UNSUPPORTED_HTML_EXTS = /* @__PURE__ */ new Set([".html", ".htm"]);
+  var UNSUPPORTED_HTML_MSG = "\u534F\u540C\u7F16\u8F91\u53F0\u4E0D\u518D\u652F\u6301 HTML \u6587\u6863\u9884\u89C8\u4E0E\u7F16\u8F91\uFF0C\u8BF7\u4F7F\u7528 Cindy \u539F\u751F HTML \u9884\u89C8\uFF1B\u5F53\u524D\u652F\u6301 Word\uFF08.docx\uFF09\u3001Markdown\uFF08.md\uFF09\u3001TXT\uFF08.txt\uFF09\u3001SRT\uFF08.srt\uFF09\u4E0E PDF\uFF08.pdf\uFF09\u3002";
   function getLowerFileExt(filePath = "") {
     const raw = String(filePath || "").trim().replace(/\\/g, "/");
     const base = raw.slice(raw.lastIndexOf("/") + 1);
@@ -8097,17 +8099,19 @@ ${String(tasks[i] || "")}`.trim() : brief;
     if (dotIdx <= 0) return "";
     return base.slice(dotIdx).toLowerCase();
   }
+  function isUnsupportedHtmlPath(filePath = "") {
+    return UNSUPPORTED_HTML_EXTS.has(getLowerFileExt(filePath));
+  }
   function validateEditablePath(filePath, category = "any") {
     const ext = getLowerFileExt(filePath);
+    if (UNSUPPORTED_HTML_EXTS.has(ext)) {
+      return UNSUPPORTED_HTML_MSG;
+    }
     if (ext === ".pdf") {
       return "PDF \u4E3A\u53EA\u8BFB\u6587\u6863\uFF0C\u7981\u6B62\u76F4\u63A5\u5199\u5165\u4FEE\u6539";
     }
     if (category === "docx") {
       if (ext !== ".docx") return `\u4EC5\u5141\u8BB8\u5411 .docx \u6587\u6863\u6267\u884C Word \u5199\u5165\uFF08\u5F53\u524D\u4E3A ${ext || "\u65E0\u6269\u5C55\u540D"}\uFF09`;
-      return null;
-    }
-    if (category === "html") {
-      if (ext !== ".html" && ext !== ".htm") return `\u4EC5\u5141\u8BB8\u5411 .html/.htm \u6587\u6863\u6267\u884C HTML \u5C40\u6539\uFF08\u5F53\u524D\u4E3A ${ext || "\u65E0\u6269\u5C55\u540D"}\uFF09`;
       return null;
     }
     if (category === "srt") {
@@ -8116,12 +8120,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
     }
     if (category === "text") {
       if (!EDITABLE_TEXT_EXTS.has(ext)) {
-        return `\u4E0D\u652F\u6301\u4EE5\u6587\u672C\u65B9\u5F0F\u5199\u5165 ${ext || "\u65E0\u6269\u5C55\u540D"} \u6587\u4EF6\uFF1B\u4EC5\u5141\u8BB8\u7F16\u8F91 .docx/.md/.txt/.srt/.html/.htm`;
+        return `\u4E0D\u652F\u6301\u4EE5\u6587\u672C\u65B9\u5F0F\u5199\u5165 ${ext || "\u65E0\u6269\u5C55\u540D"} \u6587\u4EF6\uFF1B\u4EC5\u5141\u8BB8\u7F16\u8F91 .docx/.md/.txt/.srt`;
       }
       return null;
     }
     if (!EDITABLE_DOC_EXTS.has(ext)) {
-      return `\u4E0D\u652F\u6301\u5199\u5165 ${ext || "\u65E0\u6269\u5C55\u540D"} \u6587\u4EF6\uFF1B\u4EC5\u5141\u8BB8\u7F16\u8F91 .docx/.md/.txt/.srt/.html/.htm`;
+      return `\u4E0D\u652F\u6301\u5199\u5165 ${ext || "\u65E0\u6269\u5C55\u540D"} \u6587\u4EF6\uFF1B\u4EC5\u5141\u8BB8\u7F16\u8F91 .docx/.md/.txt/.srt`;
     }
     return null;
   }
@@ -8368,6 +8372,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
         if (sessionId) flowEngine.updateForegroundSession(sessionId, workingDir || "");
         const scopeKey = resolveScopeKey(sessionId, workingDir);
         const initialPath = typeof args.path === "string" ? args.path.trim() : null;
+        if (initialPath && isUnsupportedHtmlPath(initialPath)) {
+          await replyErr(callId, UNSUPPORTED_HTML_MSG);
+          return;
+        }
         if (workingDir && initialPath && (initialPath.startsWith("/") || initialPath.startsWith("~/"))) {
           try {
             const disc = await callWorker("fs/discoverExternal", {
@@ -8454,7 +8462,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           return;
         }
         const ext = getLowerFileExt(relPath);
-        const workerMethod = ext === ".docx" ? "fs/patchDocx" : ext === ".html" || ext === ".htm" ? "fs/patchHtml" : ext === ".srt" ? "fs/patchSrt" : "fs/patchText";
+        const workerMethod = ext === ".docx" ? "fs/patchDocx" : ext === ".srt" ? "fs/patchSrt" : "fs/patchText";
         const data = await callWorker(workerMethod, {
           workingDir: ctx.workdir,
           path: relPath,
@@ -8669,6 +8677,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
           return;
         }
         if (op === "open") {
+          if (isUnsupportedHtmlPath(p.path)) {
+            await replyErr(callId, UNSUPPORTED_HTML_MSG);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const sid = p.sessionId || args.session_context?.session_id || "";
           const scopeKey = resolveScopeKey(sid, p.workingDir);
@@ -8687,6 +8699,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
           return;
         }
         if (op === "openLocal") {
+          if (isUnsupportedHtmlPath(p.path)) {
+            await replyErr(callId, UNSUPPORTED_HTML_MSG);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const sid = p.sessionId || args.session_context?.session_id || "";
           const data = await callWorker("fs/openLocal", {
@@ -8703,6 +8719,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
           return;
         }
         if (op === "stat") {
+          if (isUnsupportedHtmlPath(p.path)) {
+            await replyErr(callId, UNSUPPORTED_HTML_MSG);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const sid = p.sessionId || args.session_context?.session_id || "";
           const scopeKey = resolveScopeKey(sid, p.workingDir);
@@ -8915,28 +8935,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
-          return;
-        }
-        if (op === "patchHtml") {
-          const extErr = validateEditablePath(p.path, "html");
-          if (extErr) {
-            await replyErr(callId, extErr);
-            return;
-          }
-          await hydrateSessionStoreFromKv();
-          const data = await callWorker("fs/patchHtml", {
-            workingDir: p.workingDir,
-            path: p.path,
-            patches: p.patches || [],
-            ...typeof p.baseContent === "string" ? { baseContent: p.baseContent } : {},
-            expectedVersion: p.expectedVersion,
-            expectedHash: p.expectedHash,
-            readToken: p.readToken,
-            truncated: p.truncated,
-            readOnly: p.readOnly,
-            ...getAuthPayload(sid, p.workingDir)
-          });
-          await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : data.message || "HTML patch skipped.");
           return;
         }
         if (op === "patchSrt") {

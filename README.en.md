@@ -8,7 +8,7 @@
 
 [![release](https://img.shields.io/github/v/release/sevenqcx/cindy-edit-mode?color=2563eb&label=Release)](https://github.com/sevenqcx/cindy-edit-mode/releases)
 [![Cindy](https://img.shields.io/badge/Cindy-%3E%3D%200.1.168-10b981)](https://github.com/makecindy/cindy)
-[![Formats](https://img.shields.io/badge/Formats-DOCX%20%C2%B7%20MD%20%C2%B7%20TXT%20%C2%B7%20SRT%20%C2%B7%20HTML%20%C2%B7%20PDF-64748b)](#highlights)
+[![Formats](https://img.shields.io/badge/Formats-DOCX%20%C2%B7%20MD%20%C2%B7%20TXT%20%C2%B7%20SRT%20%C2%B7%20PDF-64748b)](#highlights)
 
 [中文说明](README.md) · [Releases](https://github.com/sevenqcx/cindy-edit-mode/releases) · [Issues](https://github.com/sevenqcx/cindy-edit-mode/issues)
 
@@ -32,14 +32,14 @@ Working on complex projects and long drafts with multiple agents usually hits tw
 
 Open **Chancery** in the left navigation to view all active workflows and pending decisions. The right sidebar retains session switching and document editing.
 
-**协同编辑台 v3.17.4** (formerly 「编辑模式」) upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
+**协同编辑台 v3.18.0** (formerly 「编辑模式」) upgrades Cindy's right sidebar into a persistent global **Workflow + Document Studio**:
 - Stay in one panel as you switch tasks or companion chats—the sidebar stays open and follows automatically;
 - Monitor teams, independent tickets, subtasks, and cross-session handoffs on a vertical pipeline canvas with circular corner approval seals, review and answer companion approvals/questions right inside the drawer or live progress modal, or launch members directly from the canvas;
-- Switch to the **Document** tab anytime for frameless Word/Markdown/TXT/SRT/HTML/PDF editing, controlled inline AI rewrites with clear pre-send disclosure, and 2-second bidirectional local sync.
+- Switch to the **Document** tab anytime for frameless Word/Markdown/TXT/SRT/PDF editing & review, controlled inline AI rewrites with clear pre-send disclosure, and 2-second bidirectional local sync.
 
 ---
 
-## Highlights in v3.17.4: Vertical Live Workflow Canvas & In-Place Approval
+## Highlights in v3.18.0: Vertical Live Workflow Canvas & In-Place Approval
 
 Chancery and All open with the entire tree centered and expanded. Manual folds survive updates. Cards show live activity and roots with running or queued tasks show Coordinating. Unlock to reorder roots and lock to keep that order. Active partners appear first in violet when they or their teams are working, queued, awaiting approval or reporting errors. Scheduled tasks and completed orphan tickets stay out of all three views. Roots and sibling branches follow creation order unless you drag roots into a custom order. Expand each summary to review its workers and tickets. Chancery, All and the switcher show inbox and working tasks. Closing a main conversation checks all ordinary child tickets, then submits one children-first batch of at most 50 sessions. Unsafe or ambiguous trees stay untouched. Partial host receipts report the confirmed count. Only temporary hides remain in Completed in global views. Find handled tasks in the sidebar. Both global views share hidden cards and manual order. Dismissing a failed or stopped task can archive it after verifying its parent was removed or archived and no pending work or live children remain. Eligible completed tickets and chats can also be archived or marked handled.
 
@@ -86,12 +86,11 @@ Click the shared chat chip to see the queue in execution order. Double-click a s
 
 | Area | Details |
 | :--- | :--- |
-| **Persistent Studio & `fileOpener`** | Click the top-right titlebar icon or press `Cmd/Ctrl + Alt + Shift + E`; stays open across task/companion switches; registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.html` or `.pdf`. |
+| **Persistent Studio & `fileOpener`** | Click the top-right titlebar icon or press `Cmd/Ctrl + Alt + Shift + E`; stays open across task/companion switches; registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.pdf`. |
 | **Live Workflow Canvas** | Flowing pipes, rework loops, status grouping, always-on `Round N` badges, double-click live progress modal with earlier history, native desktop navigation with archived/worker fallback, accurate parent direction, in-panel team templates, drag-to-reorder lock, and wrapped-up drawer. |
 | **Word (`.docx`)** | Frameless double-click inline editing, plain-text paste cleanup, editable table cells, and XML style/structure preservation. |
 | **Markdown (`.md`)** | Instant Word-to-Markdown preview toggle, highlight-to-polish and raw source editing, plus one-click `.md` export. |
 | **TXT & SRT Subtitles** | Pure-text editing with word count & spoken duration estimate; dedicated SRT cue view with locked indices/timecodes, >20-char gentle alerts, one-click plain dialogue copy, and CRLF/LF preservation. |
-| **HTML Preview & Patch** | Isolated sandboxed preview + raw source toggle; highlight visible copy to safely patch only visible HTML text nodes while protecting `<style>`, `<script>`, and attributes. |
 | **Read-Only PDF Review** | Lazy-loaded PDF viewer, safe chunked streaming, Canvas + selectable transparent TextLayer, quick Ask/Excerpt/Copy actions, and one-click extract to `.md`. |
 | **Controlled AI Edits & Sync** | Quick rewrite chips + auto-growing popover with pre-send disclosure and opt-in chat context toggle (default OFF), batch revision queue, original-path drag binding, 2s bidirectional sync, and byte-level undo snapshots. |
 
@@ -110,7 +109,7 @@ Click the shared chat chip to see the queue in execution order. Double-click a s
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send scope notice and an independent opt-in checkbox right above the submit button; nothing is sent until you explicitly submit.
   - Version 3.12 adds task control (`control`). Hiding a finished independent ticket also marks it complete in the inbox. Pinned, worktree, IM-linked and active automation tasks stay unarchived. Workers with a live lead are hidden on the canvas only. Restore returns the card to the canvas without reopening the task.
-  - Version 3.17.4 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
+  - Version 3.18.0 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file access remains scoped to the active workspace and paths you explicitly authorize.
 
 ---
 

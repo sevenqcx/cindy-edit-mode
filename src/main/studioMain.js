@@ -251,7 +251,7 @@ function extractMessageCorpusText(messages) {
   return parts.join('\n');
 }
 
-const DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)$/i;
+const DOC_EXT_TAIL_RE = /\.(?:docx|md|markdown|txt|srt|pdf|xlsx|pptx|csv)$/i;
 
 function extractCandidatePathsFromCorpus(corpus) {
   if (!corpus || typeof corpus !== 'string') return [];
@@ -285,7 +285,7 @@ function extractCandidatePathsFromCorpus(corpus) {
     // 5. Bare file:// URLs
     /file:\/\/[^\s"'<>|`\r\n,;，；。！？]+/gi,
     // 6. Bare paths with spaces ending in a known document extension
-    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|html|htm|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
+    /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^"'<>|`\r\n,;，；。！？]{2,360}\.(?:docx|md|markdown|txt|srt|pdf|xlsx|pptx|csv)(?=$|[\s"'<>|`\r\n,;，；。！？)\]}）】》])/gi,
     // 7. Generic bare path fallback (allows CJK parens inside folder/file names)
     /(?:\/Users\/|\/Volumes\/|\/home\/|~\/)[^\s"'<>|`\r\n,;，；。！？()\[\]【】]{3,320}/g,
   ];
@@ -315,10 +315,12 @@ function utf8ByteLength(str) {
   }
 }
 
-const ALLOWED_VIEW_MODES = new Set(['word', 'md', 'txt', 'srt', 'html', 'pdf']);
+const ALLOWED_VIEW_MODES = new Set(['word', 'md', 'txt', 'srt', 'pdf']);
 const ALLOWED_SUB_MODES = new Set(['read', 'source', 'preview']);
-const EDITABLE_DOC_EXTS = new Set(['.docx', '.md', '.txt', '.srt', '.html', '.htm']);
-const EDITABLE_TEXT_EXTS = new Set(['.md', '.txt', '.srt', '.html', '.htm']);
+const EDITABLE_DOC_EXTS = new Set(['.docx', '.md', '.txt', '.srt']);
+const EDITABLE_TEXT_EXTS = new Set(['.md', '.txt', '.srt']);
+const UNSUPPORTED_HTML_EXTS = new Set(['.html', '.htm']);
+const UNSUPPORTED_HTML_MSG = '协同编辑台不再支持 HTML 文档预览与编辑，请使用 Cindy 原生 HTML 预览；当前支持 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）与 PDF（.pdf）。';
 
 function getLowerFileExt(filePath = '') {
   const raw = String(filePath || '').trim().replace(/\\/g, '/');
@@ -328,17 +330,20 @@ function getLowerFileExt(filePath = '') {
   return base.slice(dotIdx).toLowerCase();
 }
 
+function isUnsupportedHtmlPath(filePath = '') {
+  return UNSUPPORTED_HTML_EXTS.has(getLowerFileExt(filePath));
+}
+
 function validateEditablePath(filePath, category = 'any') {
   const ext = getLowerFileExt(filePath);
+  if (UNSUPPORTED_HTML_EXTS.has(ext)) {
+    return UNSUPPORTED_HTML_MSG;
+  }
   if (ext === '.pdf') {
     return 'PDF 为只读文档，禁止直接写入修改';
   }
   if (category === 'docx') {
     if (ext !== '.docx') return `仅允许向 .docx 文档执行 Word 写入（当前为 ${ext || '无扩展名'}）`;
-    return null;
-  }
-  if (category === 'html') {
-    if (ext !== '.html' && ext !== '.htm') return `仅允许向 .html/.htm 文档执行 HTML 局改（当前为 ${ext || '无扩展名'}）`;
     return null;
   }
   if (category === 'srt') {
@@ -347,12 +352,12 @@ function validateEditablePath(filePath, category = 'any') {
   }
   if (category === 'text') {
     if (!EDITABLE_TEXT_EXTS.has(ext)) {
-      return `不支持以文本方式写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt/.html/.htm`;
+      return `不支持以文本方式写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt`;
     }
     return null;
   }
   if (!EDITABLE_DOC_EXTS.has(ext)) {
-    return `不支持写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt/.html/.htm`;
+    return `不支持写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt`;
   }
   return null;
 }
@@ -661,6 +666,10 @@ cindy.onHostMessage(async (msg) => {
       if (sessionId) flowEngine.updateForegroundSession(sessionId, workingDir || '');
       const scopeKey = resolveScopeKey(sessionId, workingDir);
       const initialPath = typeof args.path === 'string' ? args.path.trim() : null;
+      if (initialPath && isUnsupportedHtmlPath(initialPath)) {
+        await replyErr(callId, UNSUPPORTED_HTML_MSG);
+        return;
+      }
       if (workingDir && initialPath && (initialPath.startsWith('/') || initialPath.startsWith('~/'))) {
         try {
           const disc = await callWorker('fs/discoverExternal', {
@@ -752,11 +761,9 @@ cindy.onHostMessage(async (msg) => {
       const ext = getLowerFileExt(relPath);
       const workerMethod = ext === '.docx'
         ? 'fs/patchDocx'
-        : (ext === '.html' || ext === '.htm')
-          ? 'fs/patchHtml'
-          : ext === '.srt'
-            ? 'fs/patchSrt'
-            : 'fs/patchText';
+        : ext === '.srt'
+          ? 'fs/patchSrt'
+          : 'fs/patchText';
       const data = await callWorker(workerMethod, {
         workingDir: ctx.workdir,
         path: relPath,
@@ -1000,6 +1007,10 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'open') {
+        if (isUnsupportedHtmlPath(p.path)) {
+          await replyErr(callId, UNSUPPORTED_HTML_MSG);
+          return;
+        }
         await hydrateSessionStoreFromKv();
         const sid = p.sessionId || args.session_context?.session_id || '';
         const scopeKey = resolveScopeKey(sid, p.workingDir);
@@ -1019,6 +1030,10 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'openLocal') {
+        if (isUnsupportedHtmlPath(p.path)) {
+          await replyErr(callId, UNSUPPORTED_HTML_MSG);
+          return;
+        }
         await hydrateSessionStoreFromKv();
         const sid = p.sessionId || args.session_context?.session_id || '';
         const data = await callWorker('fs/openLocal', {
@@ -1036,6 +1051,10 @@ cindy.onHostMessage(async (msg) => {
       }
 
       if (op === 'stat') {
+        if (isUnsupportedHtmlPath(p.path)) {
+          await replyErr(callId, UNSUPPORTED_HTML_MSG);
+          return;
+        }
         await hydrateSessionStoreFromKv();
         const sid = p.sessionId || args.session_context?.session_id || '';
         const scopeKey = resolveScopeKey(sid, p.workingDir);
@@ -1246,26 +1265,6 @@ cindy.onHostMessage(async (msg) => {
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
-        return;
-      }
-
-      if (op === 'patchHtml') {
-        const extErr = validateEditablePath(p.path, 'html');
-        if (extErr) { await replyErr(callId, extErr); return; }
-        await hydrateSessionStoreFromKv();
-        const data = await callWorker('fs/patchHtml', {
-          workingDir: p.workingDir,
-          path: p.path,
-          patches: p.patches || [],
-          ...(typeof p.baseContent === 'string' ? { baseContent: p.baseContent } : {}),
-          expectedVersion: p.expectedVersion,
-          expectedHash: p.expectedHash,
-          readToken: p.readToken,
-          truncated: p.truncated,
-          readOnly: p.readOnly,
-          ...getAuthPayload(sid, p.workingDir),
-        });
-        await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : (data.message || 'HTML patch skipped.'));
         return;
       }
 

@@ -18,7 +18,6 @@ import {
 } from './pathGuard.js';
 import { enrichDocumentsWithFingerprints, getFingerprintCacheStats } from './docFingerprint.js';
 import { readDocx, readDocxMediaChunk, saveDocx, undoDocx, canUndoDocx, patchDocxSubstrings } from './docxHandler.js';
-import { patchHtmlVisibleText } from './htmlPatcher.js';
 import { patchSrtCues } from './srtUtils.js';
 import { readSpreadsheet, saveSpreadsheet } from './xlsxHandler.js';
 import { readPptx, savePptx } from './pptxHandler.js';
@@ -26,11 +25,13 @@ import { readPptx, savePptx } from './pptxHandler.js';
 const MAX_STDOUT_BYTES = 920_000; // Strictly under Cindy's 1MB JSON-RPC stdout line limit
 const DEFAULT_CHUNK_BYTES = 360_000; // ~480KB base64, safely under 920KB JSON envelope
 const MAX_INLINE_TEXT_BYTES = 520_000;
-const SAFE_LOCAL_OPEN_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.html', '.htm', '.pdf', '.xlsx', '.pptx', '.csv']);
+const SAFE_LOCAL_OPEN_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.pdf', '.xlsx', '.pptx', '.csv']);
 const FILE_OPENER_EXTS = new Set(['.docx', '.md', '.txt', '.srt']);
-const IMPORTABLE_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.html', '.htm', '.pdf']);
-const EDITABLE_TEXT_EXTS = new Set(['.md', '.txt', '.srt', '.html', '.htm']);
-const EDITABLE_DOC_EXTS = new Set(['.docx', '.md', '.txt', '.srt', '.html', '.htm']);
+const IMPORTABLE_EXTS = new Set(['.docx', '.md', '.markdown', '.txt', '.srt', '.pdf']);
+const EDITABLE_TEXT_EXTS = new Set(['.md', '.txt', '.srt']);
+const EDITABLE_DOC_EXTS = new Set(['.docx', '.md', '.txt', '.srt']);
+const UNSUPPORTED_HTML_EXTS = new Set(['.html', '.htm']);
+const UNSUPPORTED_HTML_MSG = '协同编辑台不再支持 HTML 文档预览与编辑，请使用 Cindy 原生 HTML 预览；当前支持 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）与 PDF（.pdf）。';
 
 // Per-canonical-path serial write queue (P1-5)
 const pathWriteQueues = new Map(); // canonicalPath -> Promise
@@ -159,21 +160,25 @@ function verifyFullReadToken(absPath, token, currentDiskHash = null, currentDisk
   return true;
 }
 
+function assertNotHtmlDocExt(absPath) {
+  const ext = path.extname(absPath).toLowerCase();
+  if (UNSUPPORTED_HTML_EXTS.has(ext)) {
+    throw Object.assign(new Error(UNSUPPORTED_HTML_MSG), { code: -32020 });
+  }
+}
+
 // Editable extension whitelist & PDF/binary magic byte guard (P1-6)
 function assertEditableExt(absPath, expectedCategory = 'any') {
   const ext = path.extname(absPath).toLowerCase();
+  if (UNSUPPORTED_HTML_EXTS.has(ext)) {
+    throw Object.assign(new Error(UNSUPPORTED_HTML_MSG), { code: -32020 });
+  }
   if (ext === '.pdf') {
     throw Object.assign(new Error('PDF 为只读文档，禁止直接写入修改'), { code: -32020 });
   }
   if (expectedCategory === 'docx') {
     if (ext !== '.docx') {
       throw Object.assign(new Error(`仅允许向 .docx 文档执行 Word 写入（当前为 ${ext || '无扩展名'}）`), { code: -32020 });
-    }
-    return;
-  }
-  if (expectedCategory === 'html') {
-    if (ext !== '.html' && ext !== '.htm') {
-      throw Object.assign(new Error(`仅允许向 .html/.htm 文档执行 HTML 局改（当前为 ${ext || '无扩展名'}）`), { code: -32020 });
     }
     return;
   }
@@ -186,7 +191,7 @@ function assertEditableExt(absPath, expectedCategory = 'any') {
   if (expectedCategory === 'text') {
     if (!EDITABLE_TEXT_EXTS.has(ext)) {
       throw Object.assign(
-        new Error(`不支持以文本方式写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt/.html/.htm`),
+        new Error(`不支持以文本方式写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt`),
         { code: -32020 }
       );
     }
@@ -194,7 +199,7 @@ function assertEditableExt(absPath, expectedCategory = 'any') {
   }
   if (!EDITABLE_DOC_EXTS.has(ext)) {
     throw Object.assign(
-      new Error(`不支持写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt/.html/.htm`),
+      new Error(`不支持写入 ${ext || '无扩展名'} 文件；仅允许编辑 .docx/.md/.txt/.srt`),
       { code: -32020 }
     );
   }
@@ -347,43 +352,6 @@ function buildConflictDiskSnapshot(absPath, diskVer) {
   return {
     ...(diskContent !== undefined ? { diskContent } : {}),
     ...(diskReadToken ? { diskReadToken } : {}),
-  };
-}
-
-function buildHtmlConflictProposal(baseContent, patches = []) {
-  const list = Array.isArray(patches) ? patches : [];
-  const summary = list
-    .map((p, idx) => `#${idx + 1} 原文：${p?.oldText ?? ''}\n   AI 建议：${p?.newText ?? ''}`)
-    .join('\n\n');
-  if (typeof baseContent === 'string' && baseContent.length > 0 && list.length > 0) {
-    try {
-      const preview = patchHtmlVisibleText(baseContent, list);
-      const proposedAppliedIds = Array.isArray(preview?.appliedIds) ? preview.appliedIds.map(String) : [];
-      const proposedUnmatchedIds = Array.isArray(preview?.unmatchedIds) ? preview.unmatchedIds.map(String) : [];
-      const proposedFailedIds = Array.isArray(preview?.failedIds) ? preview.failedIds.map(String) : [];
-      const writable = Boolean(
-        preview?.ok &&
-        proposedAppliedIds.length > 0 &&
-        typeof preview.content === 'string' &&
-        preview.content.length > 0
-      );
-      return {
-        proposedContent: writable ? preview.content : null,
-        proposedWritable: writable,
-        proposedSummary: summary || preview?.message || '',
-        proposedAppliedIds,
-        proposedUnmatchedIds,
-        proposedFailedIds,
-      };
-    } catch {}
-  }
-  return {
-    proposedContent: null,
-    proposedWritable: false,
-    proposedSummary: summary,
-    proposedAppliedIds: [],
-    proposedUnmatchedIds: list.map((p, idx) => (p?.id !== undefined && p?.id !== null ? String(p.id) : String(idx))),
-    proposedFailedIds: [],
   };
 }
 
@@ -1034,6 +1002,7 @@ async function handleMethod(method, params = {}) {
 
     case 'fs/open': {
       const { absPath, relPath, isExternal } = resolveAllowedPath(workingDir, params.path, authOpts);
+      assertNotHtmlDocExt(absPath);
       const st = fs.statSync(absPath);
       if (!st.isFile()) throw new Error('Target is not a regular file');
       const kind = classifyFile(absPath);
@@ -1052,7 +1021,7 @@ async function handleMethod(method, params = {}) {
         isExternal: Boolean(isExternal),
       };
 
-      if (kind === 'markdown' || kind === 'code' || kind === 'text' || kind === 'srt' || kind === 'html') {
+      if (kind === 'markdown' || kind === 'code' || kind === 'text' || kind === 'srt') {
         const truncated = ver.size > MAX_INLINE_TEXT_BYTES;
         const safety = inspectTextFileSafety(absPath);
         if (truncated || !safety.ok) {
@@ -1186,10 +1155,11 @@ async function handleMethod(method, params = {}) {
 
     case 'fs/stat': {
       const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
+      assertNotHtmlDocExt(absPath);
       const ver = computeFileVersion(absPath);
       const kind = classifyFile(absPath);
       const truncated =
-        (kind === 'markdown' || kind === 'code' || kind === 'text' || kind === 'srt' || kind === 'html') &&
+        (kind === 'markdown' || kind === 'code' || kind === 'text' || kind === 'srt') &&
         ver.size > MAX_INLINE_TEXT_BYTES;
       return {
         path: relPath,
@@ -1297,83 +1267,6 @@ async function handleMethod(method, params = {}) {
           expectedHash: params.expectedHash,
         });
         return { ...res, path: relPath };
-      });
-    }
-
-    case 'fs/patchHtml': {
-      const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
-      assertEditableExt(absPath, 'html');
-      return await withPathLock(absPath, async () => {
-        assertNotBinaryOrPdfFile(absPath);
-        const diskVer = computeFileVersion(absPath);
-        assertNotTruncatedWrite(absPath, params, { diskVer });
-        const conflict = checkTextVersionConflict(absPath, params, diskVer, { requireVersion: true });
-        if (conflict) {
-          const proposal = buildHtmlConflictProposal(params.baseContent, params.patches || []);
-          return {
-            ...conflict,
-            ...proposal,
-            path: relPath,
-            appliedCount: 0,
-            appliedIds: [],
-            unmatchedIds: [],
-            failedIds: [],
-          };
-        }
-        const orig = fs.readFileSync(absPath, 'utf8');
-        const res = patchHtmlVisibleText(orig, params.patches || []);
-        if (!res.ok) {
-          return { ...res, path: relPath };
-        }
-        try {
-          commitTextWithPreRenameCheck(absPath, res.content, diskVer.hash, {
-            existed: true,
-          });
-        } catch (err) {
-          if (err?.code === 'PRE_COMMIT_CONFLICT') {
-            const liveVer = computeFileVersion(absPath);
-            const c = checkTextVersionConflict(absPath, { expectedHash: diskVer.hash }, liveVer);
-            const proposedAppliedIds = Array.isArray(res.appliedIds) ? res.appliedIds.map(String) : [];
-            const proposedUnmatchedIds = Array.isArray(res.unmatchedIds) ? res.unmatchedIds.map(String) : [];
-            const proposedFailedIds = Array.isArray(res.failedIds) ? res.failedIds.map(String) : [];
-            const writable = Boolean(proposedAppliedIds.length > 0 && typeof res.content === 'string' && res.content.length > 0);
-            return {
-              ...(c || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }),
-              proposedContent: writable ? res.content : null,
-              proposedWritable: writable,
-              proposedSummary: '',
-              proposedAppliedIds,
-              proposedUnmatchedIds,
-              proposedFailedIds,
-              path: relPath,
-              appliedCount: 0,
-              appliedIds: [],
-              unmatchedIds: [],
-              failedIds: [],
-            };
-          }
-          throw err;
-        }
-        const nextVer = computeFileVersion(absPath);
-        pushTextSnapshot(absPath, { content: orig, prevHash: diskVer.hash, afterHash: nextVer.hash });
-        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash, nextVer.size) : null;
-        return {
-          ok: true,
-          path: relPath,
-          appliedCount: res.appliedCount,
-          appliedIds: res.appliedIds,
-          unmatchedIds: res.unmatchedIds,
-          failedIds: res.failedIds,
-          results: res.results,
-          content: res.content,
-          bytes: nextVer.size,
-          size: nextVer.size,
-          mtimeMs: nextVer.mtimeMs,
-          hash: nextVer.hash,
-          version: nextVer.version,
-          readToken,
-          canUndo: canUndoText(absPath, nextVer.hash),
-        };
       });
     }
 
@@ -1605,8 +1498,11 @@ async function handleMethod(method, params = {}) {
     case 'fs/importFile': {
       const cleanName = path.basename(String(params.fileName || '')).trim();
       const ext = path.extname(cleanName).toLowerCase();
+      if (UNSUPPORTED_HTML_EXTS.has(ext)) {
+        throw Object.assign(new Error(UNSUPPORTED_HTML_MSG), { code: -32020 });
+      }
       if (!cleanName || !IMPORTABLE_EXTS.has(ext)) {
-        throw new Error('目前支持拉入 Word（.docx）、Markdown（.md）、TXT、SRT、HTML 与 PDF 文档');
+        throw new Error('目前支持拉入 Word（.docx）、Markdown（.md）、TXT、SRT 与 PDF 文档');
       }
       const buf = Buffer.from(String(params.base64 || ''), 'base64');
       if (buf.length > 30 * 1024 * 1024) {
@@ -1655,7 +1551,7 @@ async function handleMethod(method, params = {}) {
         const existed = fs.existsSync(absPath);
         let prevContent = null;
         let prevVer = null;
-        if (existed && ['.md', '.txt', '.srt', '.html', '.htm'].includes(ext)) {
+        if (existed && ['.md', '.txt', '.srt'].includes(ext)) {
           try {
             prevVer = computeFileVersion(absPath);
             if (prevVer.size <= MAX_INLINE_TEXT_BYTES) {
@@ -1687,6 +1583,7 @@ async function handleMethod(method, params = {}) {
 
     case 'fs/openLocal': {
       const { absPath, relPath } = resolveAllowedPath(workingDir, params.path, authOpts);
+      assertNotHtmlDocExt(absPath);
       const st = fs.statSync(absPath);
       if (!st.isFile()) throw new Error('Target is not a regular file');
       const mode = params.mode === 'reveal' ? 'reveal' : 'open';

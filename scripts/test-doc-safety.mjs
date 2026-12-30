@@ -15,7 +15,6 @@ import {
   patchDocxSubstrings,
   undoDocx,
 } from '../src/worker/docxHandler.js';
-import { patchHtmlVisibleText } from '../src/worker/htmlPatcher.js';
 import { patchSrtCues } from '../src/worker/srtUtils.js';
 import {
   enrichDocumentsWithFingerprints,
@@ -349,23 +348,35 @@ try {
   }
 
   // =========================================================================
-  // 5. P1-3: HTML Emoji / surrogate pairs / numeric entities UTF-16 offset mapping
+  // 5. v3.18.0: HTML/HTM files strictly rejected across Worker read/write/patch/import RPCs (zero writes)
   // =========================================================================
   {
-    const emojiHtml = `<!doctype html><html><body><p>&#x1F600;甲乙🚀丙丁&#128293;戊己</p></body></html>`;
-    const res = patchHtmlVisibleText(emojiHtml, [
-      { id: 'e1', oldText: '甲乙', newText: '新甲乙' },
-      { id: 'e2', oldText: '丙丁', newText: '新丙丁' },
-      { id: 'e3', oldText: '戊己', newText: '新戊己' },
-    ]);
-    assert.equal(res.ok, true);
-    assert.deepEqual(res.appliedIds, ['e1', 'e2', 'e3']);
-    assert.equal(
-      res.content,
-      `<!doctype html><html><body><p>&#x1F600;新甲乙🚀新丙丁&#128293;新戊己</p></body></html>`,
-      'Emoji entities & literal surrogate pairs must map by UTF-16 code units without offset corruption or page duplication'
-    );
-    console.log('[PASS] 5. P1-3: HTML Emoji UTF-16 code-unit offset mapping & round-trip check');
+    const htmlFile = path.join(wsDir, 'blocked_page.html');
+    const htmFile = path.join(wsDir, 'blocked_page.htm');
+    const origHtml = '<!doctype html><html><body><p>不可修改正文</p></body></html>';
+    const origHtm = '<html><body><p>旧网页</p></body></html>';
+    fs.writeFileSync(htmlFile, origHtml, 'utf8');
+    fs.writeFileSync(htmFile, origHtm, 'utf8');
+    const shaHtml = sha256File(htmlFile);
+
+    // Discovery excludes both .html and .htm
+    const listed = await worker.rpc('fs/listDocs', { workingDir: wsDir });
+    assert.equal(listed.docs.some((d) => /\.html?$/i.test(d.name)), false, 'fs/listDocs must exclude .html/.htm');
+
+    for (const [method, params] of [
+      ['fs/open', { workingDir: wsDir, path: 'blocked_page.html' }],
+      ['fs/open', { workingDir: wsDir, path: 'blocked_page.htm' }],
+      ['fs/stat', { workingDir: wsDir, path: 'blocked_page.html' }],
+      ['fs/saveText', { workingDir: wsDir, path: 'blocked_page.html', content: '<p>x</p>', expectedHash: shaHtml }],
+      ['fs/patchText', { workingDir: wsDir, path: 'blocked_page.html', patches: [{ oldText: '不可修改正文', newText: '改写' }], expectedHash: shaHtml }],
+      ['fs/patchHtml', { workingDir: wsDir, path: 'blocked_page.html', patches: [{ oldText: '不可修改正文', newText: '改写' }], expectedHash: shaHtml }],
+      ['fs/importFile', { workingDir: wsDir, fileName: 'blocked_page.html', base64: Buffer.from('<p>new</p>').toString('base64') }],
+    ]) {
+      await assert.rejects(worker.rpc(method, params), /不再支持 HTML 文档|Method not found/);
+    }
+    assert.equal(fs.readFileSync(htmlFile, 'utf8'), origHtml, '.html file must remain untouched on disk');
+    assert.equal(fs.readFileSync(htmFile, 'utf8'), origHtm, '.htm file must remain untouched on disk');
+    console.log('[PASS] 5. v3.18.0: HTML/HTM discovery exclusion & Worker read/write/patch/import rejection (zero writes)');
   }
 
   // =========================================================================
@@ -1177,14 +1188,13 @@ try {
     assert.equal(resWrongHashDocx.code, 'VERSION_CONFLICT');
     assert.ok(resWrongHashDocx.diskContent.includes('外部新版Word正文'));
 
-    // Verify app.js computes REAL suggested content for Word/HTML/SRT conflict panels (HTML delegated to Worker visible-text patcher)
+    // Verify app.js computes REAL suggested content for Word/SRT conflict panels and has zero HTML doc preview/patch code
     const appSrc = fs.readFileSync(appSrcPath, 'utf8');
     assert.ok(appSrc.includes('buildDocxSuggestedPreview('), 'Word conflict must compute real local/AI suggested preview');
     assert.ok(!appSrc.includes('buildHtmlSuggestedPreview'), 'Defective raw-string buildHtmlSuggestedPreview must be removed');
-    assert.ok(appSrc.includes('baseContent: baseHtmlSnapshot'), 'HTML patchHtml must send baseContent for Worker visible-text conflict proposal');
-    assert.ok(appSrc.includes('patchRes.proposedContent'), 'HTML conflict must consume Worker-computed proposedContent');
+    assert.ok(!appSrc.includes('patchHtml') && !appSrc.includes('renderHtmlSandboxedPreview'), 'HTML preview & patchHtml logic must be completely removed from app.js');
     assert.ok(appSrc.includes('patchSrtCues(state.mdDraft, patches)'), 'SRT conflict must compute real AI-suggested SRT preview');
-    console.log('[PASS] 21. QA-5 (P1-4): Versionless overwrite rejected & Word/HTML/SRT real dual conflict content');
+    console.log('[PASS] 21. QA-5 (P1-4): Versionless overwrite rejected & Word/SRT real dual conflict content');
   }
 
   // =========================================================================
@@ -1432,50 +1442,110 @@ try {
   }
 
   // =========================================================================
-  // 26. QA-R2-2 (P1): HTML conflict proposal reuses visible-text patcher & never corrupts attributes
+  // 26. v3.18.0: Main process (open_studio / patch_document / studio_read / studio_write) rejects .html/.htm cleanly
   // =========================================================================
   {
-    const htmlAttrPath = path.join(wsDir, 'qa_r2_html_attr.html');
-    const baseHtml = '<p title="target">target</p>';
-    fs.writeFileSync(htmlAttrPath, baseHtml, 'utf8');
-    const openHtml = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r2_html_attr.html' });
+    const mainSrc = fs.readFileSync(mainBundlePath, 'utf8');
+    const htmlFile = path.join(wsDir, 'qa_v318_reject.html');
+    const htmFile = path.join(wsDir, 'qa_v318_reject.htm');
+    const origHtml = '<p title="target">target</p>';
+    const origHtm = '<p>legacy htm</p>';
+    fs.writeFileSync(htmlFile, origHtml, 'utf8');
+    fs.writeFileSync(htmFile, origHtm, 'utf8');
+    const htmlSha = sha256File(htmlFile);
 
-    // External edit happens before AI patchHtml lands
-    const extHtml = '<p title="target">external_v1</p>';
-    fs.writeFileSync(htmlAttrPath, extHtml, 'utf8');
-
-    const conflictHtml = await worker.rpc('fs/patchHtml', {
-      workingDir: wsDir,
-      path: 'qa_r2_html_attr.html',
-      baseContent: baseHtml,
-      expectedHash: openHtml.hash,
-      readToken: openHtml.readToken,
-      patches: [{ id: 'h-attr', oldText: 'target', newText: 'EDIT' }],
+    const listeners = [];
+    const replies = [];
+    const mockCindy = {
+      onHostMessage(fn) { listeners.push(fn); },
+      async send(payload) { replies.push(payload); return { ok: true }; },
+      node: {
+        async request({ method, params }) {
+          try {
+            const result = await worker.rpc(method, params);
+            return { ok: true, result };
+          } catch (err) {
+            return { ok: false, message: err instanceof Error ? err.message : String(err) };
+          }
+        },
+      },
+      ui: { updateContribution: async () => ({ ok: true }) },
+      ping: async () => ({ ok: true, nativeUiConsumers: [] }),
+    };
+    vm.runInNewContext(mainSrc, {
+      cindy: mockCindy,
+      console,
+      setTimeout,
+      clearTimeout,
+      Date,
+      TextEncoder,
+      Map,
+      Set,
+      Promise,
+      JSON,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Math,
+      Error,
     });
-    assert.equal(conflictHtml.ok, false);
-    assert.equal(conflictHtml.conflict, true);
-    assert.equal(conflictHtml.code, 'VERSION_CONFLICT');
-    assert.equal(conflictHtml.diskContent, extHtml);
-    assert.equal(
-      conflictHtml.proposedContent,
-      '<p title="target">EDIT</p>',
-      'HTML conflict proposal MUST edit only visible text and preserve title="target" attribute'
-    );
-    assert.ok(conflictHtml.diskHash && conflictHtml.diskReadToken);
-    assert.equal(fs.readFileSync(htmlAttrPath, 'utf8'), extHtml, 'Conflict must not modify disk');
+    const invoke = async (callId, tool, args) => {
+      for (const fn of listeners) await fn({ type: 'tool-call', callId, tool, args });
+      return replies.find((r) => r.callId === callId);
+    };
+    const sessCtx = { workdir: wsDir, workdir_is_local: true, workdir_is_read_only: false };
 
-    // Confirming with diskHash + diskReadToken writes exact proposedContent
-    const applyConfirmed = await worker.rpc('fs/saveText', {
-      workingDir: wsDir,
-      path: 'qa_r2_html_attr.html',
-      content: conflictHtml.proposedContent,
-      expectedHash: conflictHtml.diskHash,
-      expectedVersion: conflictHtml.diskVersion,
-      readToken: conflictHtml.diskReadToken,
+    const listResp = await invoke('c-html-list', 'studio_read', {
+      op: 'listDocs',
+      payload: { workingDir: wsDir },
+      session_context: sessCtx,
     });
-    assert.equal(applyConfirmed.ok, true);
-    assert.equal(fs.readFileSync(htmlAttrPath, 'utf8'), '<p title="target">EDIT</p>');
-    console.log('[PASS] 26. QA-R2-2 (P1): HTML conflict proposal preserves attributes via shared visible-text patcher');
+    const listedDocs = listResp?.result?.structuredContent?.docs || [];
+    assert.equal(listedDocs.some((d) => /\.html?$/i.test(d.name || '')), false, 'studio_read(listDocs) must exclude .html/.htm');
+
+    const openHtmlResp = await invoke('c-open-html', 'open_studio', { path: 'qa_v318_reject.html', session_context: sessCtx });
+    assert.equal(openHtmlResp?.result?.isError, true, 'open_studio(.html) must return error');
+    assert.match(openHtmlResp?.result?.content?.[0]?.text || '', /不再支持 HTML 文档/);
+
+    const openHtmResp = await invoke('c-open-htm', 'open_studio', { path: 'qa_v318_reject.htm', session_context: sessCtx });
+    assert.equal(openHtmResp?.result?.isError, true, 'open_studio(.htm) must return error');
+
+    const patchHtmlResp = await invoke('c-patch-html', 'patch_document', {
+      path: 'qa_v318_reject.html',
+      expectedHash: htmlSha,
+      patches: [{ oldText: 'target', newText: 'EDIT' }],
+      session_context: sessCtx,
+    });
+    assert.equal(patchHtmlResp?.result?.isError, true, 'patch_document(.html) must return error');
+    assert.match(patchHtmlResp?.result?.content?.[0]?.text || '', /不再支持 HTML 文档/);
+
+    const readOpenHtml = await invoke('c-read-open-html', 'studio_read', {
+      op: 'open',
+      payload: { workingDir: wsDir, path: 'qa_v318_reject.html' },
+      session_context: sessCtx,
+    });
+    assert.equal(readOpenHtml?.result?.isError, true, 'studio_read(open, .html) must return error');
+
+    const writeSaveHtml = await invoke('c-write-save-html', 'studio_write', {
+      op: 'saveText',
+      payload: { workingDir: wsDir, path: 'qa_v318_reject.html', content: '<p>EDIT</p>', expectedHash: htmlSha },
+      session_context: sessCtx,
+    });
+    assert.equal(writeSaveHtml?.result?.isError, true, 'studio_write(saveText, .html) must return error');
+
+    const writePatchHtml = await invoke('c-write-patch-html', 'studio_write', {
+      op: 'patchHtml',
+      payload: { workingDir: wsDir, path: 'qa_v318_reject.html', patches: [{ oldText: 'target', newText: 'EDIT' }], expectedHash: htmlSha },
+      session_context: sessCtx,
+    });
+    assert.equal(writePatchHtml?.result?.isError, true, 'studio_write(patchHtml) must return error');
+
+    assert.equal(fs.readFileSync(htmlFile, 'utf8'), origHtml, '.html file must remain untouched after all rejected tool calls');
+    assert.equal(fs.readFileSync(htmFile, 'utf8'), origHtm, '.htm file must remain untouched after all rejected tool calls');
+    console.log('[PASS] 26. v3.18.0: Main process rejects .html/.htm across open_studio/patch_document/studio_read/studio_write with zero writes');
   }
 
   // =========================================================================
@@ -1703,275 +1773,58 @@ try {
     assert.equal(mdRun.sandbox.stashGlobalNote.value, '', 'Global stash note clears once stash reaches 0');
     assert.ok(mdRun.getRenderStashCalls() >= 1, 'renderStash must refresh UI after deduction');
 
-    // 28b. HTML stash -> Conflict #1 -> user adds NEW stash item st-html-new -> failed confirm keeps both -> success deducts ONLY st-html-1
-    let htmlWriteStep = 0;
-    const htmlRun = createRunnerSandbox({
-      activeDoc: { path: 'page.html', kind: 'html', version: 'hv0', hash: 'hh0', readToken: 'htok0', content: '<p title="target">target</p>' },
-      mdDraft: '<p title="target">target</p>',
-      mdSub: 'preview',
-      stash: [{ id: 'st-html-1', text: 'target', docPath: 'page.html', docHash: 'hh0' }],
-      aiEdits: [{ id: 'st-html-1', replacement: 'EDIT' }],
+    // 28b. TXT stash -> Conflict #1 -> user adds NEW stash item st-txt-new -> failed confirm keeps both -> success deducts ONLY st-txt-1
+    let txtWriteStep = 0;
+    const txtRun = createRunnerSandbox({
+      activeDoc: { path: 'script.txt', kind: 'text', version: 'tv0', hash: 'th0', readToken: 'ttok0', content: 'target line' },
+      mdDraft: 'target line',
+      mdSub: 'read',
+      stash: [{ id: 'st-txt-1', text: 'target', docPath: 'script.txt', docHash: 'th0' }],
+      aiEdits: [{ id: 'st-txt-1', replacement: 'EDIT' }],
       writeHandler: async (op, payload) => {
-        htmlWriteStep++;
-        if (htmlWriteStep === 1) {
-          assert.equal(op, 'patchHtml');
+        txtWriteStep++;
+        assert.equal(op, 'saveText');
+        if (txtWriteStep === 1) {
           return {
             ok: false,
             conflict: true,
             code: 'VERSION_CONFLICT',
-            diskVersion: 'hv1',
-            diskHash: 'hh1',
-            diskReadToken: 'htok1',
-            diskContent: '<p title="target">external_v1</p>',
-            proposedContent: '<p title="target">EDIT</p>',
-            proposedWritable: true,
-            proposedAppliedIds: ['st-html-1'],
-            proposedUnmatchedIds: [],
-            proposedFailedIds: [],
+            diskVersion: 'tv1',
+            diskHash: 'th1',
+            diskReadToken: 'ttok1',
+            diskContent: 'external_v1 line',
           };
         }
-        if (htmlWriteStep === 2) {
-          assert.equal(op, 'saveText');
+        if (txtWriteStep === 2) {
           return { ok: false, message: '模拟写入失败' };
         }
-        assert.equal(op, 'saveText');
-        assert.equal(payload.content, '<p title="target">EDIT</p>');
-        assert.equal(payload.expectedHash, 'hh1');
-        return { ok: true, version: 'hv2', hash: 'hh2', readToken: 'htok2', mtimeMs: Date.now(), bytes: 26, canUndo: true };
+        assert.equal(payload.content, 'EDIT line');
+        assert.equal(payload.expectedHash, 'th1');
+        return { ok: true, version: 'tv2', hash: 'th2', readToken: 'ttok2', mtimeMs: Date.now(), bytes: 9, canUndo: true };
       },
     });
 
-    const htmlInit = await htmlRun.sandbox.runInlineAiEdits(htmlRun.sandbox.state.stash, '');
-    assert.equal(htmlInit.conflict, true);
-    assert.equal(htmlRun.sandbox.state.stash.length, 1);
+    const txtInit = await txtRun.sandbox.runInlineAiEdits(txtRun.sandbox.state.stash, '');
+    assert.equal(txtInit.conflict, true);
+    assert.equal(txtRun.sandbox.state.stash.length, 1);
 
     // User adds a brand-new stash item while conflict banner is open
-    htmlRun.sandbox.state.stash.push({ id: 'st-html-new', text: 'later', docPath: 'page.html', docHash: 'hh1' });
-    assert.equal(htmlRun.sandbox.state.stash.length, 2);
+    txtRun.sandbox.state.stash.push({ id: 'st-txt-new', text: 'later', docPath: 'script.txt', docHash: 'th1' });
+    assert.equal(txtRun.sandbox.state.stash.length, 2);
 
     // Failed confirm must NOT deduct anything
-    await htmlRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'hv1', hash: 'hh1', readToken: 'htok1' });
-    assert.deepEqual(htmlRun.sandbox.state.stash.map((s) => s.id), ['st-html-1', 'st-html-new']);
+    await txtRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'tv1', hash: 'th1', readToken: 'ttok1' });
+    assert.deepEqual(txtRun.sandbox.state.stash.map((s) => s.id), ['st-txt-1', 'st-txt-new']);
 
-    // Successful confirm deducts ONLY st-html-1 and preserves st-html-new intact!
-    await htmlRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'hv1', hash: 'hh1', readToken: 'htok1' });
-    assert.equal(htmlRun.sandbox.state.pendingConflict, null);
-    assert.deepEqual(htmlRun.sandbox.state.stash.map((s) => s.id), ['st-html-new'], 'Mid-conflict newly added stash item MUST be preserved');
-    assert.ok(htmlRun.getRenderStashCalls() >= 1);
+    // Successful confirm deducts ONLY st-txt-1 and preserves st-txt-new intact!
+    await txtRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'tv1', hash: 'th1', readToken: 'ttok1' });
+    assert.equal(txtRun.sandbox.state.pendingConflict, null);
+    assert.deepEqual(txtRun.sandbox.state.stash.map((s) => s.id), ['st-txt-new'], 'Mid-conflict newly added stash item MUST be preserved');
+    assert.ok(txtRun.getRenderStashCalls() >= 1);
     console.log('[PASS] 28. QA-R3-1 (P2): Conflict-confirmed overwrite deducts exact pendingStashIds & preserves new/unmatched stash');
   }
 
-  // =========================================================================
-  // 29. QA-R4-1 (P0+P1): Real Worker E2E HTML cross-tag 0-hit & partial-hit conflicts
-  // =========================================================================
-  {
-    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
-    const bannerStart = appSrc.indexOf('const NO_WRITABLE_CONFLICT_MSG');
-    const bannerEnd = appSrc.indexOf('function renderActiveDocument()');
-    const editStart = appSrc.indexOf('function deductConfirmedStashIds');
-    const editEnd = appSrc.indexOf('// Undo handler (P1-8:');
-    assert.ok(bannerStart > 0 && bannerEnd > bannerStart && editStart > 0 && editEnd > editStart);
-
-    const makeMinimalDom = () => {
-      const makeEl = (tag) => ({
-        tagName: tag.toUpperCase(),
-        className: '',
-        id: '',
-        textContent: '',
-        title: '',
-        disabled: false,
-        type: '',
-        children: [],
-        onclick: null,
-        append(...kids) { this.children.push(...kids); },
-        findByText(needle) {
-          if (this.textContent && this.textContent.includes(needle)) return this;
-          for (const ch of this.children) {
-            if (ch && typeof ch.findByText === 'function') {
-              const hit = ch.findByText(needle);
-              if (hit) return hit;
-            }
-          }
-          return null;
-        },
-      });
-      return { createElement: makeEl };
-    };
-
-    const createRealWorkerUiSandbox = ({ activeDoc, mdDraft, stash, aiEdits }) => {
-      const workerCalls = [];
-      let lastToast = '';
-      const documentMock = makeMinimalDom();
-      const sandbox = {
-        document: documentMock,
-        EDITABLE_TEXT_KINDS: new Set(['markdown', 'text', 'srt', 'html']),
-        state: {
-          activeDoc: { ...activeDoc },
-          workingDir: wsDir,
-          viewMode: 'md',
-          mdSub: 'preview',
-          mdDraft,
-          mdDirty: false,
-          stash: stash.map((s) => ({ ...s })),
-          aiEngine: 'fast',
-          pendingConflict: null,
-          canUndoDisk: false,
-          docxParagraphEdits: new Map(),
-          docxTableEdits: new Map(),
-          sessionPaths: new Set(),
-        },
-        loadGeneration: 1,
-        docScroll: { scrollTop: 0 },
-        stashGlobalNote: { value: '' },
-        isActiveDocReadOnly: () => false,
-        isAiBusyForDoc: () => false,
-        beginBusyRequest: () => 'req-r4',
-        endBusyRequest: () => {},
-        toast: (msg) => { lastToast = msg; },
-        formatByteSize: (n) => `${n} B`,
-        autoGrowNoteTextarea: () => {},
-        renderStash: () => {},
-        renderActiveDocument: () => {},
-        schedulePersistSessionState: () => {},
-        refreshDocListOnly: async () => {},
-        openDocument: async () => {},
-        saveCurrent: async () => { throw new Error('saveCurrent must not be invoked for non-writable conflict'); },
-        applySavedVersionToActiveDoc: (res) => {
-          if (res?.version) sandbox.state.activeDoc.version = res.version;
-          if (res?.hash) sandbox.state.activeDoc.hash = res.hash;
-          if (res?.readToken !== undefined) sandbox.state.activeDoc.readToken = res.readToken;
-        },
-        syncListedDocMeta: () => {},
-        markManualEdited: () => {},
-        pushMdUndoEntry: () => {},
-        buildPatchFallbackDiffPreview: (ps) => ps.map((p, i) => `#${i + 1} 原文：${p.oldText}\n   AI 建议：${p.newText}`).join('\n\n'),
-        callAiEdit: async () => ({ edits: aiEdits, missingIds: [], model: 'test-model' }),
-        callStudio: async (_tool, op, payload) => {
-          workerCalls.push({ op, payload });
-          return await worker.rpc(`fs/${op}`, payload);
-        },
-        Map,
-        Set,
-        Boolean,
-        Array,
-        Number,
-        String,
-        Object,
-      };
-      vm.runInNewContext(
-        `${appSrc.slice(bannerStart, bannerEnd)}\n${appSrc.slice(editStart, editEnd)}`,
-        sandbox
-      );
-      return {
-        sandbox,
-        workerCalls,
-        getLastToast: () => lastToast,
-      };
-    };
-
-    // 29a. P0: HTML cross-tag 0-hit (<p><b>sec</b>ond</p>) + external1 conflict MUST NOT write summary text to disk
-    const zeroHtmlPath = path.join(wsDir, 'qa_r4_cross_zero.html');
-    const zeroBase = '<p><b>sec</b>ond</p>';
-    fs.writeFileSync(zeroHtmlPath, zeroBase, 'utf8');
-    const zeroOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r4_cross_zero.html' });
-    fs.writeFileSync(zeroHtmlPath, '<p>external1</p>', 'utf8');
-
-    // Direct Worker assertion
-    const zeroWorkerConflict = await worker.rpc('fs/patchHtml', {
-      workingDir: wsDir,
-      path: 'qa_r4_cross_zero.html',
-      baseContent: zeroBase,
-      expectedHash: zeroOpen.hash,
-      readToken: zeroOpen.readToken,
-      patches: [{ id: 's-second', oldText: 'second', newText: 'EDIT' }],
-    });
-    assert.equal(zeroWorkerConflict.ok, false);
-    assert.equal(zeroWorkerConflict.conflict, true);
-    assert.equal(zeroWorkerConflict.proposedWritable, false);
-    assert.equal(zeroWorkerConflict.proposedContent, null);
-    assert.deepEqual(zeroWorkerConflict.proposedAppliedIds, []);
-    assert.deepEqual(zeroWorkerConflict.proposedFailedIds, ['s-second']);
-
-    // Real UI + real Worker E2E assertion
-    const zeroUi = createRealWorkerUiSandbox({
-      activeDoc: { path: 'qa_r4_cross_zero.html', kind: 'html', version: zeroOpen.version, hash: zeroOpen.hash, readToken: zeroOpen.readToken, content: zeroBase },
-      mdDraft: zeroBase,
-      stash: [{ id: 's-second', text: 'second', docPath: 'qa_r4_cross_zero.html', docHash: zeroOpen.hash }],
-      aiEdits: [{ id: 's-second', replacement: 'EDIT' }],
-    });
-    const zeroRes = await zeroUi.sandbox.runInlineAiEdits(zeroUi.sandbox.state.stash, '');
-    assert.equal(zeroRes.conflict, true);
-    assert.equal(zeroUi.sandbox.state.pendingConflict.proposedWritable, false);
-    assert.equal(zeroUi.sandbox.state.pendingConflict.localContent, null);
-    assert.equal(zeroUi.sandbox.state.pendingConflict.onConfirmOverwrite, null);
-    assert.deepEqual([...zeroUi.sandbox.state.pendingConflict.pendingStashIds], []);
-
-    const zeroBanner = zeroUi.sandbox.createVersionConflictBanner();
-    const zeroOverwriteBtn = zeroBanner.findByText('覆盖写入 AI 建议稿');
-    assert.ok(zeroOverwriteBtn, 'Conflict banner must render overwrite button');
-    assert.equal(zeroOverwriteBtn.disabled, true, 'Overwrite button MUST be disabled when proposedWritable is false');
-    const callsBeforeClick = zeroUi.workerCalls.length;
-    await zeroOverwriteBtn.onclick();
-    assert.equal(zeroUi.workerCalls.length, callsBeforeClick, 'Clicking disabled overwrite MUST NOT issue any saveText call');
-    assert.equal(fs.readFileSync(zeroHtmlPath, 'utf8'), '<p>external1</p>', 'Disk HTML MUST remain intact (zero summary overwrite)');
-    assert.deepEqual(zeroUi.sandbox.state.stash.map((s) => s.id), ['s-second'], 'Cross-tag stash item MUST be preserved');
-
-    // 29b. P1: HTML partial hit (<p title="target">target</p><p><b>sec</b>ond</p>) across external1 -> external2
-    const partHtmlPath = path.join(wsDir, 'qa_r4_cross_partial.html');
-    const partBase = '<p title="target">target</p><p><b>sec</b>ond</p>';
-    fs.writeFileSync(partHtmlPath, partBase, 'utf8');
-    const partOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r4_cross_partial.html' });
-    fs.writeFileSync(partHtmlPath, '<p>external1</p>', 'utf8');
-
-    const partUi = createRealWorkerUiSandbox({
-      activeDoc: { path: 'qa_r4_cross_partial.html', kind: 'html', version: partOpen.version, hash: partOpen.hash, readToken: partOpen.readToken, content: partBase },
-      mdDraft: partBase,
-      stash: [
-        { id: 's-target', text: 'target', docPath: 'qa_r4_cross_partial.html', docHash: partOpen.hash },
-        { id: 's-second', text: 'second', docPath: 'qa_r4_cross_partial.html', docHash: partOpen.hash },
-      ],
-      aiEdits: [
-        { id: 's-target', replacement: 'EDIT' },
-        { id: 's-second', replacement: 'EDIT' },
-      ],
-    });
-
-    const partRes = await partUi.sandbox.runInlineAiEdits(partUi.sandbox.state.stash, '');
-    assert.equal(partRes.conflict, true);
-    assert.equal(partUi.sandbox.state.pendingConflict.proposedWritable, true);
-    assert.equal(partUi.sandbox.state.pendingConflict.localContent, '<p title="target">EDIT</p><p><b>sec</b>ond</p>');
-    assert.deepEqual([...partUi.sandbox.state.pendingConflict.pendingStashIds], ['s-target'], 'Only truly applied ID may be queued for deduction');
-    assert.deepEqual(partUi.sandbox.state.stash.map((s) => s.id), ['s-target', 's-second']);
-
-    // Add a new stash item mid-conflict + external2 overwrites disk before confirmation
-    partUi.sandbox.state.stash.push({ id: 's-added', text: 'extra', docPath: 'qa_r4_cross_partial.html', docHash: partOpen.hash });
-    fs.writeFileSync(partHtmlPath, '<p>external2</p>', 'utf8');
-
-    // Confirm #1 (against external1) hits external2 conflict -> preserves external2, keeps all 3 stashes & pendingStashIds=['s-target']
-    const banner1 = partUi.sandbox.createVersionConflictBanner();
-    const btn1 = banner1.findByText('覆盖写入 AI 建议稿');
-    assert.equal(btn1.disabled, false);
-    await btn1.onclick();
-    assert.equal(fs.readFileSync(partHtmlPath, 'utf8'), '<p>external2</p>');
-    assert.equal(partUi.sandbox.state.pendingConflict.diskContent, '<p>external2</p>');
-    assert.deepEqual([...partUi.sandbox.state.pendingConflict.pendingStashIds], ['s-target']);
-    assert.deepEqual(partUi.sandbox.state.stash.map((s) => s.id), ['s-target', 's-second', 's-added']);
-
-    // Confirm #2 (against external2) succeeds -> writes exact visible-text HTML, deducts ONLY s-target, keeps s-second & s-added!
-    const banner2 = partUi.sandbox.createVersionConflictBanner();
-    const btn2 = banner2.findByText('覆盖写入 AI 建议稿');
-    await btn2.onclick();
-    assert.equal(partUi.sandbox.state.pendingConflict, null);
-    assert.equal(fs.readFileSync(partHtmlPath, 'utf8'), '<p title="target">EDIT</p><p><b>sec</b>ond</p>');
-    assert.deepEqual(
-      partUi.sandbox.state.stash.map((s) => s.id),
-      ['s-second', 's-added'],
-      'Failed cross-tag s-second and newly added s-added MUST both be preserved after partial HTML conflict overwrite'
-    );
-    console.log('[PASS] 29. QA-R4-1 (P0+P1): Real Worker HTML cross-tag 0-hit blocked & partial-hit deducts only applied IDs');
-  }
-
-  console.log('\nALL 29 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (29/29)');
+  console.log('\nALL 28 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (28/28)');
 } finally {
   worker.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

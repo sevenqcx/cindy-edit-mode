@@ -2,7 +2,7 @@
 
 Open **Chancery** in the left navigation to view all active workflows and pending decisions. The right sidebar retains session switching and document editing.
 
-**协同编辑台** (formerly 「编辑模式」) is a persistent global right-sidebar studio for Cindy combining a **live multi-agent workflow canvas** with a **minimalist editorial multi-format document editor**—supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), HTML reports (`.html`/`.htm`), and read-only PDF review (`.pdf`) without leaving your conversation.
+**协同编辑台** (formerly 「编辑模式」) is a persistent global right-sidebar studio for Cindy combining a **live multi-agent workflow canvas** with a **minimalist editorial multi-format document editor**—supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), and read-only PDF review (`.pdf`) without leaving your conversation.
 
 ## Key Features
 
@@ -21,18 +21,17 @@ Click the shared chat chip to see the queue in execution order. Double-click a s
 - **Accurate Parent-Child Direction**: Opening the studio from a leaf ticket automatically anchors to its parent session with the current ticket highlighted; middle-tier tickets that spawned their own children stay focused on their tier with an upstream parent bar at the top.
 - **In-Panel Team Launch & Order Control**: Add members or apply saved team templates right inside the canvas; unlock the titlebar lock button to drag-reorder cards within the clean layout grid; completed history folds neatly into the wrapped-up drawer.
 
-### 3. Six Dedicated Document Experiences
+### 3. Five Dedicated Document Experiences
 - **Session-Scoped Smart Archive**: Keeps focus on files linked to the active conversation, folds iterative drafts into collapsible history, displays dynamic file-type pills, and supports mounting external folders or dragging local files to bind their original disk paths.
 - **Word (`.docx`) & Markdown (`.md`)**: Frameless in-place paragraph editing preserving Word styles and tables, plus one-click Markdown view, raw source editing, and save-as-`.md`.
 - **TXT Scripts**: Pure-text editing preserving paragraphs and blank lines, with live character count and spoken-duration estimates (220 / 240 / 280 chars/min).
 - **SRT Subtitles**: Dedicated cue cards with **locked indices and timecodes**, inline dialogue editing, gentle >20-char alerts, one-click plain dialogue copy, CRLF/LF preservation, and source-mode editing when needed.
-- **HTML Reports**: Isolated sandboxed preview + raw source toggle; highlighting visible copy surgically patches only visible HTML text nodes (skipping `<style>`, `<script>`, and attributes).
 - **Read-Only PDF Review**: Lazy-loaded PDF viewer with chunked large-file streaming, selectable text layer (Ask in Chat / Collect Excerpt / Copy), and one-click extract-to-`.md`.
 - **Controlled Inline AI Edits & Two-Way Sync**: Highlight text to submit an in-place rewrite (`Enter`) or batch-stash (`Cmd/Ctrl + Enter`) with clear pre-send scope disclosure and an opt-in "Include recent chat context" checkbox (OFF by default); open or reveal locally, auto-sync external saves within 2 seconds, and revert with one-click undo.
 
 ## How to Use
 
-1. Click the 协同编辑台 icon in Cindy's top-right titlebar or press `Cmd/Ctrl + Alt + Shift + E` (it also registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.html` or `.pdf`).
+1. Click the 协同编辑台 icon in Cindy's top-right titlebar or press `Cmd/Ctrl + Alt + Shift + E` (it also registers Cindy `fileOpener` for `.docx`, `.md`, `.txt`, and `.srt` without overriding OS defaults for `.pdf`).
 2. Toggle between **Workflow** and **Document** at the top:
    - In **Workflow**, **click** a node for its summary and linked doc, **double-click** for the live progress modal and earlier history, or toggle the lock button next to Refresh to reorder cards.
    - In **Document**, double-click any paragraph for local manual editing, or highlight text to review the pre-send notice, optionally check "Include recent chat context", and trigger an AI rewrite.
@@ -50,4 +49,4 @@ Click the shared chat chip to see the queue in execution order. Double-click a s
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send notice and an independent opt-in checkbox for recent chat context directly above the submit button; nothing is sent until you explicitly submit.
   - Version 3.12 adds task control (`control`). Hiding a finished independent ticket also marks it complete in the inbox. Pinned, worktree, IM-linked and active automation tasks stay unarchived. Workers with a live lead are hidden on the canvas only. Restore returns the card to the canvas without reopening the task.
-  - Version 3.17.5 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.
+  - Version 3.18.0 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.
