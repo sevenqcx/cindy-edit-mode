@@ -659,6 +659,7 @@ export function createFlowViewController({
     traceOpen: false,
     addDrawerOpen: false,
     wrappedDrawerOpen: false,
+    mergeTarget: '',
     orderLocked: true,
     feedOpen: false,
     feedSessionId: '',
@@ -704,7 +705,8 @@ export function createFlowViewController({
   const listeners = new AbortController();
   const listen = (target, type, fn, options) =>
     target.addEventListener(type, fn, { ...options, signal: listeners.signal });
-  const overview = createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail});
+  const overview = createOverviewView({state,esc,jumpAttrs,uiIcon,
+    roundLabel:n=>formatRoundLabel(n.roundCount,Boolean(n.roundCountAtLeast),tr()),callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail});
   function clearDetail() {
     clearTimeout(detailTimer);
     detailGeneration++;
@@ -1748,8 +1750,6 @@ export function createFlowViewController({
     const rawLogs = detail?.rawLogs || node.rawLogs || [];
     const sessionUrl = detail?.sessionUrl || node.sessionUrl || '';
     const reworkNote = node.reworkSummary || '';
-    const mergeDrawer = overview.drawer(node);
-    const description = '<div class="flow-drawer-desc">'+esc(summary)+'</div>';
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
     const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
 
@@ -1758,6 +1758,7 @@ export function createFlowViewController({
         <div class="flow-drawer-head">
           <div class="flow-drawer-title-row">
             <span class="flow-drawer-role">${esc(node.role)}</span>
+            ${overview.chip(node.sessionId)}
             ${node.kind !== 'lead' ? `<span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindBadgeLabel(node.kind, txt))}</span>` : ''}
             <span class="wf-meta-pill">${esc(roundText)}</span>
             ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
@@ -1767,9 +1768,8 @@ export function createFlowViewController({
           </div>
           <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
         </div>
-        ${mergeDrawer ? description : ''}
         ${renderApprovalBlock(node, { inModal: false, extraSource: detail, sessionUrl })}
-        ${mergeDrawer || description}
+        <div class="flow-drawer-desc">${esc(summary)}</div>
         ${reworkNote ? `<div class="flow-drawer-note"><strong>${esc(txt.reworkPrefix)}</strong>${esc(reworkNote)}</div>` : ''}
         <div class="flow-drawer-actions">
           ${node.kind === 'lead' ? `
@@ -1808,20 +1808,22 @@ export function createFlowViewController({
   }
 
   function renderWrappedDrawer(projectedSnap = null) {
-    if (!state.wrappedDrawerOpen) return '';
+    const queue=state.mergeTarget ? overview.queueContent() : null;
+    if (!queue && !state.wrappedDrawerOpen) return '';
     const txt = tr();
     const snap = projectedSnap || getProjectedSnapshot() || state.snapshot;
     const list = Array.isArray(snap?.wrappedWorkers) ? snap.wrappedWorkers : [];
     return `
-      <div class="flow-drawer flow-wrapped-drawer" data-flow-stop="1">
+      <div class="flow-drawer flow-wrapped-drawer" data-flow-stop="1" ${queue ? `data-merge-queue="1" role="dialog" aria-label="${esc(queue.title)}"` : ''}>
         <div class="flow-drawer-head">
           <div class="flow-drawer-title-row">
-            <span class="flow-drawer-role">${esc(txt.wrappedDrawerTitle(list.length))}</span>
+            <span class="flow-drawer-role">${esc(queue?.title || txt.wrappedDrawerTitle(list.length))}</span>
+            ${queue?.trigger || ''}
           </div>
           <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
         </div>
         <div class="wf-wrapped-list">
-          ${list.map((w) => {
+          ${queue ? queue.rows : list.map((w) => {
             const rel = formatFriendlyTime(w.lastActivityAt, txt);
             const kTag = kindBadgeLabel(w.kind, txt);
             const wRounds = Math.max(1, Number(w.roundCount || 1));
@@ -1838,7 +1840,7 @@ export function createFlowViewController({
                   ${subHint}
                 </div>
                 <div class="wf-wrapped-right">
-                  ${overview.mergeFor(w.sessionId)?.done ? `<button class="wf-restore-btn" data-flow-action="select-node" data-node-id="${esc(w.id)}">${overview.t('合流队列','Shared queue')}</button>` : ''}
+                  ${overview.mergeFor(w.sessionId)?.done ? overview.chip(w.sessionId) : ''}
                   ${w.manuallyDismissed ? `
                     <button type="button" class="wf-restore-btn" data-flow-action="restore-node" data-restore-node-id="${esc(w.id)}" data-flow-stop="1">${esc(w.archived ? txt.restoreArchived : txt.btnRestore)}</button>
                   ` : ''}
@@ -1855,6 +1857,7 @@ export function createFlowViewController({
             `;
           }).join('')}
         </div>
+        ${queue?.footer || ''}
       </div>
     `;
   }
@@ -2338,7 +2341,7 @@ export function createFlowViewController({
     currentTopologyKey=JSON.stringify([view?.links,view?.merges]);
     paintWires(tiers,{topologyKey:currentTopologyKey});
     const host=shell.querySelector('.wf-overlays-host');
-    const overlay=renderSelectedDrawer(tiers)+renderFeedModal();
+    const overlay=renderSelectedDrawer(tiers)+renderWrappedDrawer()+renderFeedModal();
     if (overlay!==lastOverlayHtml) {
       const saved=captureOverlayFocus(host);
       lastOverlayHtml=overlay;
@@ -2397,7 +2400,7 @@ export function createFlowViewController({
     currentTiers = tiers;
     const wrappedWorkers = Array.isArray(projectedSnap?.wrappedWorkers) ? projectedSnap.wrappedWorkers : [];
     const wrappedCount = wrappedWorkers.length;
-    const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.feedOpen);
+    const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.mergeTarget || state.feedOpen);
 
     if (tiers.empty) {
       resetCanvasDomRefs();
@@ -2799,6 +2802,7 @@ export function createFlowViewController({
 
   function openFeedModal(meta) {
     if (!meta || !meta.sessionId) return;
+    overview.clear();
     stopFeedPolling();
     clearDetail();
     state.selectedNodeId = null;
@@ -3278,7 +3282,7 @@ export function createFlowViewController({
       lastNodeClick = { id: '', ts: 0 };
     }
     if (act?.startsWith('merge-')) return overview.action(el,act.slice(6));
-    if (['select-node','close-drawer','open-approval'].includes(act)) overview.clear();
+    if (['select-node','close-drawer','open-approval','open-wrapped','open-add'].includes(act)) overview.clear();
     if (act === 'retry-index') {
       resetPollBackoff({ immediate: true, force: true });
       return;
@@ -3766,8 +3770,9 @@ export function createFlowViewController({
       const feed = feedGeneration;
       const node = state.selectedNodeId;
       const wrapped = state.wrappedDrawerOpen;
+      const merge = state.mergeTarget;
       const current = () => context === contextGeneration && feed === feedGeneration &&
-        node === state.selectedNodeId && wrapped === state.wrappedDrawerOpen;
+        node === state.selectedNodeId && wrapped === state.wrappedDrawerOpen && merge===state.mergeTarget;
       jumping = true;
       el.disabled = true;
       el.setAttribute('aria-busy', 'true');
@@ -3778,6 +3783,7 @@ export function createFlowViewController({
         });
         if (!current()) return;
         if (res?.opened === true) {
+          overview.clear();
           clearDetail();
           state.selectedNodeId = null;
           state.wrappedDrawerOpen = false;
@@ -3817,7 +3823,7 @@ export function createFlowViewController({
   }
 
   listen(stageEl, 'dblclick', (e) => {
-    if (!state.orderLocked) return;
+    if (e.target.closest('button.wf-merge-label') || (!state.orderLocked && !e.target.closest('[data-merge-queue]'))) return;
     // Ignore double-clicks on direct document buttons, corner seal, subtree toggle, dismiss button, or action buttons so they never trigger modal
     if (e.target.closest('.wf-approve-seal, .wf-subtree-toggle, .wf-card-dismiss, .wf-restore-btn, .wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
     const targetEl = e.target.closest('[data-feed-session]');
@@ -3831,7 +3837,8 @@ export function createFlowViewController({
     const wrappedHit = !found
       ? (state.snapshot?.wrappedWorkers || []).find((w) => w.sessionId === feedSid)
       : null;
-    const src = found || wrappedHit || {};
+    const source = targetEl.closest('[data-merge-queue]') && state.overview?.nodes.find(n=>n.sessionId===feedSid);
+    const src = source || found || wrappedHit || {};
     openFeedModal({
       sessionId: feedSid,
       role: src.role || targetEl.getAttribute('data-feed-role') || tr().currentTask,
@@ -3857,7 +3864,8 @@ export function createFlowViewController({
         state.taskMenuOpen = false;
         renderTaskPopover();
       } else if (!e.target.closest('.flow-drawer, .flow-dock, .flow-empty-card')) {
-        if (state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen) {
+        if (state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.mergeTarget) {
+          overview.clear();
           state.selectedNodeId = null;
           state.addDrawerOpen = false;
           state.wrappedDrawerOpen = false;
@@ -3904,6 +3912,7 @@ export function createFlowViewController({
       e.stopPropagation();
       const nextSid = pick.getAttribute('data-session-id') || '';
       const nextDir = pick.getAttribute('data-working-dir') || '';
+      overview.clear();
       state.selectedSessionId = nextSid;
       state.workingDir = nextDir;
       state.taskMenuOpen = false;
@@ -3941,7 +3950,8 @@ export function createFlowViewController({
       renderTaskPopover();
       return;
     }
-    if (state.wrappedDrawerOpen) {
+    if (state.wrappedDrawerOpen || state.mergeTarget) {
+      overview.clear();
       e.preventDefault();
       state.wrappedDrawerOpen = false;
       render();
@@ -3974,6 +3984,7 @@ export function createFlowViewController({
       state.active = Boolean(isActive);
       stageEl.hidden = !state.active;
       if (!state.active) {
+        overview.clear();
         state.taskMenuOpen = false;
         renderTaskPopover();
         stopPolling();

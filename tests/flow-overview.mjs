@@ -155,3 +155,55 @@ for (const inject of [
   assert.equal(grouped[0].sessionId,'');
 }
 console.log('Overview PASS: DAG, active-only, shared queue, approvals, protected inputs, races and completion');
+
+// The merge action is independent from card selection and the wrapped list.
+// Eligibility probes use preview only and never submit an implicit completion.
+{
+  const {createOverviewView}=await import('../src/ui/overviewView.js');
+  const saved=globalThis.document;
+  globalThis.document={getElementById:()=>null};
+  try {
+    const rows=[
+      {source:'here',title:'当前任务',rank:0},
+      {source:'other',title:'排队任务',rank:1,id:'q1',canCancel:true},
+      {source:'',title:'',rank:2,id:'q2',canCancel:false},
+    ];
+    const merge={target:'job',rows};
+    const state={sessionId:'here',selectedNodeId:'job',wrappedDrawerOpen:true,
+      overview:{nodes:[],merges:[merge]}};
+    const calls=[];
+    let choices=[];
+    const v=createOverviewView({state,esc:String,jumpAttrs:()=>'',uiIcon:()=>'',clearDetail(){},render(){},
+      callTool:async(_,args)=>{calls.push(args.action);return {choices};}});
+    const el={dataset:{target:'job'}};
+    assert.match(v.chip('job'),/merge-open/);
+    assert.equal(v.chip('here'),'');
+    assert.equal(v.queueContent(),null);
+    await v.action(el,'open');
+    assert.equal(state.selectedNodeId,null);
+    assert.equal(state.wrappedDrawerOpen,false);
+    assert.equal(v.queueContent().title,'合流队列 (3)');
+    assert.equal(v.queueContent().rows.match(/merge-cancel/g).length,1);
+    assert.equal(v.queueContent().trigger,'');
+    assert.deepEqual(calls,[]);
+    v.clear();
+    merge.done=true;
+    merge.rows=rows.slice(0,2).map(({source,title})=>({source,title,done:true}));
+    await v.action(el,'open');
+    assert.equal(v.queueContent().trigger,'');
+    v.clear();
+    choices=[{id:'other',title:'合格来源'}];
+    await v.action(el,'open');
+    assert.match(v.queueContent().trigger,/merge-preview/);
+    await v.action(el,'preview');
+    assert.match(v.queueContent().footer,/合格来源/);
+    assert.match(v.queueContent().footer,/merge-complete/);
+    v.clear();
+    assert.equal(v.queueContent(),null);
+    assert.deepEqual(calls,['preview','preview','preview']);
+  } finally {
+    if (saved===undefined) delete globalThis.document;
+    else globalThis.document=saved;
+  }
+}
+console.log('Independent queue drawer PASS: exclusivity, permissions, explicit confirmation only');

@@ -97,7 +97,7 @@ host=r"""()=>{
     if(tool==='flow_snapshot')return reply({changed:true,revision:1,sessionId:'main',
       lead:{id:'main',sessionId:'main',title:meta[0].title,role:'主控',kind:'lead',phase:'running'},
       workers:[{id:'job',kind:'ticket',sessionId:'job',role:'字幕校对',phase:window.finished?'done':'running',stage:1,
-        cardSummary:meta[3].action,sessionUrl:'cindy://session/job'}],wrappedWorkers:[],stats:{workerCount:1}});
+        cardSummary:meta[3].action,sessionUrl:'cindy://session/job'}],wrappedWorkers:window.extraWrapped?[{id:'past',sessionId:'past',role:'旧任务',kind:'ticket',phase:'done',sessionUrl:'cindy://session/past'}]:[],stats:{workerCount:1}});
     return reply({changed:false});
   };
 }"""
@@ -185,39 +185,74 @@ def run(browser,width,theme):
     f.wait_for_function('!!window.answered')
     if f.locator('[data-flow-action=close-drawer]').count():
         f.locator('[data-flow-action=close-drawer]').click()
-    f.locator('[data-node-id=global-job]').click()
-    f.locator('.wf-merge-row').first.wait_for()
-    assert f.locator('.wf-merge-row').count()==3
-    assert f.evaluate('''()=>{
-      const drawer=document.querySelector('.flow-drawer');
-      const rows=[...drawer.querySelectorAll('.wf-merge-row')];
-      const rect=e=>e.getBoundingClientRect();
-      const first=rect(rows[0].querySelector('.wf-source'));
-      const right=rect(rows[0].querySelector('.wf-merge-actions')).right;
-      return drawer.scrollWidth<=drawer.clientWidth &&
-        rect(drawer.querySelector('.flow-drawer-desc')).bottom<=rect(drawer.querySelector('.wf-merge')).top &&
-        rect(drawer.querySelector('.wf-merge')).bottom<=rect(drawer.querySelector('.flow-drawer-actions')).top &&
-        rows.every(r=>{
-          const el=r.querySelector('.wf-source'), style=getComputedStyle(el);
-          return rect(r).height===34 && r.scrollWidth<=r.clientWidth && rect(el).left===first.left &&
-            rect(r.querySelector('.wf-merge-actions')).right===right &&
-            style.backgroundColor==='rgba(0, 0, 0, 0)' && style.borderTopWidth==='0px' &&
-            style.fontSize==='12.5px' && style.textOverflow==='ellipsis';
-        });
+    queue_panel=f.locator('.flow-drawer.flow-wrapped-drawer[data-merge-queue]')
+    rows=queue_panel.locator('.wf-wrapped-list > .wf-wrapped-row')
+    def check_details(card):
+        f.locator(card+' .wf-role-name').click()
+        f.locator('.flow-drawer .flow-trace-toggle').wait_for()
+        assert f.locator('.flow-drawer').count()==1
+        assert f.locator('.flow-drawer .wf-wrapped-list').count()==0
+        assert '核对时间码' in f.locator('.flow-drawer-desc').inner_text()
+        assert f.locator('.flow-drawer .flow-act-btn.primary').is_visible()
+        f.locator('.flow-drawer-title-row [data-flow-action=merge-open]').click()
+        queue_panel.wait_for()
+        assert f.locator('.flow-drawer').count()==1
+        assert not f.locator('.flow-trace-toggle').count()
+    check_details('[data-node-id=global-job]')
+    queue_panel.locator('[data-flow-action=close-drawer]').click()
+    assert f.locator('.flow-drawer').count()==0
+    chip=f.locator('[data-node-id=global-job] button.wf-merge-label')
+    chip.click()
+    queue_panel.wait_for()
+    assert queue_panel.locator('.flow-drawer-role').inner_text()=='合流队列 (3)'
+    assert rows.count()==3
+    assert queue_panel.evaluate('''drawer=>{
+      const rows=[...drawer.querySelectorAll('.wf-wrapped-list > .wf-wrapped-row')];
+      return drawer.scrollWidth<=drawer.clientWidth && rows.every(r=>{
+        const title=r.querySelector('.wf-wrapped-main .wf-wrapped-title');
+        const icon=r.querySelector('.wf-wrapped-right .wf-wrapped-act');
+        return r.scrollWidth<=r.clientWidth && getComputedStyle(title).fontSize==='12px' &&
+          getComputedStyle(title).textOverflow==='ellipsis' && icon.offsetWidth===22 && icon.offsetHeight===22;
+      });
     }''')
+    assert rows.locator('.wf-wrapped-main > :first-child').all_inner_texts()==['进行中','#1','#2']
+    assert rows.locator('.wf-restore-btn').all_inner_texts()==['撤回','撤回']
+    assert rows.locator('.wf-current-chip').count()==1
     if width==1040 and theme=='light':shot('drawer')
     if width==420 and theme=='dark':shot('drawer-narrow')
-    assert f.locator('.wf-merge-rank').all_inner_texts()==['','#1','#2']
-    assert f.locator('.wf-merge-actions button').all_inner_texts()==['撤回','撤回']
-    assert f.locator('.wf-merge-current').count()==1
-    assert f.locator('.wf-merge-running').inner_text()=='进行中'
-    f.locator('.wf-source').nth(1).evaluate("e=>e.textContent='很长的来源标题'.repeat(24)")
-    assert f.locator('.wf-source').nth(1).evaluate('e=>e.scrollWidth>e.clientWidth && e.getBoundingClientRect().height<=34')
-    f.locator('.wf-source').nth(1).click()
+    title=rows.nth(1).locator('.wf-wrapped-title')
+    title.evaluate("e=>e.textContent='很长的来源标题'.repeat(24)")
+    assert title.evaluate('e=>e.scrollWidth>e.clientWidth')
+    rows.nth(1).locator('.wf-wrapped-act').click()
     f.wait_for_function("window.navTarget==='second'")
+    assert not queue_panel.count()
+    chip.click()
+    rows.nth(2).locator('.wf-wrapped-title').dblclick()
+    f.locator('.wf-feed-modal').wait_for()
+    assert '豫东风物' in f.locator('.wf-feed-title').inner_text()
+    assert not queue_panel.count()
+    f.locator('[data-flow-action=close-feed]').click()
     f.locator('#wf-scope button').first.click()
-    f.locator('[data-node-id=job]').click()
-    assert f.locator('.wf-source').all_inner_texts()==['城市记忆 · 纪录片','非遗口述史','豫东风物']
+    check_details('[data-node-id=job]')
+    page.keyboard.press('Escape')
+    queue_panel.wait_for(state='hidden')
+    f.evaluate('window.extraWrapped=true')
+    f.locator('#flow-refresh-btn').click()
+    f.locator('[data-flow-action=open-wrapped]').click()
+    assert not queue_panel.count()
+    def style_signature(el):
+        return el.evaluate('''drawer=>['.wf-wrapped-list','.wf-wrapped-row','.wf-wrapped-main','.wf-wrapped-title','.wf-wrapped-right','.wf-wrapped-act'].map(sel=>{
+          const s=getComputedStyle(drawer.querySelector(sel));
+          return [s.display,s.fontSize,s.padding,s.gap,s.backgroundColor,s.border,s.borderRadius,s.alignItems];
+        })''')
+    wrapped=style_signature(f.locator('.flow-wrapped-drawer'))
+    f.locator('[data-node-id=job] button.wf-merge-label').click()
+    assert f.locator('.flow-drawer').count()==1
+    assert style_signature(queue_panel)==wrapped
+    assert rows.locator('.wf-wrapped-title').all_inner_texts()==['城市记忆 · 纪录片','非遗口述史','豫东风物']
+    assert f.evaluate('writes.length===0')
+    f.locator('[data-flow-action=merge-cancel]').first.click()
+    f.locator('[data-flow-action=merge-back]').click()
     assert f.evaluate('writes.length===0')
     f.evaluate('window.deny=true')
     f.locator('[data-flow-action=merge-cancel]').first.click()
@@ -226,17 +261,17 @@ def run(browser,width,theme):
     assert f.evaluate('queue.length===2 && writes.length===1')
     f.evaluate("window.deny=false;queue[0].source='user'")
     f.locator('#flow-refresh-btn').click()
-    f.wait_for_function("document.querySelector('.wf-merge')?.textContent.includes('自动排队')")
-    assert f.locator('.wf-merge-row').nth(1).locator('.wf-merge-actions button').count()==0
-    assert f.locator('.wf-merge-actions button').all_inner_texts()==['撤回']
+    f.wait_for_function("document.querySelectorAll('[data-merge-queue] .wf-restore-btn').length===1")
+    assert rows.nth(1).locator('button').count()==0
+    assert rows.locator('.wf-restore-btn').all_inner_texts()==['撤回']
     assert f.evaluate("writes[0][0]==='cancel_session_queued_message'")
     f.evaluate('finish()')
     f.locator('#flow-refresh-btn').click()
-    f.locator('.wf-merge-footer [data-flow-action=merge-preview]').click()
+    queue_panel.locator('.flow-drawer-head [data-flow-action=merge-preview]').click()
     confirm=f.locator('[data-flow-action=merge-complete]')
     confirm.wait_for()
     assert f.evaluate('writes.length===1')
-    assert '非遗口述史' in f.locator('.wf-merge .flow-drawer-desc').last.inner_text()
+    assert queue_panel.locator(':scope > .wf-wrapped-row .wf-wrapped-title').all_inner_texts()==['非遗口述史','豫东风物']
     if width==1040:
         for change in ['worker','split']:
             f.evaluate('''change=>{
@@ -384,13 +419,13 @@ with sync_playwright() as pw:
         page.locator('.wf-merge-label').first.wait_for(timeout=4000)
         page.locator('#wf-scope button').last.click()
         page.locator('.wf-forest .wf-approve-seal').wait_for(timeout=4000)
-        page.locator('[data-node-id=global-job]').click()
-        assert page.locator('.wf-merge-row').count()==3
-        assert page.locator('.wf-merge-actions button').all_inner_texts()==['撤回','撤回']
+        page.locator('[data-node-id=global-job] [data-flow-action=merge-open]').click()
+        assert page.locator('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').count()==3
+        assert page.locator('[data-merge-queue] .wf-restore-btn').all_inner_texts()==['撤回','撤回']
         page.locator('[data-flow-action=merge-cancel]').last.click()
         assert page.evaluate('writes.length===0')
         page.locator('[data-flow-action=merge-confirm]').click()
-        page.wait_for_function("queue.length===1 && document.querySelectorAll('.wf-merge-row').length===2")
+        page.wait_for_function("queue.length===1 && document.querySelectorAll('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').length===2")
         assert page.evaluate("writes.length===1 && writes[0][0]==='cancel_session_queued_message' && queue[0].source_label==='second'")
         print('Offline preview PASS',dest)
     browser.close()
