@@ -559,7 +559,7 @@
   var CROSS_SESSION_GRACE_MS = 15 * 60 * 1e3;
   var INBOX_IDLE_WRAP_MS = 24 * 3600 * 1e3;
   var MAX_STANDALONE_HISTORY_MESSAGES = 2e3;
-  var MAX_STANDALONE_HISTORY_PAGES = 16;
+  var MAX_STANDALONE_HISTORY_PAGES = Math.ceil(MAX_STANDALONE_HISTORY_MESSAGES / 120);
   var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
   var INDEX_BACKOFF_STEPS_MS = [2e3, 4e3, 8e3, 15e3];
   var MAX_TURN_COUNT_PAGES = 12;
@@ -1036,7 +1036,13 @@
     if (protectedIds && (protectedIds.has(node.id) || node.sessionId && protectedIds.has(node.sessionId) || node.rawSessionId && protectedIds.has(node.rawSessionId))) {
       return false;
     }
-    const hasNewerActiveDispatch = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0) && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0) && !["stopped", "interrupted", "error"].includes(node.phase);
+    const ts = Number(node.lastActivityAt || node.startedAt || 0);
+    const isCollabPermanent = node.kind === "worker" || Boolean(node.isNestedOrcaLead) || String(node.orcaRole || "").toLowerCase() === "lead";
+    const isIndependentSession = !isCollabPermanent && (node.kind === "ticket" || node.kind === "session" && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion);
+    const isStaleCompletedInboxTicket = Boolean(
+      isIndependentSession && !node.archived && !node.isCurrentSession && node.phase === "done" && Number(node.queuedCount || 0) === 0 && (!Array.isArray(node.pendingInteractions) || node.pendingInteractions.length === 0) && node.outcome !== "failed" && node.outcome !== "interrupted" && node.outcome !== "cancelled" && node.reviewStatus !== "needs_fix" && node.reviewStatus !== "rejected" && !["blocked", "needs_fix", "rejected", "error"].includes(node.lastReportStatus) && ts > 0 && nowMs - ts > INBOX_IDLE_WRAP_MS
+    );
+    const hasNewerActiveDispatch = !node.archived && !isStaleCompletedInboxTicket && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0) && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0) && !["stopped", "interrupted", "error"].includes(node.phase);
     if (hasNewerActiveDispatch) {
       return false;
     }
@@ -1046,11 +1052,9 @@
       return false;
     }
     if (node.isCurrentSession) return false;
-    if (node.kind === "worker" || node.isNestedOrcaLead || String(node.orcaRole || "").toLowerCase() === "lead") {
+    if (isCollabPermanent) {
       return Boolean(node.archived);
     }
-    const ts = Number(node.lastActivityAt || node.startedAt || 0);
-    const isIndependentSession = node.kind === "ticket" || node.kind === "session" && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion;
     if (isIndependentSession) {
       if (!node.archived) {
         if (ts > 0 && nowMs - ts > INBOX_IDLE_WRAP_MS) {
@@ -1330,7 +1334,9 @@
           dirty: true,
           hasInitialLoad: false,
           historyHasMore: false,
+          historyExhausted: false,
           leadHistoryPruned: false,
+          lastKnownCompanionRoot: null,
           observedHumanMsgIds: /* @__PURE__ */ new Set(),
           maxObservedLeadRounds: 0,
           indexDegraded: false,
@@ -1881,10 +1887,12 @@
       return res.map;
     }
     function finalizeLeadHistoryCache(cache, receipts, maxCachedMessages = 600) {
-      for (const row of cache.messagesById.values()) {
-        if (row.role === "tool_use" && row.toolUseId && receipts.has(row.toolUseId)) {
-          const rec = receipts.get(row.toolUseId);
-          cache.messagesById.set(rec.id, rec);
+      if (receipts && receipts.size > 0) {
+        for (const row of cache.messagesById.values()) {
+          if (row.role === "tool_use" && row.toolUseId && receipts.has(row.toolUseId)) {
+            const rec = receipts.get(row.toolUseId);
+            cache.messagesById.set(rec.id, rec);
+          }
         }
       }
       if (cache.messagesById.size > maxCachedMessages) {
@@ -1892,6 +1900,7 @@
         const recent = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, keepCount);
         cache.messagesById = new Map(recent.map((m) => [m.id, m]));
         cache.leadHistoryPruned = true;
+        cache.historyExhausted = false;
       }
       const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
       cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
@@ -1918,17 +1927,23 @@
         throw new Error(res.error || "History unavailable");
       }
       cache.retryAt = 0;
-      if (forceRefresh) cache.messagesById.clear();
+      if (forceRefresh) {
+        cache.messagesById.clear();
+        cache.historyExhausted = false;
+        cache.leadHistoryPruned = false;
+      }
       let pageHasMore = false;
       let nextCursor = "";
+      let page1RowsCount = 0;
+      let page1TouchedExisting = false;
       if (res.ok) {
         const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+        page1RowsCount = rows.length;
         pageHasMore = Boolean(res.data?.hasMore);
         nextCursor = String(res.data?.nextCursor || res.data?.next_cursor || "").trim();
-        if (pageHasMore) cache.historyHasMore = true;
-        else if (forceRefresh || !cache.leadHistoryPruned) cache.historyHasMore = false;
         for (const row of rows) {
           if (!row || !row.id) continue;
+          if (cache.messagesById.has(row.id)) page1TouchedExisting = true;
           if (isRealHumanUserMessage(row)) {
             cache.observedHumanMsgIds.add(String(row.id));
           }
@@ -1939,23 +1954,26 @@
           cache.messagesById.set(row.id, row);
         }
       }
-      finalizeLeadHistoryCache(cache, receipts, 600);
-      return { requestId, pageHasMore, nextCursor, receipts };
+      return { requestId, pageHasMore, nextCursor, receipts, page1RowsCount, page1TouchedExisting, forceRefresh: Boolean(forceRefresh) };
     }
     async function syncLeadHistoryMorePages(cache, page1Info) {
       if (!page1Info || !page1Info.pageHasMore || !page1Info.nextCursor) return;
-      const { requestId, receipts } = page1Info;
+      const { requestId, receipts, forceRefresh } = page1Info;
       let cursor = page1Info.nextCursor;
       let pageHasMore = true;
       let pagesFetched = 1;
-      let fetchedRowsTotal = cache.messagesById.size;
+      let fetchedRowsTotal = Number(page1Info.page1RowsCount || 0);
+      let stitchedIntoExhaustedCache = false;
       const seenCursors = /* @__PURE__ */ new Set([cursor]);
       while (pagesFetched < MAX_STANDALONE_HISTORY_PAGES && fetchedRowsTotal < MAX_STANDALONE_HISTORY_MESSAGES) {
+        const remaining = MAX_STANDALONE_HISTORY_MESSAGES - fetchedRowsTotal;
+        if (remaining <= 0) break;
+        const pageLimit = Math.min(120, remaining);
         const res = await hostCall("cindy_helper", "get_chat_history", {
           session_ids: [cache.leadSessionId],
           roles: ["user", "tool_use", "tool_result"],
           order: "desc",
-          limit: 120,
+          limit: pageLimit,
           cursor,
           include_rewound: false,
           include_full_history: false
@@ -1969,16 +1987,18 @@
         const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
         pageHasMore = Boolean(res.data?.hasMore);
         let addedNew = 0;
+        let touchedExisting = false;
         for (const row of rows) {
           if (!row || !row.id) continue;
           fetchedRowsTotal += 1;
+          if (cache.messagesById.has(row.id)) touchedExisting = true;
           if (isRealHumanUserMessage(row)) {
             cache.observedHumanMsgIds.add(String(row.id));
           }
           if (row.role === "tool_result") {
             if (row.toolUseId && !receipts.has(row.toolUseId)) {
               receipts.set(row.toolUseId, row);
-              addedNew += 1;
+              if (!cache.messagesById.has(row.id)) addedNew += 1;
             }
             continue;
           }
@@ -1986,6 +2006,10 @@
             cache.messagesById.set(row.id, row);
             addedNew += 1;
           }
+        }
+        if (!forceRefresh && cache.historyExhausted && !cache.leadHistoryPruned && (touchedExisting || addedNew === 0)) {
+          stitchedIntoExhaustedCache = true;
+          break;
         }
         const nextCur = String(res.data?.nextCursor || res.data?.next_cursor || "").trim();
         if (!pageHasMore || !nextCur || seenCursors.has(nextCur) || rows.length === 0 || addedNew === 0) {
@@ -1995,12 +2019,18 @@
         seenCursors.add(nextCur);
         cursor = nextCur;
       }
-      cache.historyHasMore = Boolean(pageHasMore && (pagesFetched >= MAX_STANDALONE_HISTORY_PAGES || fetchedRowsTotal >= MAX_STANDALONE_HISTORY_MESSAGES || pageHasMore));
-      if (!pageHasMore) {
+      if (stitchedIntoExhaustedCache) {
+        cache.historyExhausted = true;
         cache.historyHasMore = false;
         cache.leadHistoryPruned = false;
+      } else if (!pageHasMore) {
+        cache.historyExhausted = true;
+        cache.historyHasMore = false;
+        cache.leadHistoryPruned = false;
+      } else {
+        cache.historyExhausted = false;
+        cache.historyHasMore = true;
       }
-      finalizeLeadHistoryCache(cache, receipts, MAX_STANDALONE_HISTORY_MESSAGES);
     }
     async function openingMessage(id) {
       const cached = openingBySession.get(id);
@@ -3587,12 +3617,41 @@ ${String(tasks[i] || "")}`.trim() : brief;
       syncCompanionNamesIntoIndex(sessionIndexMap);
       if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
       const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
-      if (syncPage1Info && syncPage1Info.pageHasMore && syncPage1Info.nextCursor && !isCompanionRoot(selfIndexMeta)) {
-        await syncLeadHistoryMorePages(cache, syncPage1Info);
-        if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
-      }
       const wasIndexDegraded = Boolean(cache.indexDegraded || cache.lastSnapshot?.degraded);
       const isIndexDegraded = Boolean(indexResult.degraded);
+      const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
+      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      if (isCompanionRoot(selfIndexMeta) || isCompanionRoot(selfDigest)) {
+        cache.lastKnownCompanionRoot = true;
+      } else if (!isIndexDegraded && selfIndexMeta && !isCompanionRoot(selfIndexMeta) && !isCompanionRoot(selfDigest)) {
+        cache.lastKnownCompanionRoot = false;
+      }
+      const isConfirmedStandalone = Boolean(
+        !isIndexDegraded && selfIndexMeta && !isCompanionRoot(selfIndexMeta) && !isCompanionRoot(selfDigest) && cache.lastKnownCompanionRoot !== true
+      );
+      if (syncPage1Info) {
+        if (isConfirmedStandalone) {
+          if (!syncPage1Info.pageHasMore) {
+            cache.historyExhausted = true;
+            cache.historyHasMore = false;
+            cache.leadHistoryPruned = false;
+          } else if (!syncPage1Info.forceRefresh && cache.historyExhausted && !cache.leadHistoryPruned && syncPage1Info.page1TouchedExisting && Boolean(syncPage1Info.nextCursor)) {
+            cache.historyHasMore = false;
+            cache.leadHistoryPruned = false;
+          } else if (syncPage1Info.nextCursor) {
+            await syncLeadHistoryMorePages(cache, syncPage1Info);
+            if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+          } else {
+            cache.historyExhausted = false;
+            cache.historyHasMore = true;
+          }
+          finalizeLeadHistoryCache(cache, syncPage1Info.receipts, MAX_STANDALONE_HISTORY_MESSAGES + 200);
+        } else {
+          cache.historyExhausted = !syncPage1Info.pageHasMore && !cache.leadHistoryPruned;
+          cache.historyHasMore = Boolean(syncPage1Info.pageHasMore || cache.leadHistoryPruned);
+          finalizeLeadHistoryCache(cache, syncPage1Info.receipts, 600);
+        }
+      }
       if (!shouldSyncHist && needsLivePoll || wasIndexDegraded !== isIndexDegraded || isIndexDegraded && indexRetryDue) {
         cache.revision = ++serial;
       }
@@ -3603,7 +3662,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
         minRounds: Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size),
         atLeast: Boolean(cache.historyHasMore || cache.leadHistoryPruned)
       };
-      const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
       let upstream = detectUpstreamParent(
         orderedMessages,
         selfDigest,
