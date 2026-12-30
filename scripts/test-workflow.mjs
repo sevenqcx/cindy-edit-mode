@@ -1284,7 +1284,7 @@ import {
 // 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.17.4');
+  assert.equal(manifest.version, '3.17.5');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.mcpApps.host.views[0].title, '协同编辑台');
   assert.equal(manifest.mcpApps.host.contributions[0].title, '协同编辑台');
@@ -3980,7 +3980,7 @@ import {
   assert.equal(bfSnap.lead.workerCount, 1);
 }
 
-console.log('ALL V3.17.4 WORKFLOW TESTS PASSED (44/44)');
+console.log('ALL V3.17.5 WORKFLOW TESTS PASSED (44/44)');
 
 await import('../tests/companion-follow.mjs');
 

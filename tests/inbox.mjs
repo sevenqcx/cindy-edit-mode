@@ -545,3 +545,208 @@ for (const risk of ['running', 'queued', 'waiting', 'pinned', 'staleLeadRunning'
   else assert.equal(res.reason, 'ACTIVE_CHILDREN', risk);
 }
 console.log('v3.17.3 historical remnant & stale-archived bridge PASS: static errored/stopped/interrupted/multi-parent/stale-lead allow archive; running/queued/waiting/pinned hard-block');
+
+// v3.17.5: Scoped epoch detection & unified session/task stamp comparison.
+// Unrelated background session activity, companion heartbeats, and unrelated ui-consumers
+// churn must NEVER falsely trigger STALE; real target/child events, dropped queues, late
+// child dispatches, and real non-heartbeat companion approvals must still 100% hard-block.
+function setupV3175(opts = {}) {
+  const task = (id, extra = {}) => ({
+    id, kind: 'task', title: id, phase: 'completed', section: 'inbox', status: 'active',
+    lastActivityAt: '2026-12-30T08:00:00Z', userSendAt: 100, source: 'desktop', ...extra,
+  });
+  const rows = [
+    task('solo', { title: '独立已完工任务', attention: true, unread: true }),
+    task('main', { title: '主控已完工任务', attention: true, unread: true }),
+    task('child1', { title: '已完工子工单', parentSessionId: 'main', section: null, userSendAt: null }),
+    task('zh', { kind: 'companion', source: 'bot', companion: { id: 'bot', role: 'canonical' }, phase: 'idle', section: null }),
+    task('owned', { title: '伙伴名下任务', companion: { id: 'bot', role: 'clone' }, attention: true, unread: true }),
+    task('bg1', { title: '无关后台任务1', phase: 'running', section: 'working' }),
+    task('bg2', { title: '无关后台任务2', phase: 'running', section: 'working' }),
+    task('bg3', { title: '无关后台任务3', phase: 'running', section: 'working' }),
+    task('bg4', { title: '无关后台任务4', phase: 'running', section: 'working' }),
+    task('bg5', { title: '无关后台任务5', phase: 'running', section: 'working' }),
+    task('fg', { section: null, phase: 'idle', isCurrent: true }),
+  ];
+  const get = id => rows.find(r => r.id === id);
+  const f = {
+    rows, get, task, batches: [], writes: [],
+    interactions: [],
+    failCompanions: false,
+    sessionStampOverride: {},
+    omitTaskStamp: new Set(),
+    visibleSet: new Set(['fg']),
+    visibleSeq: 0,
+    visibleRevById: new Map(),
+    uiConsumerHeartbeatCount: 0,
+    onReadHook: null,
+  };
+  f.touchVisible = (sid, visible) => {
+    const had = f.visibleSet.has(sid);
+    if (visible) f.visibleSet.add(sid);
+    else f.visibleSet.delete(sid);
+    if (had !== visible) f.visibleRevById.set(sid, ++f.visibleSeq);
+    f.uiConsumerHeartbeatCount++;
+  };
+  const host = {
+    async call(_, tool, a) {
+      const id = a.session_id || a.session_ids?.[0], t = get(id);
+      const ok = data => ({ structuredContent: { ok: true, ...data } });
+      f.onReadHook?.(tool, a, engine);
+      if (tool === 'list_sessions') {
+        return ok({
+          sessions: rows.map(({ phase, section, ownerBotId, ...r }) => ({
+            ...r,
+            lastActivityAt: f.sessionStampOverride[r.id] ?? r.lastActivityAt,
+          })),
+        });
+      }
+      if (tool === 'list_tasks') {
+        return ok({
+          tasks: rows
+            .filter(r => !r.orcaRole && r.status !== 'archived' && (!a.origin_session_id || r.parentSessionId === a.origin_session_id))
+            .map(r => {
+              if (!f.omitTaskStamp.has(r.id)) return r;
+              const copy = { ...r };
+              delete copy.lastActivityAt;
+              return copy;
+            }),
+        });
+      }
+      if (tool === 'get_chat_history') {
+        const msgs = f.messages?.[id] || [];
+        return ok({ messages: (a.order === 'asc' ? msgs : msgs.slice().reverse()).slice(0, a.limit) });
+      }
+      if (tool === 'list_session_queue') {
+        return ok({ session_id: id, active: t?.phase === 'running', queued_count: 0, queue: [], phase: t?.phase || 'completed' });
+      }
+      if (tool === 'get_task_digest') {
+        return ok({ session_id: id, phase: t?.phase === 'running' ? 'running' : 'finished', queued_count: 0, pending_question: null });
+      }
+      if (tool === 'complete_sessions') {
+        f.batches.push(a.session_ids);
+        f.writes.push(...a.session_ids);
+        const changed = a.session_ids.map(sid => {
+          const row = get(sid);
+          row.section = 'archived';
+          row.status = 'archived';
+          return { session_id: sid, mode: 'archived' };
+        });
+        return ok({ count: changed.length, changed });
+      }
+      throw Error(tool);
+    },
+  };
+  const engine = createFlowEngine({
+    isVisible: id => f.visibleSet.has(id),
+    visibleRevision: () => f.uiConsumerHeartbeatCount,
+    visibleSeq: () => f.visibleSeq,
+    visibleRevisionFor: id => f.visibleRevById.get(id) || 0,
+    visibleEvictedSeq: () => 0,
+    cindy: {
+      host,
+      companions: {
+        list: async () => {
+          if (f.failCompanions) throw Error('companion list offline');
+          return { companions: [{ id: 'bot', name: '文稿伙伴 📖', interactions: f.interactions }] };
+        },
+      },
+    },
+    fetch: async () => Response.json({}),
+  });
+  engine.updateForegroundSession('fg', '');
+  f.engine = engine;
+  f.run = async (action, extra = {}) => (await engine.handleFlowOverview({ action, force: true, ...extra })).payload;
+  f.dismiss = async targetId => {
+    const view = await f.run('read');
+    const node = view.nodes.find(n => n.sessionId === targetId);
+    assert(node, 'node must be visible before dismiss: ' + targetId);
+    return f.run('dismiss', { target: targetId, id: String(node.lastActivityAt) });
+  };
+  return f;
+}
+
+// 1. Heavy unrelated background session traffic + companion heartbeats + ui-consumers churn
+// during single-card AND cascade dismiss MUST succeed 100% with zero false STALE.
+for (const targetId of ['solo', 'main']) {
+  const f = setupV3175();
+  const view = await f.run('read');
+  const node = view.nodes.find(n => n.sessionId === targetId);
+  let ticks = 0;
+  f.onReadHook = (tool, _args, eng) => {
+    if (!['get_task_digest', 'list_sessions', 'list_tasks', 'list_session_queue'].includes(tool)) return;
+    const bgId = 'bg' + ((ticks++ % 5) + 1);
+    eng.handleHostEvent({ type: 'event', name: 'did-tool-execution', data: { sessionId: bgId, eventType: 'tool_use', payload: { toolName: 'search' } } });
+    eng.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: bgId, role: 'assistant', content: '流式输出中' } });
+    eng.handleHostEvent({ type: 'event', name: 'did-session-updated', data: { sessionId: bgId, title: '无关会话更新' } });
+    eng.handleHostEvent({ type: 'event', name: 'did-task-state-changed', data: { sessionId: bgId, state: { phase: 'running' } } });
+    eng.handleCompanionsChanged({ type: 'companions-changed', reason: 'heartbeat', seq: ticks });
+    f.uiConsumerHeartbeatCount++;
+    f.touchVisible(bgId, ticks % 2 === 1);
+    eng.handleHostEvent({ type: 'event', name: 'did-session-switched', data: { sessionId: bgId } });
+  };
+  const res = await f.run('dismiss', { target: targetId, id: String(node.lastActivityAt) });
+  assert.equal(res.mode, 'archived', 'noisy unrelated events must not trigger false STALE: ' + targetId);
+  assert.deepEqual(f.batches, [targetId === 'main' ? ['child1', 'main'] : ['solo']], targetId);
+  assert.ok(ticks >= 4, 'must have injected multiple unrelated event waves during safePlan');
+}
+
+// 2. Precise interception guards: real target/child events, dropped overflow, child focus/visibility,
+// late child dispatch (with or without event), and real non-heartbeat companion approvals MUST block.
+for (const scenario of [
+  { name: 'targetMessage', target: 'main', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: 'main', role: 'user' } }) },
+  { name: 'targetTool', target: 'solo', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-tool-execution', data: { sessionId: 'solo', eventType: 'tool_use' } }) },
+  { name: 'targetTaskState', target: 'solo', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-task-state-changed', data: { sessionId: 'solo', state: { phase: 'running' } } }) },
+  { name: 'targetUpdated', target: 'solo', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-session-updated', data: { sessionId: 'solo' } }) },
+  { name: 'childMessage', target: 'main', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: 'child1', role: 'user' } }) },
+  { name: 'childTaskState', target: 'main', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-task-state-changed', data: { sessionId: 'child1', state: { phase: 'running' } } }) },
+  { name: 'childTransientVisible', target: 'main', expected: 'STALE', inject: (f) => { f.touchVisible('child1', true); f.touchVisible('child1', false); } },
+  { name: 'childTransientForeground', target: 'main', expected: 'STALE', inject: (f, eng) => { eng.handleHostEvent({ type: 'event', name: 'did-session-switched', data: { sessionId: 'child1' } }); eng.handleHostEvent({ type: 'event', name: 'did-session-switched', data: { sessionId: 'bg1' } }); } },
+  { name: 'droppedOverflow', target: 'solo', expected: 'STALE', inject: (_f, eng) => eng.handleHostEvent({ type: 'event', dropped: 3, name: 'did-tool-execution', data: { sessionId: 'bg1' } }) },
+  { name: 'lateChildWithEvent', target: 'main', expected: 'STALE', inject: (f, eng) => eng.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: 'new-sub', agentMeta: { origin: { kind: 'session', senderSessionId: 'main' } } } }) },
+  { name: 'lateChildSilent', target: 'main', expected: 'ACTIVE_CHILDREN', inject: (f) => { if (!f.get('late-sub')) f.rows.push(f.task('late-sub', { parentSessionId: 'main', phase: 'running', section: 'working', userSendAt: null })); } },
+  { name: 'companionPendingApproval', target: 'owned', expected: 'PENDING_APPROVAL', inject: (f, eng) => { f.interactions = [{ ref: 'appr-1', kind: 'permission', title: '确认操作' }]; eng.handleCompanionsChanged({ type: 'companions-changed', reason: 'interaction_created', seq: 9 }); } },
+  { name: 'companionRefreshFailed', target: 'owned', expected: 'PENDING_APPROVAL', inject: (f, eng) => { f.failCompanions = true; eng.handleCompanionsChanged({ type: 'companions-changed', reason: 'interaction_created', seq: 10 }); } },
+]) {
+  const f = setupV3175();
+  if (scenario.target === 'owned') f.get('zh').phase = 'running';
+  const view = await f.run('read');
+  const node = view.nodes.find(n => n.sessionId === scenario.target);
+  let fired = false;
+  f.onReadHook = (tool, args, eng) => {
+    if (!fired && tool === 'get_task_digest' && args.session_id === scenario.target) {
+      fired = true;
+      scenario.inject(f, eng);
+    }
+  };
+  const res = await f.run('dismiss', { target: scenario.target, id: String(node.lastActivityAt) });
+  assert.deepEqual(f.batches, [], 'must zero-write on ' + scenario.name);
+  assert.equal(res.code, 'UNVERIFIED', scenario.name);
+  assert.equal(res.reason, scenario.expected, scenario.name);
+}
+
+// 3. session.lastActivityAt > task.lastActivityAt (and omitted task.lastActivityAt) must NOT false-STALE;
+// genuine unseen session timestamp advance after read MUST still reject with STALE.
+for (const mode of ['soloSkew', 'cascadeSkew', 'omitTaskStamp']) {
+  const f = setupV3175();
+  const targetId = mode === 'cascadeSkew' ? 'main' : 'solo';
+  f.sessionStampOverride[targetId] = '2026-12-30T08:05:00Z';
+  if (mode === 'cascadeSkew') f.sessionStampOverride.child1 = '2026-12-30T08:04:00Z';
+  if (mode === 'omitTaskStamp') f.omitTaskStamp.add('solo');
+  const res = await f.dismiss(targetId);
+  assert.equal(res.mode, 'archived', mode);
+  assert.deepEqual(f.batches, [targetId === 'main' ? ['child1', 'main'] : ['solo']], mode);
+}
+{
+  const f = setupV3175();
+  f.sessionStampOverride.solo = '2026-12-30T08:05:00Z';
+  const view = await f.run('read');
+  const node = view.nodes.find(n => n.sessionId === 'solo');
+  // Real unseen session update arrives after user saw the card
+  f.sessionStampOverride.solo = '2026-12-30T08:06:00Z';
+  const res = await f.run('dismiss', { target: 'solo', id: String(node.lastActivityAt) });
+  assert.deepEqual(f.batches, []);
+  assert.equal(res.code, 'UNVERIFIED');
+  assert.equal(res.reason, 'STALE');
+}
+console.log('v3.17.5 scoped epoch & stamp alignment PASS: unrelated noise/heartbeats/ui-consumers allowed; 13 precision guards & session>task stamp verified');

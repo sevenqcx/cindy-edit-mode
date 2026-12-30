@@ -5,7 +5,7 @@ import { sanitizeHumanText } from '../src/flow/humanizer.js';
 
 // 1. Manifest contract for v3.10.0 agent.companions + app-only interaction tools
 const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-assert.equal(manifest.version, '3.17.4');
+assert.equal(manifest.version, '3.17.5');
 assert.equal(manifest.name, '协同编辑台');
 assert.deepEqual(manifest.agent, { observe: true, tasks: true, targets: true, companions: true, hostTools: ['history','control'] });
 assert.deepEqual(manifest.mcpApps.ui.tools.flow_interaction_detail.visibility, ['app']);

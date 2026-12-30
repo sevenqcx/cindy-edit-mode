@@ -1252,6 +1252,7 @@
   var key = (n) => "global-" + n;
   var workerSession = (t) => t.orcaRole === "worker" || (t.taskKind || t.task_kind) === "orca_worker";
   var stampMs = (value) => typeof value === "number" ? value : Date.parse(value) || 0;
+  var rowStampMs = (t) => Math.max(stampMs(t?.lastActivityAt), stampMs(t?.sessionStamp));
   var live = (p) => ["running", "queued", "waiting", "error", "needs_fix", "stopped", "interrupted"].includes(p);
   function dispatchSource(message) {
     const meta = message?.agentMeta, o = meta?.origin;
@@ -1307,9 +1308,22 @@
     }
     return { groups, links };
   }
-  function createOverview({ activity, humanOpening, rememberMenu, ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+  function createOverview({ activity, humanOpening, rememberMenu, ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, epochGuard, protectedRoot, now }) {
     let cached, updating, busy = false;
     const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
+    const captureEpoch = () => epochGuard ? epochGuard.capture() : { legacy: generation?.() };
+    const hasScopeChanged = (epoch, ids, allowCurrentId = "") => epochGuard ? epochGuard.hasScopeChanged(epoch, ids, allowCurrentId) : generation ? generation() !== epoch?.legacy : false;
+    const hasCompanionChanged = (epoch) => epochGuard ? epochGuard.hasCompanionChanged(epoch) : false;
+    const companionsUnverified = () => epochGuard ? epochGuard.companionsUnverified() : false;
+    const markCompanionsVerified = (epoch) => epochGuard?.markCompanionsVerified(epoch);
+    const planSnapshot = (p) => JSON.stringify({
+      target: p.target,
+      choices: p.choices,
+      stamp: p.stamp,
+      rawStamp: p.rawStamp,
+      ids: p.ids,
+      proof: p.proof
+    });
     const must = async (tool, args) => {
       const r = await read(tool, args);
       if (!r?.ok || !r.data || r.data.ok === false || incomplete(r.data, tool)) throw Error("Unavailable");
@@ -1363,6 +1377,7 @@
             companion: s.companion || task?.companion,
             parentSessionId: s.parentSessionId || s.parent_session_id || task?.parentSessionId,
             verified: true,
+            taskStamp: task?.lastActivityAt,
             sessionStamp: s.lastActivityAt
           });
         }
@@ -1432,7 +1447,7 @@
           messageCount: t.messageCount,
           kind: partner ? "partner" : worker ? "worker" : "ticket",
           pendingInteractions: interactions,
-          lastActivityAt: Math.max(stampMs(t.lastActivityAt), stampMs(t.sessionStamp))
+          lastActivityAt: rowStampMs(t)
         });
       }
       const active = new Set([...nodes.keys()].filter((id) => live(nodes.get(id).phase)));
@@ -1677,8 +1692,26 @@
     };
     const hasLiveWorkerSignal = (r, q) => !!(hasRunningSignal(r) || q && hasRunningSignal(q) || q && (q.active !== false || Number(q.queued_count) !== 0 || !Array.isArray(q.queue) || q.queue.length > 0 || q.graceful_stop_state) || Number(r?.queuedCount || r?.queued_count || 0) !== 0 || r?.tool_in_flight || r?.toolInFlight || r?.currentTurnActive || r?.current_turn_active || r?.active || r?.running || ["running", "queued"].includes(phase(r?.phase)) || ["running", "queued"].includes(phase(r?.activity?.phase)) || ["running", "queued"].includes(phase(q?.phase)));
     const hasWaitingWorkerSignal = (r, q) => !!(hasPendingSignal(r) || q && hasPendingSignal(q) || r && pending(r).length > 0 || r && ownerBlocked(r) || phase(r?.phase) === "waiting" || phase(r?.activity?.phase) === "waiting" || phase(q?.phase) === "waiting" || r?.pending_question || r?.pendingQuestion || r?.pending_approval || r?.pendingApproval || r?.pending_approvals?.length || r?.pendingApprovals?.length || r?.pending_interactions?.length || r?.pendingInteractions?.length);
+    async function verifyEpoch(epoch, scope, { allowCurrentId = "", orphan = false } = {}) {
+      const ids = scope?.ids || [];
+      const rows = scope?.rows || [];
+      if (hasScopeChanged(epoch, ids, allowCurrentId)) throw reject("STALE");
+      if (hasCompanionChanged(epoch)) {
+        await refresh(true);
+        if (hasScopeChanged(epoch, ids, allowCurrentId)) throw reject("STALE");
+        for (const row of rows) {
+          if (!row) continue;
+          if (orphan && orphanProtected(row)) {
+            throw reject(pending(row).length || ownerBlocked(row) ? "PENDING_APPROVAL" : "UNVERIFIED");
+          }
+          if (pending(row).length || ownerBlocked(row)) throw reject("PENDING_APPROVAL");
+        }
+        if (companionsUnverified()) throw reject("STALE");
+        markCompanionsVerified(epoch);
+      }
+    }
     async function safePlan(target, lastId = "", single = false) {
-      const epoch = generation();
+      const epoch = captureEpoch();
       if (!single && !local(foreground())) throw reject("STALE");
       const { index, view, active, evidence, nodes } = await collect(true);
       const waitingAncestors = await blockActiveAncestors(index, active, nodes);
@@ -1709,7 +1742,7 @@
           if (!local(sender) || sender === target || item.parentSessionId && sender !== item.parentSessionId) throw reject("PROTECTED");
         }
       }
-      if (!index.get(target)?.lastActivityAt) throw reject("STALE");
+      if (!rowStampMs(index.get(target))) throw reject("STALE");
       const checked = /* @__PURE__ */ new Set(), verifiedWorkers = /* @__PURE__ */ new Set(), verifiedBridges = /* @__PURE__ */ new Set();
       let denyReason = "";
       const note = (r) => {
@@ -1833,7 +1866,7 @@
         }
         if (cascade) {
           const session = evidence.get(id);
-          if (!session || session.status !== "active" || !allowedTaskSource(session.source) || !t.verified || t.kind !== "task" || !t.lastActivityAt || !eligible(id, t) || !eligible(id, session) || t.attention && !t.unread) {
+          if (!session || session.status !== "active" || !allowedTaskSource(session.source) || !t.verified || t.kind !== "task" || !rowStampMs(t) || !eligible(id, t) || !eligible(id, session) || t.attention && !t.unread) {
             if (isPinnedEntry(t) || isPinnedEntry(session)) note("PINNED");
             else if (hasPendingSignal(t) || hasPendingSignal(session)) note("PENDING_APPROVAL");
             else if (hasRunningSignal(t) || hasRunningSignal(session)) note(isChild ? "ACTIVE_CHILDREN" : "RUNNING");
@@ -1976,25 +2009,27 @@
       for (const { source: id, title } of ordered) {
         const t = index.get(id);
         const allowCurrent = single && id === target;
-        if (!t.lastActivityAt || !t.title || !allowCurrent && (id === foreground() || t.isCurrent) || isPinnedEntry(t) || !single && t.parentSessionId || workerSession(t) || protect(t) || !allowedTaskSource(t.source) || !await safe(id)) continue;
-        choices.push({ id, title, stamp: t.lastActivityAt });
+        if (!rowStampMs(t) || !t.title || !allowCurrent && (id === foreground() || t.isCurrent) || isPinnedEntry(t) || !single && t.parentSessionId || workerSession(t) || protect(t) || !allowedTaskSource(t.source) || !await safe(id)) continue;
+        choices.push({ id, title, stamp: rowStampMs(t) });
       }
-      if (lastId) {
-        const finalRows = await list("list_sessions", "sessions", sessionQuery);
-        const finalIndex = new Map(finalRows.filter(available).map((s) => [s.id, s]));
-        const connectedBridges = new Set(verifiedBridges);
+      const connectedBridges = new Set(verifiedBridges);
+      if (lineage) {
         const bridgeQueue = [...verifiedParent.values()];
         for (const wid of verifiedWorkers) {
-          for (const dp of lineage?.direct.get(wid) || []) bridgeQueue.push(dp);
+          for (const dp of lineage.direct.get(wid) || []) bridgeQueue.push(dp);
         }
         while (bridgeQueue.length) {
           const parent = bridgeQueue.pop();
-          if (!lineage?.bridges.has(parent) || connectedBridges.has(parent)) continue;
+          if (!lineage.bridges.has(parent) || connectedBridges.has(parent)) continue;
           connectedBridges.add(parent);
           const link = lineage.bridges.get(parent);
           if (link?.parent) bridgeQueue.push(link.parent);
           for (const cand of link?.candidates || []) bridgeQueue.push(cand);
         }
+      }
+      if (lastId) {
+        const finalRows = await list("list_sessions", "sessions", sessionQuery);
+        const finalIndex = new Map(finalRows.filter(available).map((s) => [s.id, s]));
         if (cascade) await lineage.recheck(finalRows, new Set([...connectedBridges].filter((id) => lineage.bridges.has(id))));
         for (const id of checked) {
           const s = finalIndex.get(id);
@@ -2002,7 +2037,7 @@
             throw reject(isPinnedEntry(s) ? "PINNED" : "STALE");
           }
           if (!s || ownerBlocked(s) || single && id === target && (partnerName(s) || protect(s)) || isPinnedEntry(s) || completionConflict(s) || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId) {
-            throw reject(isPinnedEntry(s) ? "PINNED" : "STALE");
+            throw reject(isPinnedEntry(s) ? "PINNED" : ownerBlocked(s) ? "PENDING_APPROVAL" : "STALE");
           }
         }
         for (const id of [...verifiedWorkers, ...verifiedBridges]) {
@@ -2036,7 +2071,9 @@
       if (inbox) {
         const rows = await list("list_tasks", "tasks", { view: "all", limit: 100 });
         for (const child of rows) {
-          if (checked.has(child.id) && (ownerBlocked(child) || phase(child.phase) !== "done" || completionConflict(child) || child.lastActivityAt !== index.get(child.id).lastActivityAt)) throw reject("STALE");
+          if (checked.has(child.id) && (ownerBlocked(child) || phase(child.phase) !== "done" || completionConflict(child) || child.lastActivityAt !== index.get(child.id).taskStamp)) {
+            throw reject(ownerBlocked(child) ? "PENDING_APPROVAL" : "STALE");
+          }
         }
         if (cascade) {
           for (const id of checked) {
@@ -2047,27 +2084,47 @@
           if (rows.some((t2) => !checked.has(t2.id) && parentIds(t2).some((x) => checked.has(x)))) throw reject("ACTIVE_CHILDREN");
         }
         const matches = rows.filter((t2) => t2.id === target), t = matches[0];
-        if (matches.length !== 1 || t.kind !== "task" || t.section !== "inbox" || excluded(t) || isPinnedEntry(t) || t.lastActivityAt !== index.get(target).lastActivityAt || ownerId(t) !== selected.ownerId || phase(t.phase) !== "done" || completionConflict(t) || protect(t) || t.attention && !t.unread) throw reject(isPinnedEntry(t) ? "PINNED" : "STALE");
+        if (matches.length !== 1 || t.kind !== "task" || t.section !== "inbox" || excluded(t) || isPinnedEntry(t) || t.lastActivityAt !== index.get(target).taskStamp || ownerId(t) !== selected.ownerId || phase(t.phase) !== "done" || completionConflict(t) || protect(t) || t.attention && !t.unread) {
+          throw reject(isPinnedEntry(t) ? "PINNED" : ownerBlocked(t) || t.attention && !t.unread ? "PENDING_APPROVAL" : "STALE");
+        }
       }
-      if (generation() !== epoch) throw reject("STALE");
+      const scopeIds = /* @__PURE__ */ new Set([target, ...checked, ...verifiedWorkers, ...verifiedBridges, ...connectedBridges]);
+      if (lastId) scopeIds.add(lastId);
+      for (const pid of verifiedParent.values()) if (pid) scopeIds.add(pid);
+      for (const r of merge?.rows || []) if (r?.source) scopeIds.add(r.source);
+      for (const id of [...scopeIds]) {
+        const row = index.get(id);
+        if (row?.parentSessionId) scopeIds.add(row.parentSessionId);
+        if (row?.inferredLead) scopeIds.add(row.inferredLead);
+      }
+      const scope = {
+        ids: [...scopeIds],
+        rows: [.../* @__PURE__ */ new Set([target, ...checked, ...verifiedWorkers, ...verifiedBridges])].map((id) => index.get(id)).filter(Boolean)
+      };
+      await verifyEpoch(epoch, scope, { allowCurrentId: single ? target : "" });
       const ids = cascade ? [...checked] : [target];
+      const targetRow = index.get(target);
       return {
         target,
         choices,
-        stamp: index.get(target).lastActivityAt,
+        stamp: rowStampMs(targetRow),
+        rawStamp: [targetRow.taskStamp, targetRow.sessionStamp],
         ids,
+        scope,
         proof: [
-          ...ids.map((id) => [id, verifiedParent.get(id), index.get(id).lastActivityAt, index.get(id).sessionStamp]),
+          ...ids.map((id) => [id, verifiedParent.get(id), index.get(id).taskStamp, index.get(id).sessionStamp]),
           ...[...verifiedWorkers].sort().map((id) => ["worker", id, verifiedParent.get(id), index.get(id).sessionStamp]),
           ...[...verifiedBridges].sort().map((id) => ["bridge", id, verifiedParent.get(id), index.get(id).sessionStamp])
         ]
       };
     }
     async function dismissOrphan(node) {
-      const target = node.sessionId, epoch = generation();
+      const target = node.sessionId, epoch = captureEpoch();
       const blocked = { code: "UNVERIFIED" };
       const args = { session_id: target };
-      const current = () => foreground() !== target && generation() === epoch;
+      let orphanParent = "";
+      const orphanScopeIds = () => orphanParent ? [target, orphanParent] : [target];
+      const current = () => foreground() !== target && (!orphanParent || foreground() !== orphanParent) && !hasScopeChanged(epoch, orphanScopeIds(), "");
       if (!current() || node.groupedApproval || node.pendingInteractions?.length || node.isCoordinating || cached.view.links.some((pair) => pair.includes(node.id))) return blocked;
       const [sessions, tasks, children, history] = await Promise.all([
         list("list_sessions", "sessions", sessionQuery),
@@ -2112,6 +2169,8 @@
       }
       const [parent] = ids;
       if (ids.size !== 1 || !local(parent) || [target, foreground()].includes(parent)) return blocked;
+      orphanParent = parent;
+      if (!current()) return blocked;
       const all = [...sessions, ...tasks];
       if (all.some((x) => available(x) && (x.id === parent || parents(x).includes(target)))) return blocked;
       const unlinked = sessions.filter((x) => x.id !== target && available(x) && workerSession(x) && !parents(x).length);
@@ -2143,6 +2202,11 @@
       const known = new Map(unlinked.map((x) => [x.id, JSON.stringify(x)]));
       const final = latest.filter((x) => x.id === target);
       if (!validListing(latestTasks) || final.length !== 1 || JSON.stringify(final[0]) !== JSON.stringify(t) || dispatched.some(available) || !current() || orphanProtected(t) || latest.some((x) => available(x) && (x.id === parent || parents(x).includes(target) || x.id !== target && workerSession(x) && !parents(x).length && known.get(x.id) !== JSON.stringify(x)))) return blocked;
+      if (hasCompanionChanged(epoch)) {
+        await refresh(true);
+        if (!current() || orphanProtected(t) || pending(t).length || task && (orphanProtected(task) || pending(task).length) || companionsUnverified()) return blocked;
+        markCompanionsVerified(epoch);
+      }
       try {
         const receipt = completionReceipt(await write("complete_sessions", { session_ids: [target] }), target);
         return receipt.mode ? receipt : { code: "HOST_REFUSED" };
@@ -2168,7 +2232,7 @@
               phase: "done",
               isCoordinating: false,
               pendingInteractions: [],
-              lastActivityAt: stampMs(finished.lastActivityAt)
+              lastActivityAt: rowStampMs(finished)
             });
             const node = view.nodes.at(-1);
             const base = baseline(node, finished);
@@ -2228,13 +2292,15 @@
           }
           if (!["ticket", "session"].includes(node.kind)) return fail("PROTECTED");
           if (node.section !== void 0 && !node.inbox) return fail("PROTECTED");
-          const epoch = generation(), started = now();
+          const epoch = captureEpoch(), started = now();
           const plan = await safePlan(target, target, true);
-          if (plan.choices.length !== 1 || generation() !== epoch || (node.inbox ? inboxProtected : (t) => protectedRoot(t, { allowCurrent: true }))(plan.choices[0]) || stampMs(plan.stamp) !== node.lastActivityAt) return fail("STALE");
+          await verifyEpoch(epoch, plan.scope, { allowCurrentId: target });
+          if (plan.choices.length !== 1 || (node.inbox ? inboxProtected : (t) => protectedRoot(t, { allowCurrent: true }))(plan.choices[0]) || stampMs(plan.stamp) !== node.lastActivityAt) return fail("STALE");
           const ids = plan.ids;
           if (ids.length > 1) {
             const fresh2 = await safePlan(target, target, true);
-            if (JSON.stringify(fresh2) !== JSON.stringify(plan) || generation() !== epoch || ids.length > MAX_COMPLETIONS || ids.at(-1) !== target || ids.slice(0, -1).some((cid) => cid === foreground() || protectedRoot({ id: cid })) || protectedRoot({ id: target }, { allowCurrent: true })) return fail("STALE");
+            await verifyEpoch(epoch, fresh2.scope, { allowCurrentId: target });
+            if (planSnapshot(fresh2) !== planSnapshot(plan) || ids.length > MAX_COMPLETIONS || ids.at(-1) !== target || ids.slice(0, -1).some((cid) => cid === foreground() || protectedRoot({ id: cid })) || protectedRoot({ id: target }, { allowCurrent: true })) return fail("STALE");
           }
           if (now() - started > 25e3) return fail("STALE");
           cached = null;
@@ -2253,13 +2319,14 @@
             approvals.set(target, { plan, at: now() });
             return reply({ choices: plan.choices });
           }
-          if (!old2 || now() - old2.at > 6e4 || !plan.choices.length || JSON.stringify(plan) !== JSON.stringify(old2.plan) || JSON.stringify(args.choices) !== JSON.stringify(plan.choices) || plan.choices.some((x) => x.id === foreground())) return fail();
+          if (!old2 || now() - old2.at > 6e4 || !plan.choices.length || planSnapshot(plan) !== planSnapshot(old2.plan) || JSON.stringify(args.choices) !== JSON.stringify(plan.choices) || plan.choices.some((x) => x.id === foreground())) return fail();
           const done = [];
           for (const item of plan.choices) {
             try {
-              const epoch = generation();
+              const epoch = captureEpoch();
               const latest = await safePlan(target, item.id);
-              if (!latest.choices.some((x) => JSON.stringify(x) === JSON.stringify(item)) || latest.stamp !== plan.stamp || generation() !== epoch || protectedRoot(item) || foreground() === item.id || now() - old2.at > 6e4) break;
+              await verifyEpoch(epoch, latest.scope, { allowCurrentId: "" });
+              if (!latest.choices.some((x) => JSON.stringify(x) === JSON.stringify(item)) || latest.stamp !== plan.stamp || JSON.stringify(latest.rawStamp) !== JSON.stringify(plan.rawStamp) || protectedRoot(item) || foreground() === item.id || now() - old2.at > 6e4) break;
               const raw2 = await write("complete_sessions", { session_ids: [item.id] });
               if (!completionReceipt(raw2, item.id).mode) break;
               done.push(item.id);
@@ -3073,7 +3140,63 @@
     const liveTaskState = new BoundedMap(512);
     const liveWorkerTrail = new BoundedMap(512);
     let indexGeneration = 0;
-    let overviewGeneration = 0;
+    let droppedGeneration = 0;
+    let companionChangeGeneration = 0;
+    let sessionEventSeq = 0;
+    let evictedSessionEventSeq = 0;
+    let evictedForegroundTouchSeq = 0;
+    const sessionEventSeqById = /* @__PURE__ */ new Map();
+    const foregroundTouchSeqById = /* @__PURE__ */ new Map();
+    function recordSeq(map, rawSid, seq, limit, onEvict) {
+      if (!rawSid) return;
+      map.delete(rawSid);
+      map.set(rawSid, seq);
+      if (map.size > limit) {
+        const oldestKey = map.keys().next().value;
+        const oldestSeq = map.get(oldestKey) || 0;
+        map.delete(oldestKey);
+        onEvict(oldestSeq);
+      }
+    }
+    function touchSessionEvent(sid) {
+      const raw = parseScopedSessionId(sid).rawSessionId;
+      if (!raw) return;
+      recordSeq(sessionEventSeqById, raw, ++sessionEventSeq, 1024, (oldSeq) => {
+        if (oldSeq > evictedSessionEventSeq) evictedSessionEventSeq = oldSeq;
+      });
+    }
+    function touchSessionEventWithRelated(sid, data = null) {
+      const raw = parseScopedSessionId(sid).rawSessionId;
+      if (raw) {
+        touchSessionEvent(raw);
+        const linked = workerToLeads.get(raw);
+        if (linked) {
+          for (const leadId of linked) touchSessionEvent(leadId);
+        }
+      }
+      if (data && typeof data === "object") {
+        const origin = data.agentMeta?.origin;
+        const state = data.state && typeof data.state === "object" ? data.state : null;
+        for (const rel of [
+          data.parentSessionId,
+          data.parent_session_id,
+          data.originSessionId,
+          data.origin_session_id,
+          data.leadSessionId,
+          data.orcaLeadSessionId,
+          state?.parentSessionId,
+          state?.parent_session_id,
+          state?.originSessionId,
+          state?.origin_session_id,
+          state?.leadSessionId,
+          state?.orcaLeadSessionId,
+          origin?.senderSessionId,
+          origin?.leadSessionId
+        ]) {
+          if (typeof rel === "string" && rel.trim()) touchSessionEvent(rel);
+        }
+      }
+    }
     let sessionIndexCache = {
       map: /* @__PURE__ */ new Map(),
       fetchedAt: 0,
@@ -3108,6 +3231,12 @@
           seq: foregroundSession.seq + 1,
           updatedAt: getNow()
         };
+        if (sidChanged) {
+          const rawFg = parseScopedSessionId(sid).rawSessionId;
+          recordSeq(foregroundTouchSeqById, rawFg, ++sessionEventSeq, 512, (oldSeq) => {
+            if (oldSeq > evictedForegroundTouchSeq) evictedForegroundTouchSeq = oldSeq;
+          });
+        }
       }
       return foregroundSession;
     }
@@ -3177,7 +3306,8 @@
       lastListAt: 0,
       lastSignature: "",
       heartbeatTimer: null,
-      listInFlight: null
+      listInFlight: null,
+      lastFetchGen: -1
     };
     function hasCompanionsApi() {
       const c = getCindy();
@@ -3328,12 +3458,18 @@
       if (!force && companionsState.lastListAt > 0 && now - companionsState.lastListAt < COMPANION_LIST_COOLDOWN_MS) {
         return false;
       }
-      if (companionsState.listInFlight) return companionsState.listInFlight;
+      if (companionsState.listInFlight) {
+        const reqGen = companionChangeGeneration;
+        const inFlightRes = await companionsState.listInFlight;
+        if (!force || companionsState.lastFetchGen >= reqGen) return inFlightRes;
+      }
       const c = getCindy();
+      const fetchGen = companionChangeGeneration;
       companionsState.listInFlight = (async () => {
         try {
           const res = await c.companions.list();
           companionsState.verified = Array.isArray(res?.companions) && res.ok !== false;
+          companionsState.lastFetchGen = fetchGen;
           const rawList = Array.isArray(res?.companions) ? res.companions : [];
           const nextMap = /* @__PURE__ */ new Map();
           const normalized = [];
@@ -3405,7 +3541,6 @@
       }
     }
     function handleCompanionsChanged(msg) {
-      overviewGeneration++;
       if (!msg || msg.type !== "companions-changed" || !hasCompanionsApi() || companionsState.denied) return;
       if (companionsState.subscriptionId && msg.subscriptionId && msg.subscriptionId !== companionsState.subscriptionId) {
         return;
@@ -3416,9 +3551,11 @@
             companionsState.heartbeatTimer = null;
             void refreshCompanions(true);
           }, COMPANION_HEARTBEAT_DELAY_MS);
+          companionsState.heartbeatTimer?.unref?.();
         }
         return;
       }
+      companionChangeGeneration++;
       if (companionsState.heartbeatTimer !== null) {
         clearTimeout(companionsState.heartbeatTimer);
         companionsState.heartbeatTimer = null;
@@ -5107,9 +5244,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
       };
     }
     function handleHostEvent(msg) {
-      overviewGeneration++;
       if (!msg) return;
       if (msg.dropped && msg.dropped > 0) {
+        droppedGeneration++;
         openingBySession.clear();
         probedNoParentSet.clear();
         droppedAt = ++serial;
@@ -5155,6 +5292,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         if (updSid) {
           const rawUpd = parseScopedSessionId(updSid).rawSessionId;
+          touchSessionEventWithRelated(rawUpd, data);
           openingBySession.delete(updSid);
           probedNoParentSet.delete(updSid);
           digestCache.delete(updSid);
@@ -5168,6 +5306,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const sid = parseScopedSessionId(data.sessionId || data.session_id || "").rawSessionId;
       if (!sid) return;
       if (msg.name === "did-tool-execution") {
+        touchSessionEventWithRelated(sid, data);
         const eventType = data.eventType || "";
         const payload = data.payload || {};
         const rawName = payload.mcpToolName || payload.toolName || payload.name || "";
@@ -5195,6 +5334,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         return;
       }
       if (msg.name === "did-session-archived") {
+        touchSessionEventWithRelated(sid, data);
         liveTaskState.delete(sid);
         liveToolActivity.delete(sid);
         activity.clear(sid);
@@ -5206,6 +5346,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         return;
       }
       if (msg.name === "did-task-state-changed") {
+        touchSessionEventWithRelated(sid, data);
         const stateArchived = Boolean(
           data.state && typeof data.state === "object" && (data.state.archived === true || ["archived", "deleted"].includes(String(data.state.status || "").toLowerCase()))
         );
@@ -5265,6 +5406,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         return;
       }
       if (msg.name === "did-message-created") {
+        touchSessionEventWithRelated(sid, data);
         activity.message(sid, data);
         digestCache.delete(sid);
         workerActCache.delete(sid);
@@ -7591,7 +7733,46 @@ ${String(tasks[i] || "")}`.trim() : brief;
       limited: mapLimited,
       now: getNow,
       foreground: () => foregroundSession.sessionId,
-      generation: () => [overviewGeneration, foregroundSession.seq, deps.visibleRevision?.()].join("/"),
+      epochGuard: {
+        capture() {
+          return {
+            dropped: droppedGeneration,
+            companionChange: companionChangeGeneration,
+            verifiedCompanionChange: companionChangeGeneration,
+            eventSeq: sessionEventSeq,
+            visibleSeq: deps.visibleSeq?.() ?? 0,
+            visibleFallback: deps.visibleRevisionFor ? null : deps.visibleRevision?.() ?? null
+          };
+        },
+        hasScopeChanged(epoch, ids, allowCurrentId = "") {
+          if (!epoch) return true;
+          if (droppedGeneration !== epoch.dropped) return true;
+          if (evictedSessionEventSeq > epoch.eventSeq) return true;
+          if (evictedForegroundTouchSeq > epoch.eventSeq) return true;
+          if (deps.visibleRevisionFor && (deps.visibleEvictedSeq?.() || 0) > epoch.visibleSeq) return true;
+          let hasProtectedId = false;
+          for (const id of ids) {
+            if (!id) continue;
+            if ((sessionEventSeqById.get(id) || 0) > epoch.eventSeq) return true;
+            if (id !== allowCurrentId) {
+              hasProtectedId = true;
+              if ((foregroundTouchSeqById.get(id) || 0) > epoch.eventSeq) return true;
+              if (deps.visibleRevisionFor && (deps.visibleRevisionFor(id) || 0) > epoch.visibleSeq) return true;
+            }
+          }
+          if (hasProtectedId && !deps.visibleRevisionFor && deps.visibleRevision && deps.visibleRevision() !== epoch.visibleFallback) return true;
+          return false;
+        },
+        hasCompanionChanged(epoch) {
+          return !epoch || companionChangeGeneration !== epoch.verifiedCompanionChange;
+        },
+        companionsUnverified() {
+          return hasCompanionsApi() && !companionsState.denied && !companionsState.verified;
+        },
+        markCompanionsVerified(epoch) {
+          if (epoch) epoch.verifiedCompanionChange = companionChangeGeneration;
+        }
+      },
       protectedRoot: (t, opts) => !opts?.allowCurrent && deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
       refresh: (strict) => refreshCompanions(strict),
       pending(t) {
@@ -7627,10 +7808,27 @@ ${String(tasks[i] || "")}`.trim() : brief;
   }
 
   // src/main/studioMain.js
+  var visibleRevisionBySession = /* @__PURE__ */ new Map();
+  var visibleChangeSeq = 0;
+  var evictedVisibleSeq = 0;
+  function touchVisibleRevision(sid) {
+    if (!sid) return;
+    visibleRevisionBySession.delete(sid);
+    visibleRevisionBySession.set(sid, ++visibleChangeSeq);
+    if (visibleRevisionBySession.size > 512) {
+      const oldestKey = visibleRevisionBySession.keys().next().value;
+      const oldestSeq = visibleRevisionBySession.get(oldestKey) || 0;
+      visibleRevisionBySession.delete(oldestKey);
+      if (oldestSeq > evictedVisibleSeq) evictedVisibleSeq = oldestSeq;
+    }
+  }
   var flowEngine = createFlowEngine({
     foregroundSeqBase: Date.now(),
     isVisible: (id) => activeConsumerSessions.has(id),
-    visibleRevision: () => titlebarConsumerRevision
+    visibleRevision: () => titlebarConsumerRevision,
+    visibleSeq: () => visibleChangeSeq,
+    visibleRevisionFor: (id) => visibleRevisionBySession.get(id) || 0,
+    visibleEvictedSeq: () => evictedVisibleSeq
   });
   var notifyChancery = typeof BroadcastChannel === "function" ? serveChancery(flowEngine, new BroadcastChannel("sidecar.chancery.v1")) : null;
   function replyOk(callId, structuredContent, textSummary = "OK", extra = {}) {
@@ -9108,6 +9306,10 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
     }
     const local2 = [...activeConsumerSessions];
     const added = local2.filter((sid) => !previous.has(sid));
+    for (const sid of added) touchVisibleRevision(sid);
+    for (const sid of previous) {
+      if (!activeConsumerSessions.has(sid)) touchVisibleRevision(sid);
+    }
     const next = local2.length === 1 ? local2[0] : added.length === 1 ? added[0] : "";
     if (next && next !== flowEngine.getForegroundSession().sessionId) {
       flowEngine.updateForegroundSession(next, "");

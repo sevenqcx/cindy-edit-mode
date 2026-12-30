@@ -175,7 +175,21 @@ def run(browser, theme):
           meta.push({...base,id:'refusedInbox',title:'宿主拒写',source:'desktop'});
         }""")
         p.locator('#flow-refresh-btn').click()
-        # 1) Empty foreground: bridge (desktop, 10 archived children + archived-lead finished worker) completes cleanly.
+        # 1) Empty foreground: bridge (desktop, 10 archived children + archived-lead finished worker) completes cleanly
+        # even while unrelated background sessions emit tool/message/state events, companion heartbeats, and ui-consumers churn.
+        resident.evaluate("""()=>{
+          const prevCall=cindy.host.call;
+          cindy.host.call=async(s,name,a)=>{
+            if(name==='get_task_digest' && a?.session_id==='bridge'){
+              listeners.forEach(fn=>fn({type:'event',name:'did-tool-execution',data:{sessionId:'busyChild',eventType:'tool_use',payload:{toolName:'search'}}}));
+              listeners.forEach(fn=>fn({type:'event',name:'did-message-created',data:{sessionId:'busyChild',role:'assistant',content:'streaming'}}));
+              listeners.forEach(fn=>fn({type:'event',name:'did-task-state-changed',data:{sessionId:'busyChild',state:{phase:'running'}}}));
+              listeners.forEach(fn=>fn({type:'companions-changed',reason:'heartbeat',seq:99}));
+              listeners.forEach(fn=>fn({type:'ui-consumers',consumers:[{id:'titlebar-editor',sessionId:'busyChild'}]}));
+            }
+            return prevCall(s,name,a);
+          };
+        }""")
         card('bridge').locator('.wf-role-name').click()
         assert '收起主对话及子工单' in p.locator('.wf-drawer-dismiss-btn').inner_text()
         p.locator('.wf-drawer-dismiss-btn').click()

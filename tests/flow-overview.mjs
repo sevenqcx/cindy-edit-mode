@@ -355,3 +355,70 @@ for (const conflict of [
   assert.deepEqual(f.writes,[]);
 }
 console.log('Completion conflicts PASS: root, child, grandchild and shared queue');
+
+// v3.17.5: Merge completion must survive unrelated background events & companion heartbeats,
+// while still blocking on dropped overflow or target/source events; drawer-retained session
+// with session.lastActivityAt > task.lastActivityAt must also dismiss cleanly.
+{
+  const f = setup();
+  await f.finish();
+  const { choices } = await f.run('preview');
+  f.onDigest = (_id, eng) => {
+    eng.handleHostEvent({ type: 'event', name: 'did-tool-execution', data: { sessionId: 'other', eventType: 'tool_use' } });
+    eng.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: 'other', role: 'assistant' } });
+    eng.handleHostEvent({ type: 'event', name: 'did-task-state-changed', data: { sessionId: 'other', state: { phase: 'running' } } });
+    eng.handleCompanionsChanged({ type: 'companions-changed', reason: 'heartbeat', seq: 1 });
+  };
+  const res = await f.run('complete', { choices });
+  assert.deepEqual(res.done, ['b', 'c'], 'unrelated noise must not break merge completion');
+  assert.equal(f.writes.length, 2);
+}
+{
+  const f = setup();
+  await f.finish();
+  const { choices } = await f.run('preview');
+  let visits = 0;
+  f.onDigest = (id, eng) => {
+    if (id === 'c' && ++visits === 2) {
+      eng.handleHostEvent({ type: 'event', dropped: 1, name: 'did-tool-execution', data: { sessionId: 'other' } });
+    }
+  };
+  await f.run('complete', { choices });
+  assert.deepEqual(f.writes, [], 'dropped events must still block merge completion');
+}
+{
+  // Drawer-retained finished session with session.lastActivityAt > task.lastActivityAt
+  const tasks = [
+    { kind: 'task', id: 'fresh', title: 'fresh', phase: 'running', status: 'active', lastActivityAt: '2026-12-30T10:00:00Z', source: 'desktop', queuedCount: 0 },
+    { kind: 'task', id: 'fg', title: 'fg', phase: 'idle', status: 'active', lastActivityAt: '2026-12-30T10:00:00Z', source: 'desktop', queuedCount: 0 },
+  ];
+  const writes = [];
+  const engine = createFlowEngine({
+    cindy: {
+      companions: { list: async () => ({ companions: [] }) },
+      host: {
+        async call(_, name, args) {
+          const id = args.session_id || args.session_ids?.[0];
+          const res = structuredContent => ({ structuredContent });
+          if (name === 'list_tasks') return res({ tasks: args.origin_session_id ? [] : tasks });
+          if (name === 'list_sessions') return res({ sessions: tasks.map(({ phase, ...t }) => ({ ...t, lastActivityAt: t.id === 'fresh' ? '2026-12-30T10:05:00Z' : t.lastActivityAt })) });
+          if (name === 'list_session_queue') return res({ session_id: id, active: false, queued_count: 0, phase: tasks.find(x => x.id === id)?.phase || 'completed', queue: [] });
+          if (name === 'get_chat_history') return res({ messages: [] });
+          if (name === 'get_task_digest') return res({ session_id: id, phase: 'finished', queued_count: 0, pending_question: null });
+          if (name === 'complete_sessions') { writes.push(args.session_ids); return res({ ok: true, count: 1, changed: [{ session_id: id, mode: 'handled' }] }); }
+          throw Error(name);
+        },
+      },
+    },
+  });
+  engine.updateForegroundSession('fg', '');
+  await engine.handleFlowOverview({ action: 'read', force: true });
+  tasks[0].phase = 'completed';
+  const view = (await engine.handleFlowOverview({ action: 'read', force: true, id: 'global-fresh' })).payload;
+  const node = view.nodes.find(n => n.sessionId === 'fresh');
+  assert.equal(node.lastActivityAt, Date.parse('2026-12-30T10:05:00Z'));
+  const res = (await engine.handleFlowOverview({ action: 'dismiss', target: 'fresh', id: String(node.lastActivityAt) })).payload;
+  assert.equal(res.mode, 'handled');
+  assert.deepEqual(writes, [['fresh']]);
+}
+console.log('v3.17.5 merge & drawer-retained stamp alignment PASS');

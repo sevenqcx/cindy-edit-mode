@@ -101,3 +101,88 @@ assert.equal(state.dismissed['global-b'].id,'global-b');
 assert.deepEqual(state.order,['global-b','global-a']);
 assert.equal(kv.other,'keep');
 console.log('Orphan dismissal (46 scenarios), migration, concurrent edits, corruption and cold read PASS');
+
+// v3.17.5: Unrelated noisy events / companion heartbeats / unrelated ui-consumers must NOT
+// break orphan dismissal, while target/parent events, dropped queue, transient target visibility,
+// and real non-heartbeat companion pending approvals MUST hard-block with zero writes.
+for (const mode of ['unrelatedNoise', 'targetEvent', 'parentEvent', 'dropped', 'targetVisible', 'companionApproval']) {
+  const writes = [];
+  const worker = { id: 'w', title: 'Worker', status: 'active', source: 'desktop', orcaRole: 'worker', lastActivityAt: 1000, queuedCount: 0 };
+  if (mode === 'companionApproval') worker.companion = { id: 'co', role: 'clone' };
+  const sessions = [worker, { id: 'p', status: 'archived', source: 'desktop', lastActivityAt: 800 }];
+  let interactions = [];
+  let visibleSeq = 0;
+  const visibleRev = new Map();
+  let visibleSet = new Set();
+  const touchVis = (sid, on) => {
+    const had = visibleSet.has(sid);
+    if (on) visibleSet.add(sid); else visibleSet.delete(sid);
+    if (had !== on) visibleRev.set(sid, ++visibleSeq);
+  };
+  let injected = false;
+  let engine;
+  const cindy = {
+    companions: { list: async () => ({ companions: [{ id: 'co', interactions }] }) },
+    host: {
+      async call(_, name, args) {
+        const id = args.session_id || args.session_ids?.[0];
+        const ok = data => ({ structuredContent: { ok: true, ...data } });
+        if (name === 'get_task_digest' && id === 'p' && !injected) {
+          injected = true;
+          if (mode === 'unrelatedNoise') {
+            for (const bg of ['bg1', 'bg2', 'bg3']) {
+              engine.handleHostEvent({ type: 'event', name: 'did-tool-execution', data: { sessionId: bg, eventType: 'tool_use' } });
+              engine.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: bg, role: 'assistant' } });
+              engine.handleHostEvent({ type: 'event', name: 'did-task-state-changed', data: { sessionId: bg, state: { phase: 'running' } } });
+              touchVis(bg, true);
+            }
+            engine.handleCompanionsChanged({ type: 'companions-changed', reason: 'heartbeat', seq: 1 });
+          } else if (mode === 'targetEvent') {
+            engine.handleHostEvent({ type: 'event', name: 'did-message-created', data: { sessionId: 'w', role: 'user' } });
+          } else if (mode === 'parentEvent') {
+            engine.handleHostEvent({ type: 'event', name: 'did-session-updated', data: { sessionId: 'p' } });
+          } else if (mode === 'dropped') {
+            engine.handleHostEvent({ type: 'event', dropped: 1, name: 'did-tool-execution', data: { sessionId: 'bg1' } });
+          } else if (mode === 'targetVisible') {
+            touchVis('w', true);
+            touchVis('w', false);
+          } else if (mode === 'companionApproval') {
+            interactions = [{ ref: 'q-new', kind: 'permission' }];
+            engine.handleCompanionsChanged({ type: 'companions-changed', reason: 'interaction_created', seq: 2 });
+          }
+        }
+        if (name === 'list_sessions') return ok({ sessions });
+        if (name === 'list_tasks') return ok({ tasks: [] });
+        if (name === 'get_chat_history') return ok({ messages: [{ id: 'm', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: 'p' } } }] });
+        if (name === 'list_session_queue') return ok({ session_id: id, active: false, phase: 'error', queued_count: 0, queue: [] });
+        if (name === 'get_task_digest') {
+          if (id === 'p') return ok({ session_id: id, phase: 'finished', queued_count: 0, pending_question: null });
+          return ok({ session_id: id, queued_count: 0, phase: 'errored', pending_question: null });
+        }
+        if (name === 'complete_sessions') {
+          writes.push(id);
+          return ok({ count: 1, changed: [{ session_id: id, mode: 'archived' }] });
+        }
+        throw Error(name);
+      },
+    },
+  };
+  engine = createFlowEngine({
+    cindy,
+    isVisible: id => visibleSet.has(id),
+    visibleSeq: () => visibleSeq,
+    visibleRevisionFor: id => visibleRev.get(id) || 0,
+    visibleEvictedSeq: () => 0,
+  });
+  engine.updateForegroundSession('fg', '');
+  await engine.handleFlowOverview({ action: 'read' });
+  const receipt = (await engine.handleFlowOverview({ action: 'dismiss', target: 'w', id: '1000' })).payload;
+  if (mode === 'unrelatedNoise') {
+    assert.equal(receipt.mode, 'archived', mode);
+    assert.deepEqual(writes, ['w'], mode);
+  } else {
+    assert.equal(receipt.mode, undefined, mode);
+    assert.deepEqual(writes, [], mode);
+  }
+}
+console.log('v3.17.5 orphan scoped epoch PASS: unrelated noise allowed; target/parent/dropped/visibility/companion blocked');

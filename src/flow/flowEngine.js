@@ -964,7 +964,59 @@ export function createFlowEngine(deps = {}) {
   const liveTaskState = new BoundedMap(512);
   const liveWorkerTrail = new BoundedMap(512);
   let indexGeneration = 0;
-  let overviewGeneration = 0;
+  let droppedGeneration = 0;
+  let companionChangeGeneration = 0;
+  let sessionEventSeq = 0;
+  let evictedSessionEventSeq = 0;
+  let evictedForegroundTouchSeq = 0;
+  const sessionEventSeqById = new Map();
+  const foregroundTouchSeqById = new Map();
+
+  function recordSeq(map, rawSid, seq, limit, onEvict) {
+    if (!rawSid) return;
+    map.delete(rawSid);
+    map.set(rawSid, seq);
+    if (map.size > limit) {
+      const oldestKey = map.keys().next().value;
+      const oldestSeq = map.get(oldestKey) || 0;
+      map.delete(oldestKey);
+      onEvict(oldestSeq);
+    }
+  }
+
+  function touchSessionEvent(sid) {
+    const raw = parseScopedSessionId(sid).rawSessionId;
+    if (!raw) return;
+    recordSeq(sessionEventSeqById, raw, ++sessionEventSeq, 1024, (oldSeq) => {
+      if (oldSeq > evictedSessionEventSeq) evictedSessionEventSeq = oldSeq;
+    });
+  }
+
+  function touchSessionEventWithRelated(sid, data = null) {
+    const raw = parseScopedSessionId(sid).rawSessionId;
+    if (raw) {
+      touchSessionEvent(raw);
+      const linked = workerToLeads.get(raw);
+      if (linked) {
+        for (const leadId of linked) touchSessionEvent(leadId);
+      }
+    }
+    if (data && typeof data === 'object') {
+      const origin = data.agentMeta?.origin;
+      const state = data.state && typeof data.state === 'object' ? data.state : null;
+      for (const rel of [
+        data.parentSessionId, data.parent_session_id,
+        data.originSessionId, data.origin_session_id,
+        data.leadSessionId, data.orcaLeadSessionId,
+        state?.parentSessionId, state?.parent_session_id,
+        state?.originSessionId, state?.origin_session_id,
+        state?.leadSessionId, state?.orcaLeadSessionId,
+        origin?.senderSessionId, origin?.leadSessionId,
+      ]) {
+        if (typeof rel === 'string' && rel.trim()) touchSessionEvent(rel);
+      }
+    }
+  }
   let sessionIndexCache = {
     map: new Map(),
     fetchedAt: 0,
@@ -1002,6 +1054,12 @@ export function createFlowEngine(deps = {}) {
         seq: foregroundSession.seq + 1,
         updatedAt: getNow(),
       };
+      if (sidChanged) {
+        const rawFg = parseScopedSessionId(sid).rawSessionId;
+        recordSeq(foregroundTouchSeqById, rawFg, ++sessionEventSeq, 512, (oldSeq) => {
+          if (oldSeq > evictedForegroundTouchSeq) evictedForegroundTouchSeq = oldSeq;
+        });
+      }
     }
     return foregroundSession;
   }
@@ -1076,6 +1134,7 @@ export function createFlowEngine(deps = {}) {
     lastSignature: '',
     heartbeatTimer: null,
     listInFlight: null,
+    lastFetchGen: -1,
   };
 
   function hasCompanionsApi() {
@@ -1269,13 +1328,19 @@ export function createFlowEngine(deps = {}) {
     if (!force && companionsState.lastListAt > 0 && (now - companionsState.lastListAt) < COMPANION_LIST_COOLDOWN_MS) {
       return false;
     }
-    if (companionsState.listInFlight) return companionsState.listInFlight;
+    if (companionsState.listInFlight) {
+      const reqGen = companionChangeGeneration;
+      const inFlightRes = await companionsState.listInFlight;
+      if (!force || companionsState.lastFetchGen >= reqGen) return inFlightRes;
+    }
 
     const c = getCindy();
+    const fetchGen = companionChangeGeneration;
     companionsState.listInFlight = (async () => {
       try {
         const res = await c.companions.list();
         companionsState.verified = Array.isArray(res?.companions) && res.ok!==false;
+        companionsState.lastFetchGen = fetchGen;
         const rawList = Array.isArray(res?.companions) ? res.companions : [];
         const nextMap = new Map();
         const normalized = [];
@@ -1353,7 +1418,6 @@ export function createFlowEngine(deps = {}) {
   }
 
   function handleCompanionsChanged(msg) {
-    overviewGeneration++;
     if (!msg || msg.type !== 'companions-changed' || !hasCompanionsApi() || companionsState.denied) return;
     if (companionsState.subscriptionId && msg.subscriptionId && msg.subscriptionId !== companionsState.subscriptionId) {
       return;
@@ -1364,9 +1428,11 @@ export function createFlowEngine(deps = {}) {
           companionsState.heartbeatTimer = null;
           void refreshCompanions(true);
         }, COMPANION_HEARTBEAT_DELAY_MS);
+        companionsState.heartbeatTimer?.unref?.();
       }
       return;
     }
+    companionChangeGeneration++;
     if (companionsState.heartbeatTimer !== null) {
       clearTimeout(companionsState.heartbeatTimer);
       companionsState.heartbeatTimer = null;
@@ -3255,9 +3321,9 @@ export function createFlowEngine(deps = {}) {
   }
 
   function handleHostEvent(msg) {
-    overviewGeneration++;
     if (!msg) return;
     if (msg.dropped && msg.dropped > 0) {
+      droppedGeneration++;
       openingBySession.clear();
       probedNoParentSet.clear();
       droppedAt = ++serial;
@@ -3297,6 +3363,7 @@ export function createFlowEngine(deps = {}) {
       }
       if (updSid) {
         const rawUpd = parseScopedSessionId(updSid).rawSessionId;
+        touchSessionEventWithRelated(rawUpd, data);
         openingBySession.delete(updSid);
         probedNoParentSet.delete(updSid);
         digestCache.delete(updSid);
@@ -3312,6 +3379,7 @@ export function createFlowEngine(deps = {}) {
     if (!sid) return;
 
     if (msg.name === 'did-tool-execution') {
+      touchSessionEventWithRelated(sid, data);
       const eventType = data.eventType || '';
       const payload = data.payload || {};
       const rawName = payload.mcpToolName || payload.toolName || payload.name || '';
@@ -3347,6 +3415,7 @@ export function createFlowEngine(deps = {}) {
     }
 
     if (msg.name === 'did-session-archived') {
+      touchSessionEventWithRelated(sid, data);
       liveTaskState.delete(sid);
       liveToolActivity.delete(sid); activity.clear(sid);
       digestCache.delete(sid);
@@ -3357,6 +3426,7 @@ export function createFlowEngine(deps = {}) {
       return;
     }
     if (msg.name === 'did-task-state-changed') {
+      touchSessionEventWithRelated(sid, data);
       const stateArchived = Boolean(
         data.state && typeof data.state === 'object'
         && (data.state.archived === true || ['archived', 'deleted'].includes(String(data.state.status || '').toLowerCase()))
@@ -3418,6 +3488,7 @@ export function createFlowEngine(deps = {}) {
     }
 
     if (msg.name === 'did-message-created') {
+      touchSessionEventWithRelated(sid, data);
       activity.message(sid,data);
       digestCache.delete(sid);
       workerActCache.delete(sid);
@@ -5972,7 +6043,47 @@ export function createFlowEngine(deps = {}) {
     write: (tool,args) => getCindy().host.call('cindy_helper',tool,args),
     phase: mapPhaseString, limited: mapLimited, now: getNow,
     foreground: () => foregroundSession.sessionId,
-    generation: () => [overviewGeneration, foregroundSession.seq, deps.visibleRevision?.()].join('/'),
+    epochGuard: {
+      capture() {
+        return {
+          dropped: droppedGeneration,
+          companionChange: companionChangeGeneration,
+          verifiedCompanionChange: companionChangeGeneration,
+          eventSeq: sessionEventSeq,
+          visibleSeq: deps.visibleSeq?.() ?? 0,
+          visibleFallback: deps.visibleRevisionFor ? null : (deps.visibleRevision?.() ?? null),
+        };
+      },
+      hasScopeChanged(epoch, ids, allowCurrentId = '') {
+        if (!epoch) return true;
+        if (droppedGeneration !== epoch.dropped) return true;
+        if (evictedSessionEventSeq > epoch.eventSeq) return true;
+        if (evictedForegroundTouchSeq > epoch.eventSeq) return true;
+        if (deps.visibleRevisionFor && (deps.visibleEvictedSeq?.() || 0) > epoch.visibleSeq) return true;
+        let hasProtectedId = false;
+        for (const id of ids) {
+          if (!id) continue;
+          if ((sessionEventSeqById.get(id) || 0) > epoch.eventSeq) return true;
+          if (id !== allowCurrentId) {
+            hasProtectedId = true;
+            if ((foregroundTouchSeqById.get(id) || 0) > epoch.eventSeq) return true;
+            if (deps.visibleRevisionFor && (deps.visibleRevisionFor(id) || 0) > epoch.visibleSeq) return true;
+          }
+        }
+        if (hasProtectedId && !deps.visibleRevisionFor && deps.visibleRevision &&
+            deps.visibleRevision() !== epoch.visibleFallback) return true;
+        return false;
+      },
+      hasCompanionChanged(epoch) {
+        return !epoch || companionChangeGeneration !== epoch.verifiedCompanionChange;
+      },
+      companionsUnverified() {
+        return hasCompanionsApi() && !companionsState.denied && !companionsState.verified;
+      },
+      markCompanionsVerified(epoch) {
+        if (epoch) epoch.verifiedCompanionChange = companionChangeGeneration;
+      },
+    },
     protectedRoot: (t, opts) => (!opts?.allowCurrent && deps.isVisible?.(t.id)) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
     refresh: strict => refreshCompanions(strict),
     pending(t) {

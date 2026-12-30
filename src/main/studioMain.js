@@ -2,8 +2,29 @@
 import { serveChancery } from './chanceryBridge.js';
 import { createFlowEngine } from '../flow/flowEngine.js';
 
-const flowEngine = createFlowEngine({ foregroundSeqBase: Date.now(), isVisible: id => activeConsumerSessions.has(id),
-  visibleRevision: () => titlebarConsumerRevision });
+const visibleRevisionBySession = new Map();
+let visibleChangeSeq = 0;
+let evictedVisibleSeq = 0;
+function touchVisibleRevision(sid) {
+  if (!sid) return;
+  visibleRevisionBySession.delete(sid);
+  visibleRevisionBySession.set(sid, ++visibleChangeSeq);
+  if (visibleRevisionBySession.size > 512) {
+    const oldestKey = visibleRevisionBySession.keys().next().value;
+    const oldestSeq = visibleRevisionBySession.get(oldestKey) || 0;
+    visibleRevisionBySession.delete(oldestKey);
+    if (oldestSeq > evictedVisibleSeq) evictedVisibleSeq = oldestSeq;
+  }
+}
+
+const flowEngine = createFlowEngine({
+  foregroundSeqBase: Date.now(),
+  isVisible: id => activeConsumerSessions.has(id),
+  visibleRevision: () => titlebarConsumerRevision,
+  visibleSeq: () => visibleChangeSeq,
+  visibleRevisionFor: id => visibleRevisionBySession.get(id) || 0,
+  visibleEvictedSeq: () => evictedVisibleSeq,
+});
 
 const notifyChancery = typeof BroadcastChannel === 'function'
   ? serveChancery(flowEngine, new BroadcastChannel('sidecar.chancery.v1')) : null;
@@ -1653,6 +1674,10 @@ function syncTitlebarVisibility(consumers) {
   }
   const local = [...activeConsumerSessions];
   const added = local.filter(sid => !previous.has(sid));
+  for (const sid of added) touchVisibleRevision(sid);
+  for (const sid of previous) {
+    if (!activeConsumerSessions.has(sid)) touchVisibleRevision(sid);
+  }
   // A reordered split view has no new focus information. Keep the last explicit switch.
   const next = local.length === 1 ? local[0] : added.length === 1 ? added[0] : '';
   if (next && next !== flowEngine.getForegroundSession().sessionId) {
