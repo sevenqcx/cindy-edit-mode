@@ -1380,6 +1380,22 @@ export function createFlowEngine(deps = {}) {
     return cached?.data || null;
   }
 
+  // Display reads can be partial. A completion check must exhaust each page
+  // or decline the mutation (missing/repeated cursors, errors, or budget).
+  async function verifiedRows(first, field, nextPage) {
+    let page = first;
+    const rows = [], seen = new Set();
+    while (page && page.ok !== false && Array.isArray(page[field])) {
+      rows.push(...page[field]);
+      const cursor = page.nextCursor || page.next_cursor;
+      if (!page.hasMore && !page.has_more && !cursor) return rows;
+      if (!cursor || seen.has(cursor) || seen.size >= 10) break;
+      seen.add(cursor);
+      page = await nextPage(cursor);
+    }
+    throw new Error('Incomplete verification history');
+  }
+
   async function fetchWorkerActivity(scopedWorkerId, isActive, force, workingDir = '', verify = null) {
     const now = getNow();
     const rev = revisionFor(scopedWorkerId);
@@ -1387,16 +1403,22 @@ export function createFlowEngine(deps = {}) {
     const ttl = isActive ? WORKER_ACT_ACTIVE_TTL_MS : WORKER_ACT_IDLE_TTL_MS;
     if (!force && cached && now - cached.fetchedAt < ttl) return cached;
     try {
-      const res = await hostCall('cindy_helper', 'get_chat_history', {
+      const query = {
         session_ids: [scopedWorkerId],
         roles: ['user', 'tool_use', 'tool_result', 'assistant', 'error'],
         order: 'desc',
         limit: 60,
         include_rewound: false,
         include_full_history: false,
-      });
+      };
+      const res = await hostCall('cindy_helper', 'get_chat_history', query);
       if (res.ok && Array.isArray(res.data?.messages)) {
-        const msgs = res.data.messages.slice().reverse();
+        const checking = verify?.tree.has(scopedWorkerId);
+        const msgs = checking ? await verifiedRows(res.data, 'messages', async cursor => {
+          const next = await hostCall('cindy_helper', 'get_chat_history', { ...query, cursor, limit: 120 });
+          return next.ok ? next.data : null;
+        }) : res.data.messages.slice();
+        msgs.reverse();
         const rawLogs = [];
         let latestTool = null;
         let latestAssistant = '';
@@ -1455,7 +1477,7 @@ export function createFlowEngine(deps = {}) {
           rawLogs: rawLogs.slice(-8),
           fetchedAt: now,
         };
-        if (rev === revisionFor(scopedWorkerId)) workerActCache.set(scopedWorkerId, entry);
+        if (!checking && rev === revisionFor(scopedWorkerId)) workerActCache.set(scopedWorkerId, entry);
         return entry;
       }
     } catch {}
@@ -1463,7 +1485,7 @@ export function createFlowEngine(deps = {}) {
     return cached || null;
   }
 
-  async function fetchSessionIndexResult(force = false, remote = null) {
+  async function fetchSessionIndexResult(force = false, remote = null, verify = null) {
     // Remote snapshots never borrow or overwrite the local session index.
     if (remote) force = true;
     const now = getNow();
@@ -1498,6 +1520,24 @@ export function createFlowEngine(deps = {}) {
         const rawGroups = Array.isArray(res.data.groups) ? res.data.groups : null;
         const allGroupsFailed = Boolean(rawGroups && rawGroups.length > 0 && rawGroups.every((g) => !g || g.ok === false));
         if (!allGroupsFailed && (!remote || rawGroups?.some(g => g?.ok !== false && !g.local && g.deviceId === remote))) {
+          if (verify) {
+            const ownPage = data => data?.groups?.find(g => remote
+              ? !g.local && g.deviceId === remote : g.local || g.deviceId === 'local') || (!remote ? data : null);
+            const rows = await verifiedRows(ownPage(res.data), 'sessions', async cursor => {
+              const page = await hostCall('cindy_helper', 'list_sessions', {
+                ...(remote ? { device: remote } : {}), include_deleted: false,
+                time_field: 'activity', order: 'desc', limit: 1000, cursor,
+              });
+              return page.ok ? ownPage(page.data) : null;
+            });
+            // Do not populate the canvas or probe unrelated older conversations.
+            for (const row of rows) {
+              const parent = row.parentSessionId || row.parent_session_id || row.leadSessionId;
+              if (!parent || row.archived || ['archived','deleted'].includes(row.status)) continue;
+              if (verify.tree.has(scopeSessionId(remote, parent)) &&
+                  !verify.tree.has(scopeSessionId(remote, row.id))) verify.failed = true;
+            }
+          }
           const nextMap = new Map();
           const groups = rawGroups
             ? rawGroups
@@ -1570,6 +1610,7 @@ export function createFlowEngine(deps = {}) {
         lastErr = res?.error || 'list_sessions unavailable';
       }
     } catch (err) {
+      if (verify) verify.failed = true;
       lastErr = err?.message || 'list_sessions failed';
     }
     if (remote) return { map: new Map(), degraded: true, error: lastErr };
@@ -1755,14 +1796,14 @@ export function createFlowEngine(deps = {}) {
     }
   }
 
-  async function openingMessage(id) {
+  async function openingMessage(id, force = false) {
     const cached = openingBySession.get(id);
-    if (cached !== undefined) return cached;
+    if (!force && cached !== undefined) return cached;
     const res = await hostCall('cindy_helper', 'get_chat_history', {
       session_ids: [id], roles: ['user'], order: 'asc', limit: 1,
       include_rewound: false, include_full_history: false,
     }).catch(() => null);
-    if (!res?.ok) return null;
+    if (!res?.ok || res.data?.ok === false) return null;
     const first = res.data?.messages?.[0];
     if (!first || first.role !== 'user') {
       openingBySession.set(id, null);
@@ -1983,6 +2024,11 @@ export function createFlowEngine(deps = {}) {
           if (scopeSessionId(parent.deviceId || scopeInfo.deviceId, parent.rawSessionId) !== scopedLeadId) return;
           linked = true;
         }
+        // A title and time alone cannot establish ownership of a live task.
+        // Let the opening-message probe establish the parent before injection.
+        const knownParent = childToParentMap.get(meta.id);
+        if (knownParent && knownParent !== scopedLeadId) return;
+        if (!linked && !meta.archived && knownParent !== scopedLeadId) return;
         const created = parseTimestampMs(meta.createdAt || row.createdAt);
         if (created ? Math.abs(created - ts) > 120000 : !linked) return;
         if (row.receivedAt && row.receivedAt < ts) return;
@@ -2802,7 +2848,7 @@ export function createFlowEngine(deps = {}) {
 
         const isExplicitWaiting = rawRuntime === 'waiting'
           || (nodePendingInteractions.length > 0 && outcome !== 'failed' && rawRuntime !== 'stopped' && rawRuntime !== 'interrupted')
-          || ((!rawRuntime || rawRuntime === 'idle') && node.syntheticPhase === 'waiting' && node.lastReportStatus === 'blocked');
+          || (node.lastReportStatus === 'blocked' && !['running','queued','error','stopped','interrupted'].includes(rawRuntime));
 
         if (isExplicitWaiting) {
           runtimeState = 'waiting';
@@ -3595,7 +3641,7 @@ export function createFlowEngine(deps = {}) {
     const indexAtStart = indexGeneration;
     const [syncPage1Info, indexResult] = await Promise.all([
       shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(null),
-      fetchSessionIndexResult(forceRefresh, scope.deviceId),
+      fetchSessionIndexResult(forceRefresh, scope.deviceId, verify),
       ensureCompanionsWatch().catch(() => {}),
     ]);
     const sessionIndexMap = indexResult.map;
@@ -4289,15 +4335,19 @@ export function createFlowEngine(deps = {}) {
       const meta = index.get(target);
       const scope = parseScopedSessionId(target);
       if (!meta || (scope.deviceId && scope.deviceId === localDeviceId) || meta.archived || meta.status === 'deleted' || isOrcaMember(meta) ||
-          isCompanionRoot(meta) || ['scheduler', 'plugin-page'].includes(meta.source)) {
+          isCompanionRoot(meta) || ['scheduler', 'plugin-page', 'review', 'fork'].includes(meta.source)) {
         return reply({ code: 'UNVERIFIED' });
       }
-      // A message sent to an existing conversation does not make it a child.
-      const first = meta.parentSessionId ? null : await openingMessage(target);
-      if (!meta.parentSessionId && !first?.agentMeta?.origin?.senderSessionId &&
-          !first?.agentMeta?.origin?.sessionId) return reply({ code: 'UNVERIFIED' });
-      const lineage = detectUpstreamParent(first ? [first] : [], null, meta, false, scope, index);
-      if (!lineage || lineage.parentScopedId !== current.parent) return reply({ code: 'UNVERIFIED' });
+      // Forks and reviews also have parentSessionId. Require a host-authored
+      // opening hand-off, independent of inferred titles or dispatch counts.
+      const first = await openingMessage(target, true);
+      const origin = first?.agentMeta?.origin;
+      const sender = parseScopedSessionId(origin?.senderSessionId || origin?.sessionId);
+      if (!isDispatchTurn(first) || !['session', 'ticket'].includes(origin?.kind) ||
+          !sender.rawSessionId || scopeSessionId(sender.deviceId || scope.deviceId, sender.rawSessionId) !== current.parent ||
+          (meta.parentSessionId && scopeSessionId(scope.deviceId, meta.parentSessionId) !== current.parent)) {
+        return reply({ code: 'UNVERIFIED' });
+      }
       for (const item of index.values()) {
         const parent = item.parentSessionId ? scopeSessionId(item.deviceId, item.parentSessionId) : childToParentMap.get(item.id);
         if (!item.archived && current.tree.has(parent) && !current.tree.has(item.id)) return stale();

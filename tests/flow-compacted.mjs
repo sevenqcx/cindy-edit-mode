@@ -13,12 +13,15 @@ const dispatch = (name = 'send_to_session', input = {title, message:'核对'}, r
 const job = {id:'real-job', title, createdAt:at(1300), lastActivityAt:at(20000), model:'gpt-5.4'};
 const receipt = {id:'report', role:'user', createdAt:at(1200000), content:'已核对',
   agentMeta:{origin:{kind:'session',senderSessionId:job.id,senderSessionTitle:title}, dispatchReceipt:{status:'done'}}};
-async function run(messages, rows = [], phase = 'finished') {
+async function run(messages, rows = [], phase = 'finished', sender = '') {
   const reads = [];
   const engine = createFlowEngine({cindy:{host:{async call(_,tool,a) {
     const id = a.session_id || a.session_ids?.[0];
     reads.push(id);
     if (tool === 'list_sessions') return {structuredContent:{sessions:[{id:'root'}, ...rows]}};
+    if (tool === 'get_chat_history' && id===job.id && a.order==='asc' && sender) {
+      return {structuredContent:{messages:[{role:'user',agentMeta:{origin:{kind:'session',senderSessionId:sender}}}]}};
+    }
     if (tool === 'get_chat_history') return {structuredContent:{messages:id==='root' && a.order==='desc' ? [...messages].reverse() : []}};
     if (tool === 'get_task_digest') return {structuredContent:{session_id:id,phase:id==='root'?'running':phase}};
     throw Error(tool);
@@ -56,3 +59,6 @@ assert.equal(fresh[0].phase,'running');
 assert.equal(fresh[0].sessionId,'new-job');
 assert.equal((await run(dispatch().slice(0,1)))[0].phase,'running');
 console.log('3.12 compacted history PASS: archived, live, receipt, model, ambiguous/absent, Orca single/batch, normal launch');
+
+assert.deepEqual(await run(dispatch(),[job],'running','other'),[]);
+assert.deepEqual((await run(dispatch(),[job],'running','root')).map(n=>n.sessionId),[job.id]);

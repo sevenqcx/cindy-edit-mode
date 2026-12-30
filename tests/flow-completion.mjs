@@ -29,18 +29,44 @@ for (const bad of [receipt('other','handled'), receipt('job','ok'), mcp({ok:true
   assert.equal(completionReceipt(bad,'job').mode, undefined);
 }
 
-async function fixture(prefix = '') {
+async function fixture(prefix = '', options = {}) {
   const at = new Date().toISOString();
   const sessions = [{id:'root'}, {id:'job',title:'Job',parentSessionId:'root',lastActivityAt:at}];
   const writes = [];
-  const state = { sessions, writes, digest: {}, result: receipt(prefix+'job', 'archived') };
+  const state = { sessions, writes, digest: {}, pages: [], ...options, result: receipt(prefix+'job', 'archived') };
   const engine = createFlowEngine({ cindy: { host: { async call(server, name, args) {
     assert.equal(server, 'cindy_helper');
     if (name === 'list_sessions') {
       assert.equal(args.device, prefix ? 'mac' : undefined);
+      if (state.indexPage) {
+        if (args.cursor) {
+          state.pages.push(args.cursor);
+          return mcp({sessions:[{id:'hidden',parentSessionId:'job',phase:'waiting'}]});
+        }
+        return mcp({sessions,hasMore:true,nextCursor:'index-page-2'});
+      }
       return mcp(prefix ? {groups:[{deviceId:'mac',local:false,sessions}]} : { sessions });
     }
-    if (name === 'get_chat_history') return mcp({messages:[]});
+    if (name === 'get_chat_history') {
+      const id = args.session_ids[0];
+      if (id === prefix+'job' && args.order === 'asc') {
+        const origin = state.human ? {} : {kind:'session',senderSessionId:state.sender || prefix+'root'};
+        return mcp({messages:[{id:'open',role:'user',agentMeta:{origin},content:'assigned'}]});
+      }
+      if (id === prefix+'job' && args.roles.includes('tool_use') && state.historyPage) {
+        if (!args.cursor) return mcp({messages:[],hasMore:true,nextCursor:'history-page-2'});
+        state.pages.push(args.cursor);
+        if (state.historyPage === 'loop') return mcp({messages:[],hasMore:true,nextCursor:args.cursor});
+        return mcp({messages:[{id:'hidden-dispatch',role:'tool_use',createdAt:at,
+          content:{name:'send_to_session',input:{target_session_id:'hidden',message:'please check'}}}]});
+      }
+      if (id === prefix+'root' && state.receipts && args.order==='desc') {
+        return mcp({messages:state.receipts.map((status,i)=>({id:'r'+i,role:'user',
+          createdAt:new Date(Date.parse(at)+i).toISOString(),content:status,
+          agentMeta:{origin:{kind:'session',senderSessionId:'job'},dispatchReceipt:{status}}})).reverse()});
+      }
+      return mcp({messages:[]});
+    }
     if (name === 'get_task_digest') return mcp({ok:true,session_id:args.session_id,phase:'finished',
       ...(args.session_id === prefix+'job' ? state.digest : {})});
     if (name === 'complete_sessions') {
@@ -52,7 +78,7 @@ async function fixture(prefix = '') {
   } } } });
   const args = {sessionId:prefix+'root',nodeId:'job',target:prefix+'job'};
   const snap = (await engine.handleFlowSnapshot(args)).payload;
-  assert.equal(snap.workers[0].phase,'done');
+  assert.equal(snap.workers[0].phase,options.receipts?.at(-1)==='blocked'?'waiting':'done');
   state.complete = async patch => (await engine.handleFlowCompleteSession({...args,...patch})).payload;
   return state;
 }
@@ -107,3 +133,19 @@ for (const mode of ['archived','handled']) {
   }
 }
 console.log('3.12 completion PASS: minimal permissions, local/remote identity, fresh subtree, races, errors, pruned restore');
+
+for (const source of ['desktop','review','fork']) {
+  const f = await fixture('', {human:true});
+  f.sessions[1].source=source;
+  await f.complete();
+  assert.equal(f.writes.length,0);
+}
+for (const options of [{sender:'other'},{receipts:['done','blocked']},{indexPage:true},{historyPage:true},{historyPage:'loop'}]) {
+  const f = await fixture('',options);
+  await f.complete();
+  assert.equal(f.writes.length,0,JSON.stringify(options));
+  if(options.indexPage || options.historyPage) assert.equal(f.pages.length,1);
+}
+const resolved = await fixture('',{receipts:['blocked','done']});
+assert.equal((await resolved.complete()).mode,'archived');
+console.log('QA R1: branch provenance, blocked receipt and release, index/history pagination and repeated cursor PASS');

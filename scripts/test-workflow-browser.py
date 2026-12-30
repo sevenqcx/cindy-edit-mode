@@ -866,7 +866,21 @@ with sync_playwright() as pw:
       cindy.host={async call(_,name,a){
         if(name==='list_sessions') return {structuredContent:device?{groups:[{deviceId:'mac',local:false,sessions:rows}]}:{sessions:rows}};
         if(name==='get_task_digest') return {structuredContent:{ok:true,phase:'finished',session_id:a.session_id}};
-        if(name==='get_chat_history') return {structuredContent:{messages:[]}};
+        if(name==='get_chat_history'){
+          const sid=a.session_ids[0];
+          if(sid===jobId && a.order==='asc'){
+            const origin=outcome==='fork'?{}:{kind:'session',senderSessionId:rootId};
+            return {structuredContent:{messages:[{role:'user',content:'测试',agentMeta:{origin}}]}};
+          }
+          if(sid===rootId && a.order==='desc' && outcome==='blocked'){
+            return {structuredContent:{messages:[{id:'r',role:'user',createdAt:new Date().toISOString(),content:'待解决',
+              agentMeta:{origin:{kind:'session',senderSessionId:jobId},dispatchReceipt:{status:'blocked'}}}]}};
+          }
+          if(sid===jobId && a.roles.includes('tool_use') && outcome==='paged') return {structuredContent:a.cursor?
+            {messages:[{id:'older',role:'tool_use',createdAt:new Date().toISOString(),content:{name:'send_to_session',input:{target_session_id:'hidden'}}}]}:
+            {messages:[],hasMore:true,nextCursor:'second'}};
+          return {structuredContent:{messages:[]}};
+        }
         if(name==='complete_sessions'){
           writes.push(a);
           if(outcome==='archived') { await new Promise(r=>window.resumeWrite=r); rows.pop() }
@@ -933,6 +947,12 @@ with sync_playwright() as pw:
         assert not unsafe.count()
     assert b.evaluate('syncCalls')==before==7
     print('3.12 inbox PASS: local archive, scoped handled, double click, drawer, prune/restore, failures and unsafe branches')
+    for case in ['fork','blocked','paged']:
+        b.evaluate('(mode)=>seed(mode)',case)
+        job.hover()
+        job.locator('.wf-card-dismiss').click()
+        b.wait_for_function("!document.querySelector('[data-node-id=job]') || document.querySelector('#toast').textContent.includes('任务状态有变化')")
+        assert b.evaluate('writes.length')==7
     # Three compacted launches from two hours ago alongside a real running ticket.
     b.evaluate("""async ()=>{
       const old=Date.now()-7200000;
@@ -948,6 +968,8 @@ with sync_playwright() as pw:
       }
       cindy.host.call=async(_,tool,a)=>{
         if(tool==='list_sessions') return {structuredContent:{sessions}};
+        if(tool==='get_chat_history' && a.order==='asc' && a.session_ids[0]==='finished')
+          return {structuredContent:{messages:[{role:'user',agentMeta:{origin:{kind:'session',senderSessionId:'history-root'}}}]}};
         if(tool==='get_chat_history') return {structuredContent:{messages:a.session_ids[0]==='history-root'&&a.order==='desc'?[...history].reverse():[]}};
         if(tool==='get_task_digest') return {structuredContent:{phase:a.session_id==='live'?'running':'finished',session_id:a.session_id}};
         throw Error(tool);
