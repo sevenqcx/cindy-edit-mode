@@ -42,7 +42,7 @@ const CROSS_SESSION_GRACE_MS = 15 * 60 * 1000;
 const MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
 const INDEX_BACKOFF_STEPS_MS = [2000, 4000, 8000, 15000];
 const MAX_TURN_COUNT_PAGES = 12;
-const MAX_TREE_DEPTH = 20;
+const MAX_TREE_NODES = 2000;
 
 export const DEFAULT_FLOW_PRESETS = [
   {
@@ -179,8 +179,32 @@ function mapPhaseString(phase) {
   if (p === 'interrupted' || p === 'cancelled' || p === 'canceled' || p === 'aborted') return 'interrupted';
   if (p === 'stopped' || p === 'halted' || p === 'terminated' || p === 'paused') return 'stopped';
   if (p === 'error' || p === 'failed' || p === 'errored' || p === 'usage-limit') return 'error';
+  if (p === 'needs_fix' || p === 'needs-fix' || p === 'rework' || p === 'changes_requested' || p === 'changes-requested' || p === 'rejected') return 'needs_fix';
   if (p === 'done' || p === 'completed' || p === 'finished' || p === 'succeeded') return 'done';
   if (p === 'idle' || p === 'ready') return 'idle';
+  return '';
+}
+
+function extractExplicitReviewStatusFromRecord(rec) {
+  if (!rec || typeof rec !== 'object') return '';
+  const act = rec.activity && typeof rec.activity === 'object' ? rec.activity : null;
+  const candidates = [
+    rec.reviewStatus,
+    rec.review_status,
+    act?.reviewStatus,
+    act?.review_status,
+    act?.phase,
+    act?.status,
+    rec.phase,
+    rec.status,
+  ];
+  for (const raw of candidates) {
+    const s = String(raw || '').toLowerCase().trim();
+    if (!s) continue;
+    if (s === 'rejected') return 'rejected';
+    if (s === 'needs_fix' || s === 'needs-fix' || s === 'rework' || s === 'changes_requested' || s === 'changes-requested') return 'needs_fix';
+    if (s === 'passed' || s === 'approved') return 'passed';
+  }
   return '';
 }
 
@@ -689,8 +713,15 @@ function partnerOfMessage(msg, index, scope) {
 }
 
 function isRootSession(meta) {
-  return isCompanionRoot(meta) || meta?.orcaRole === 'lead' ||
-    (meta?.source === 'bot' && meta.companion?.role !== 'clone' && !meta.parentSessionId);
+  if (!meta) return false;
+  if (isCompanionRoot(meta)) return true;
+  const hasExplicitParent = Boolean(meta.parentSessionId || meta.parent_session_id || meta.leadSessionId || meta.lead_session_id);
+  if (hasExplicitParent) return false;
+  const hasUserSend = Boolean(meta.userSendAt || meta.user_send_at);
+  // Only treat an Orca Lead as unconditionally top-level when directly started by a human (hasUserSend);
+  // a dispatched Level-2 ticket upgraded to orcaRole==='lead' (no userSendAt) must still inspect its opening origin!
+  if (meta.orcaRole === 'lead' && hasUserSend) return true;
+  return meta.source === 'bot' && meta.companion?.role !== 'clone' && !hasExplicitParent;
 }
 
 function sessionTarget(input, payload, index, scope) {
@@ -863,7 +894,7 @@ export function createFlowEngine(deps = {}) {
   let localDeviceId = deps.localDeviceId || '';
   const sessionCaches = new Map();
   const workerToLeads = new BoundedMap(512);
-  const childToParentMap = new BoundedMap(512);
+  const childToParentMap = new BoundedMap(2048);
   const openingBySession = new BoundedMap(512);
   const roundsBySession = new BoundedMap(512);
   const roundsAtLeastBySession = new BoundedMap(512);
@@ -1447,6 +1478,8 @@ export function createFlowEngine(deps = {}) {
                 status,
                 archived: status === 'archived' || s.archived === true,
                 phase: s.phase || '',
+                reviewStatus: s.reviewStatus || s.review_status || '',
+                activity: s.activity || null,
                 source: s.source || '',
                 companion: s.companion || null,
                 companionId: s.companionId || s.botId || '',
@@ -1521,7 +1554,9 @@ export function createFlowEngine(deps = {}) {
     cache.dirty = false;
     const receipts = new Map();
 
-    // Fast single-page load (latest 120 messages) for sub-second cold open
+    // Fast single-page load (latest 120 messages) for sub-second cold open;
+    // active/unarchived downstream tickets (including dispatched orcaRole="lead" coordinators) that rolled out of the
+    // 120-message window are recovered via reverse openingMessage probing in resolveActiveChildrenForLead!
     const args = {
       session_ids: [cache.leadSessionId],
       roles: ['user', 'tool_use', 'tool_result'],
@@ -1589,9 +1624,8 @@ export function createFlowEngine(deps = {}) {
 
   async function probeChildParent(id, index) {
     const first = await openingMessage(id);
-    if (!first) return;
     const scope = parseScopedSessionId(id);
-    const parent = detectUpstreamParent([first], null, index.get(id), false, scope, index);
+    const parent = detectUpstreamParent(first ? [first] : [], null, index.get(id), false, scope, index);
     if (!parent) return;
     childToParentMap.set(id, parent.parentScopedId);
     if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, parent.parentScopedId);
@@ -1615,10 +1649,12 @@ export function createFlowEngine(deps = {}) {
       const isCanonicalCompanion = isCompanionRoot(item);
       const isOrcaLead = String(item.orcaRole || '').toLowerCase() === 'lead';
       const hasExplicitParent = Boolean(item.parentSessionId);
-      const isNestedOrcaLead = isOrcaLead && (hasExplicitParent || childToParentMap.has(item.id));
-      const isActiveSecondaryTicket = !isOrcaWorker && !item.userSendAt && !isOrcaLead && !isCanonicalCompanion;
+      const hasUserSend = Boolean(item.userSendAt || item.user_send_at);
+      // Keep dispatched Level-2 coordinators (upgraded to orcaRole==='lead', no userSendAt) eligible for openingMessage probing!
+      const isPotentialNestedOrcaLead = isOrcaLead && !isCanonicalCompanion && (hasExplicitParent || childToParentMap.has(item.id) || !hasUserSend);
+      const isActiveSecondaryTicket = !isOrcaWorker && !hasUserSend && !isOrcaLead && !isCanonicalCompanion;
 
-      if (isCanonicalCompanion || (isOrcaLead && !isNestedOrcaLead) || (!isOrcaWorker && !isActiveSecondaryTicket && !hasExplicitParent)) continue;
+      if (isCanonicalCompanion || (isOrcaLead && !isPotentialNestedOrcaLead) || (!isOrcaWorker && !isActiveSecondaryTicket && !isPotentialNestedOrcaLead && !hasExplicitParent)) continue;
 
       if (hasExplicitParent) {
         const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
@@ -2494,8 +2530,16 @@ export function createFlowEngine(deps = {}) {
         outcome = 'succeeded';
       }
 
+      const explicitRecordReview = (!node.archived ? extractExplicitReviewStatusFromRecord(liveSt?.state) : '')
+        || extractExplicitReviewStatusFromRecord(dg)
+        || extractExplicitReviewStatusFromRecord(idxMeta)
+        || '';
+      const liveStickyReview = (!node.archived && liveSt?.stickyReviewStatus && !(Number(node.lastDispatchAt || 0) > Number(liveSt.stickyReviewAt || 0)) && !(Number(node.lastReportAt || 0) > Number(liveSt.stickyReviewAt || 0) && node.lastReportStatus === 'ok'))
+        ? liveSt.stickyReviewStatus
+        : '';
+
       if (!awaitingFollowUp && !liveStartedNewTurn && !interruptedAfterDispatch) {
-        reviewStatus = node.lastReviewStatus || null;
+        reviewStatus = explicitRecordReview || liveStickyReview || node.lastReviewStatus || (rawRuntime === 'needs_fix' ? 'needs_fix' : null);
       }
 
       // 2) Merge digest / live task state without letting live `idle` overwrite `failed`/`interrupted`
@@ -2563,9 +2607,10 @@ export function createFlowEngine(deps = {}) {
         } else if (rawRuntime === 'queued' || Number(node.queuedCount || 0) > 0) {
           runtimeState = 'queued';
           node.phase = 'queued';
-        } else if (reviewStatus === 'needs_fix' || reviewStatus === 'rejected') {
+        } else if (rawRuntime === 'needs_fix' || reviewStatus === 'needs_fix' || reviewStatus === 'rejected') {
           runtimeState = 'idle';
           outcome = outcome || 'succeeded';
+          reviewStatus = reviewStatus || 'needs_fix';
           node.phase = 'needs_fix';
         } else if (rawRuntime === 'done') {
           // Explicit terminal 'done' outranks no-receipt active inference
@@ -2945,6 +2990,8 @@ export function createFlowEngine(deps = {}) {
         const prevLive = liveTaskState.get(sid);
         let stickyOutcome = prevLive?.stickyOutcome || null;
         let stickyOutcomeAt = prevLive?.stickyOutcomeAt || 0;
+        let stickyReviewStatus = prevLive?.stickyReviewStatus || null;
+        let stickyReviewAt = prevLive?.stickyReviewAt || 0;
         let lastRunStartedAt = prevLive?.lastRunStartedAt || 0;
         if (ph === 'error') {
           stickyOutcome = 'failed';
@@ -2953,20 +3000,29 @@ export function createFlowEngine(deps = {}) {
           const rawP = String(data.state?.activity?.phase || data.state?.phase || data.state?.status || '').toLowerCase();
           stickyOutcome = (rawP === 'cancelled' || rawP === 'canceled') ? 'cancelled' : 'interrupted';
           stickyOutcomeAt = now;
+        } else if (ph === 'needs_fix') {
+          stickyReviewStatus = extractExplicitReviewStatusFromRecord(data.state) || 'needs_fix';
+          stickyReviewAt = now;
         } else if (ph === 'running') {
           stickyOutcome = null;
           stickyOutcomeAt = 0;
+          stickyReviewStatus = null;
+          stickyReviewAt = 0;
           lastRunStartedAt = now;
         } else if (ph === 'done') {
           stickyOutcome = null;
           stickyOutcomeAt = 0;
+          stickyReviewStatus = null;
+          stickyReviewAt = 0;
         }
-        // Live `idle` or `stopped` preserves stickyOutcome (P1-11).
+        // Live `idle` or `stopped` preserves stickyOutcome & stickyReviewStatus (P1-11).
         liveTaskState.set(sid, {
           state: data.state || null,
           updatedAt: now,
           stickyOutcome,
           stickyOutcomeAt,
+          stickyReviewStatus,
+          stickyReviewAt,
           lastRunStartedAt,
         });
       }
@@ -2976,7 +3032,7 @@ export function createFlowEngine(deps = {}) {
         if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: now });
       }
       bumpFeedRevision(sid);
-      bumpRelatedLeads(sid, ['done', 'error', 'interrupted', 'stopped'].includes(ph));
+      bumpRelatedLeads(sid, ['done', 'error', 'interrupted', 'stopped', 'needs_fix'].includes(ph));
       return;
     }
 
@@ -3120,78 +3176,104 @@ export function createFlowEngine(deps = {}) {
     return false;
   }
 
-  function finalizeNodeSubtree(node, depth, parentId, locale, treeIndex, seen = new Set()) {
-    if (!node || seen.has(node.id)) return depth;
-    seen.add(node.id);
-    node.depth = depth;
-    node.parentId = parentId;
-    const rawChildren = Array.isArray(node.children) ? node.children : [];
-    const cleanChildren = [];
-    let maxDepth = depth;
-    const dc = emptyDescendantCounts();
+  function finalizeNodeSubtree(rootNode, rootDepth, rootParentId, locale, treeIndex, seen = new Set()) {
+    if (!rootNode || seen.has(rootNode.id)) return rootDepth;
+    // Iterative post-order traversal so arbitrarily deep acyclic trees (22+, 100+ levels) never risk stack overflow.
+    const stack = [{ node: rootNode, depth: rootDepth, parentId: rootParentId, visited: false }];
+    const subMaxByNode = new Map();
+    seen.add(rootNode.id);
 
-    for (const ch of rawChildren) {
-      if (!ch || seen.has(ch.id)) continue;
-      const subMax = finalizeNodeSubtree(ch, depth + 1, node.id, locale, treeIndex, seen);
-      if (subMax > maxDepth) maxDepth = subMax;
-      cleanChildren.push(ch);
-      addNodeToDescendantCounts(dc, ch);
-    }
-
-    node.children = cleanChildren;
-    node.hasChildren = cleanChildren.length > 0;
-    node.descendantCounts = dc;
-
-    const ownPhase = node.ownPhase || node.phase;
-    node.ownPhase = ownPhase;
-    const subtreePhase = resolveSubtreeAggregatePhase(dc);
-    const hasUnfinishedDescendants = Boolean(subtreePhase);
-
-    // Hard Rule 1 (Item 25): If ANY descendant is unfinished (running/queued/waiting/error/needs_fix/interrupted),
-    // parent MUST NEVER show green 'done' or 'needsWrapUp'; promote strictly by priority:
-    // error > waiting > running > queued > needs_fix > interrupted.
-    if (node.kind !== 'lead' && node.hasChildren && !node.archived && hasUnfinishedDescendants) {
-      node.isCoordinating = true;
-      node.needsWrapUp = false;
-      const ownPrio = AGGREGATE_STATE_PRIORITY[ownPhase] ?? 0;
-      const subPrio = AGGREGATE_STATE_PRIORITY[subtreePhase] ?? 0;
-      if (subPrio > ownPrio) {
-        node.phase = subtreePhase;
-        if (['running', 'queued', 'waiting', 'interrupted'].includes(subtreePhase)) {
-          node.runtimeState = subtreePhase;
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const { node, depth, parentId } = frame;
+      if (!frame.visited) {
+        frame.visited = true;
+        node.depth = depth;
+        node.parentId = parentId;
+        const rawChildren = Array.isArray(node.children) ? node.children : [];
+        const cleanChildren = [];
+        for (const ch of rawChildren) {
+          if (!ch || seen.has(ch.id)) continue;
+          seen.add(ch.id);
+          cleanChildren.push(ch);
         }
+        node.children = cleanChildren;
+        for (let i = cleanChildren.length - 1; i >= 0; i--) {
+          stack.push({ node: cleanChildren[i], depth: depth + 1, parentId: node.id, visited: false });
+        }
+        continue;
       }
-      node.shortStatus = buildNodeShortStatus(node, locale);
-      node.cardSummary = buildNodeCardSummary(node, locale);
-      node.humanSummary = buildNodeHumanSummary(node, locale);
-    } else {
-      node.isCoordinating = false;
+
+      stack.pop();
+      let maxDepth = depth;
+      const dc = emptyDescendantCounts();
+      for (const ch of node.children) {
+        const subMax = subMaxByNode.get(ch.id) ?? (depth + 1);
+        if (subMax > maxDepth) maxDepth = subMax;
+        addNodeToDescendantCounts(dc, ch);
+      }
+      subMaxByNode.set(node.id, maxDepth);
+
+      node.hasChildren = node.children.length > 0;
+      node.descendantCounts = dc;
+
+      const ownPhase = node.ownPhase || node.phase;
+      node.ownPhase = ownPhase;
+      const subtreePhase = resolveSubtreeAggregatePhase(dc);
+      const hasUnfinishedDescendants = Boolean(subtreePhase);
+
+      // Hard Rule 1 (Item 25): If ANY descendant is unfinished (running/queued/waiting/error/needs_fix/interrupted),
+      // parent MUST NEVER show green 'done' or 'needsWrapUp'; promote strictly by priority:
+      // error > waiting > running > queued > needs_fix > interrupted.
+      if (node.kind !== 'lead' && node.hasChildren && !node.archived && hasUnfinishedDescendants) {
+        node.isCoordinating = true;
+        node.needsWrapUp = false;
+        const ownPrio = AGGREGATE_STATE_PRIORITY[ownPhase] ?? 0;
+        const subPrio = AGGREGATE_STATE_PRIORITY[subtreePhase] ?? 0;
+        if (subPrio > ownPrio) {
+          node.phase = subtreePhase;
+          if (['running', 'queued', 'waiting', 'interrupted'].includes(subtreePhase)) {
+            node.runtimeState = subtreePhase;
+          }
+        }
+        node.shortStatus = buildNodeShortStatus(node, locale);
+        node.cardSummary = buildNodeCardSummary(node, locale);
+        node.humanSummary = buildNodeHumanSummary(node, locale);
+      } else {
+        node.isCoordinating = false;
+      }
+
+      treeIndex[node.id] = {
+        id: node.id,
+        sessionId: node.sessionId || null,
+        rawSessionId: node.rawSessionId || null,
+        parentId: node.parentId,
+        depth: node.depth,
+        kind: node.kind,
+        role: node.role,
+        phase: node.phase,
+        ownPhase: node.ownPhase,
+        runtimeState: node.runtimeState || 'idle',
+        outcome: node.outcome ?? null,
+        reviewStatus: node.reviewStatus ?? null,
+        archived: Boolean(node.archived),
+        hasChildren: node.hasChildren,
+        isCoordinating: Boolean(node.isCoordinating),
+        descendantCounts: dc,
+      };
     }
 
-    treeIndex[node.id] = {
-      id: node.id,
-      sessionId: node.sessionId || null,
-      rawSessionId: node.rawSessionId || null,
-      parentId: node.parentId,
-      depth: node.depth,
-      kind: node.kind,
-      role: node.role,
-      phase: node.phase,
-      ownPhase: node.ownPhase,
-      runtimeState: node.runtimeState || 'idle',
-      outcome: node.outcome ?? null,
-      reviewStatus: node.reviewStatus ?? null,
-      archived: Boolean(node.archived),
-      hasChildren: node.hasChildren,
-      isCoordinating: Boolean(node.isCoordinating),
-      descendantCounts: dc,
-    };
-    return maxDepth;
+    return subMaxByNode.get(rootNode.id) ?? rootDepth;
   }
 
   function hasIndexChildrenCandidate(parentScopedId, sessionIndexMap, visitedSet) {
     if (!parentScopedId || !sessionIndexMap || sessionIndexMap.size === 0) return false;
     const pScope = parseScopedSessionId(parentScopedId);
+    const parentMeta = sessionIndexMap.get(pScope.scopedId);
+    if (parentMeta && !parentMeta.archived && String(parentMeta.orcaRole || '').toLowerCase() === 'lead') {
+      // Unarchived nested Orca Lead may own active L3 workers whose parent link is discovered via openingMessage on cold start
+      return true;
+    }
     for (const item of sessionIndexMap.values()) {
       if (!item || item.archived || ['archived', 'deleted'].includes(item.status)) continue;
       if (item.deviceId !== pScope.deviceId) continue;
@@ -3343,7 +3425,8 @@ export function createFlowEngine(deps = {}) {
     for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
       const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
       const childMeta = sessionIndexMap.get(scopedChild);
-      if (isCompanionRoot(childMeta) || childMeta?.orcaRole === 'lead') continue;
+      if (isCompanionRoot(childMeta)) continue;
+      if (childMeta?.orcaRole === 'lead' && Boolean(childMeta.userSendAt || childMeta.user_send_at) && !childMeta.parentSessionId) continue;
       childToParentMap.set(scopedChild, scope.scopedId);
       if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
     }
@@ -3472,9 +3555,10 @@ export function createFlowEngine(deps = {}) {
       !prelimFromHistory._allDownstreamIds.has(ch.rawId) || (cache.historyHasMore && workerActBySession.has(ch.id)));
     await mapLimited(residents, ch => countTurns(ch.id, workerActBySession.get(ch.id), forceRefresh));
 
-    // Recursive N-level BFS wave expansion (arbitrary depth up to MAX_TREE_DEPTH = 20, cycle-safe, archived branches pruned)
+    // Recursive N-level BFS wave expansion (arbitrary acyclic depth — zero fixed depth cap, cycle-safe via visitedTreeKeys, archived branches pruned)
     const discoveredByParent = new Map();
     const visitedTreeKeys = new Set([scope.scopedId, scope.rawSessionId]);
+    let discoveredNodeCount = 0;
     const markVisitedNode = (n) => {
       if (!n) return;
       if (n.id) visitedTreeKeys.add(n.id);
@@ -3533,9 +3617,10 @@ export function createFlowEngine(deps = {}) {
       ...level1Snapshot.workers.filter((w) => !w.archived && Boolean(w.sessionId)),
       ...wrappedActiveParentCandidates,
     ].map((w) => ({ node: w, depth: 1, parentId: scope.scopedId }));
+    discoveredNodeCount += frontier.length;
     let currentDepth = 1;
 
-    while (frontier.length > 0 && currentDepth < MAX_TREE_DEPTH) {
+    while (frontier.length > 0 && discoveredNodeCount < MAX_TREE_NODES) {
       const nextDepth = currentDepth + 1;
 
       // 1) Discover candidate children for every non-archived node in the current frontier
@@ -3571,7 +3656,9 @@ export function createFlowEngine(deps = {}) {
 
         const allowedChildIds = new Set();
         for (const ch of freshChildren) {
+          if (discoveredNodeCount >= MAX_TREE_NODES) break;
           markVisitedNode(ch);
+          discoveredNodeCount += 1;
           allowedChildIds.add(ch.id);
           registerNodeIds(ch, pNode.id);
           if (ch.sessionId) {
@@ -3685,14 +3772,20 @@ export function createFlowEngine(deps = {}) {
         protectedAncestorIds
       );
 
-      // Recursively attach discovered children across all depths (passing protectedAncestorIds so active branches never hide!)
+      // Iteratively attach discovered children across all depths (passing protectedAncestorIds so active branches never hide!)
       const attachVisited = new Set([scope.scopedId]);
-      const attachChildren = (parentNode) => {
-        if (!parentNode) return;
+      const attachQueue = [];
+      for (const w of result.workers) {
+        attachVisited.add(w.id);
+        attachQueue.push(w);
+      }
+      for (let qi = 0; qi < attachQueue.length; qi++) {
+        const parentNode = attachQueue[qi];
+        if (!parentNode) continue;
         const spec = discoveredByParent.get(parentNode.id);
         if (!spec) {
           parentNode.children = [];
-          return;
+          continue;
         }
         const subRes = buildFlowSnapshotModel(
           spec.parentSessionId, spec.parentMessages, digestsBySession, workerActBySession,
@@ -3703,14 +3796,10 @@ export function createFlowEngine(deps = {}) {
         for (const ch of subRes.workers) {
           if (!spec.allowedChildIds.has(ch.id) || attachVisited.has(ch.id)) continue;
           attachVisited.add(ch.id);
-          attachChildren(ch);
           kids.push(ch);
+          attachQueue.push(ch);
         }
         parentNode.children = kids;
-      };
-      for (const w of result.workers) {
-        attachVisited.add(w.id);
-        attachChildren(w);
       }
 
       // Bottom-up post-order aggregation: depth, parentId, descendantCounts, isCoordinating & full-tree stats
@@ -4399,20 +4488,7 @@ export function createFlowEngine(deps = {}) {
           const isOrcaLead = s.orcaRole === 'lead';
           const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
 
-          // Secondary (Tier-2) dispatched child ticket: no userSendAt and neither Orca Lead nor canonical companion, or already linked to a parent
-          if (isOrcaMember(s) || (!isOrcaLead && !isCanonicalCompanion && (isKnownChild || !hasUserSend))) {
-            secondaryCandidates.push({
-              id: s.id,
-              scopedId,
-              rawId,
-              deviceIdForScope: parsed.deviceId || devIdForScope,
-              isLocal,
-              explicitParent,
-            });
-            continue;
-          }
-
-          rootCandidates.push({
+          const rootCandidateObj = {
             id: scopedId,
             scopedId,
             rawId,
@@ -4424,7 +4500,24 @@ export function createFlowEngine(deps = {}) {
             workingDir: s.workingDir || '',
             lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ''),
             sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl),
-          });
+          };
+
+          // Secondary (Tier-2) dispatched child ticket OR potential nested Orca Lead (no userSendAt or already linked to a parent):
+          // Probe upstream origin first; if an unparented orcaRole==='lead' has no upstream origin, promote back to rootCandidates!
+          if (isOrcaMember(s) || (!isCanonicalCompanion && (isKnownChild || !hasUserSend))) {
+            secondaryCandidates.push({
+              id: s.id,
+              scopedId,
+              rawId,
+              deviceIdForScope: parsed.deviceId || devIdForScope,
+              isLocal,
+              explicitParent,
+              rootFallback: isOrcaLead && !isKnownChild ? rootCandidateObj : null,
+            });
+            continue;
+          }
+
+          rootCandidates.push(rootCandidateObj);
         }
       }
     }
@@ -4468,7 +4561,11 @@ export function createFlowEngine(deps = {}) {
         const leads = sec.isLocal && workerToLeads.get(sec.rawId);
         if (leads && leads.size > 0) parentId = [...leads][0];
       }
-      if (parentId) recordParentChild(parentId, sec.scopedId);
+      if (parentId) {
+        recordParentChild(parentId, sec.scopedId);
+      } else if (sec.rootFallback) {
+        rootCandidates.push(sec.rootFallback);
+      }
     }
 
     // Resolve effective current Tier-1 root (if currently viewing a secondary ticket, highlight its Tier-1 root!)

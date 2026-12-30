@@ -242,7 +242,7 @@ with sync_playwright() as pw:
             {id:'review',title:'《纪录短片样片》上线复核与置顶说明'},
             {id:'sibling',title:'封面复核',parentSessionId:'dream'},
             {id:'middle',title:'校对任务',userSendAt:'today'},
-            {id:'manual',title:'手动选择',orcaRole:'lead'},
+            {id:'manual',title:'手动选择',orcaRole:'lead',userSendAt:'today'},
             {id:'companion',title:'伙伴工作台',task_kind:'companion'},
             {id:'partner-child',parentSessionId:'companion',title:'跨目录分身',workingDir:'/another',orcaRole:'worker'}
           ]}};
@@ -700,6 +700,81 @@ with sync_playwright() as pw:
     assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l2"]').is_visible() and b.locator('[data-node-id="dm-l3"]').is_visible()
     assert b.locator('[data-node-id="dm-l3"] .wf-meta-pill').inner_text() == '第 2 轮'
     print('v3.11.0 Item 26 Browser Regression PASS: hover/drawer dismiss, localStorage persistence across reopen, restore, empty fallback & deep L3 auto-wake (waiting/error/round)')
+    # v3.11.0 QA Regression (Codex 5 defects): 6-level needs_fix chain visibility, running->done->same-round running wake, waiting heartbeat no false-wake & L6 restore unfolding collapsed L3
+    b.evaluate("""() => {
+      localStorage.removeItem('sidecar-studio-dismissed-v1:qa-l0');
+      window.makeQa6 = (leafPhase, { leafAct = Date.now() - 3000, leafPending = [], leafReview = null, rev = 50 } = {}) => {
+        let child = null;
+        for (let d = 6; d >= 1; d--) {
+          const isLeaf = d === 6;
+          const phase = isLeaf ? leafPhase : (leafPhase === 'done' ? 'done' : leafPhase);
+          const node = {
+            id: 'qa-l' + d, sessionId: 'qa-l' + d, sessionUrl: 'cindy://session/qa-l' + d,
+            kind: 'ticket', stage: 1, depth: d, parentId: d === 1 ? 'qa-l0' : 'qa-l' + (d - 1),
+            role: 'QA节点L' + d, roundCount: 1, phase, ownPhase: isLeaf ? leafPhase : 'done',
+            reviewStatus: isLeaf ? leafReview : null,
+            isCoordinating: !isLeaf && leafPhase !== 'done',
+            needsWrapUp: false,
+            cardSummary: isLeaf ? ('L6 状态：' + leafPhase) : ('统筹中 · 下级 ' + leafPhase),
+            startedAt: Date.now() - 15000, lastActivityAt: isLeaf ? leafAct : Date.now() - 8000,
+            pendingInteractions: isLeaf ? leafPending : [],
+            children: child ? [child] : [], hasChildren: Boolean(child),
+            descendantCounts: child ? {
+              running: leafPhase === 'running' ? 1 : 0, waiting: leafPhase === 'waiting' ? 1 : 0,
+              queued: 0, failed: leafPhase === 'error' ? 1 : 0, needsFix: leafPhase === 'needs_fix' ? 1 : 0,
+              interrupted: 0, stopped: 0, done: leafPhase === 'done' ? (6 - d) : 0,
+              active: (leafPhase === 'running' || leafPhase === 'waiting') ? 1 : 0, total: 6 - d
+            } : { running: 0, waiting: 0, queued: 0, failed: 0, needsFix: 0, interrupted: 0, stopped: 0, done: 0, active: 0, total: 0 }
+          };
+          child = node;
+        }
+        return {
+          sessionId: 'qa-l0', revision: rev,
+          lead: { id: 'qa-l0', sessionId: 'qa-l0', sessionUrl: 'cindy://session/qa-l0', kind: 'lead', depth: 0, parentId: null, role: '主控', title: 'QA六层专项回归', phase: leafPhase, roundCount: 1, maxDepth: 6, hasChildren: true },
+          workers: [child], wrappedWorkers: [],
+          stats: { workerCount: 1, wrappedCount: 0, maxDepth: 6, treeNeedsFixNodes: leafPhase === 'needs_fix' ? 1 : 0 }
+        };
+      };
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('needs_fix', { leafReview: 'needs_fix', rev: 50 }));
+    }""")
+    # QA-1: All 6 levels of needs_fix chain auto-expand & stay visible (NOT collapsed to 待收尾!)
+    for d in range(1, 7):
+        assert b.locator(f'[data-node-id="qa-l{d}"]').is_visible(), f'QA-1: L{d} must be visible in needs_fix chain'
+    assert b.locator('[data-node-id="qa-l1"] .wf-state-pill').inner_text() == '下级待返修'
+    assert b.locator('[data-node-id="qa-l6"] .wf-state-pill').inner_text() == '待返修'
+    # QA-3: Dismiss L1 while running -> transition to done -> restart SAME-ROUND running => MUST wake L1..L6!
+    b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('running', { rev: 51 }))")
+    b.locator('[data-node-id="qa-l1"]').scroll_into_view_if_needed()
+    b.locator('[data-node-id="qa-l1"]').hover()
+    b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').click()
+    assert b.locator('[data-node-id="qa-l1"]').count() == 0
+    b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('done', { rev: 52 }))")
+    assert b.locator('[data-node-id="qa-l1"]').count() == 0, 'QA-3: Transition to done while dismissed must stay hidden'
+    b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('running', { leafAct: Date.now() + 5000, rev: 53 }))")
+    assert b.locator('[data-node-id="qa-l1"]').is_visible() and b.locator('[data-node-id="qa-l6"]').is_visible(), 'QA-3: running->done->same-round running must auto-wake L1..L6'
+    # QA-4: Same-state waiting with bumped lastActivityAt > dismissedAt MUST NOT false-wake!
+    b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('waiting', { leafPending: [{companionId:'c-qa',ref:'ref-stay'}], leafAct: Date.now() - 2000, rev: 54 }))")
+    b.locator('[data-node-id="qa-l1"]').scroll_into_view_if_needed()
+    b.locator('[data-node-id="qa-l1"]').hover()
+    b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').click()
+    assert b.locator('[data-node-id="qa-l1"]').count() == 0
+    b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('waiting', { leafPending: [{companionId:'c-qa',ref:'ref-stay'}], leafAct: Date.now() + 60000, rev: 55 }))")
+    assert b.locator('[data-node-id="qa-l1"]').count() == 0, 'QA-4: Same-state waiting heartbeat lastActivityAt bump MUST NOT false-wake'
+    # Restore qa-l1 for QA-5
+    b.locator('[data-flow-action="open-wrapped"]').click()
+    b.locator('[data-restore-node-id="qa-l1"]').click()
+    assert b.locator('[data-node-id="qa-l6"]').is_visible()
+    # QA-5: Dismiss deep L6, manually collapse ancestor L3, then click「恢复显示」L6 -> MUST auto-unfold L3 so L6 is immediately visible!
+    b.locator('[data-node-id="qa-l6"]').scroll_into_view_if_needed()
+    b.locator('[data-node-id="qa-l6"]').hover()
+    b.locator('[data-node-id="qa-l6"] .wf-card-dismiss').click()
+    assert b.locator('[data-node-id="qa-l6"]').count() == 0
+    b.locator('[data-node-id="qa-l3"] .wf-subtree-toggle').click()
+    assert b.locator('[data-node-id="qa-l4"]').count() == 0, 'L3 should now be manually collapsed'
+    b.locator('[data-flow-action="open-wrapped"]').click()
+    b.locator('[data-restore-node-id="qa-l6"]').click()
+    assert b.locator('[data-node-id="qa-l3"]').is_visible() and b.locator('[data-node-id="qa-l4"]').is_visible() and b.locator('[data-node-id="qa-l5"]').is_visible() and b.locator('[data-node-id="qa-l6"]').is_visible(), 'QA-5: Restoring deep L6 must unfold collapsed L3 ancestor so L6 is immediately visible'
+    print('v3.11.0 QA Regression PASS: 6-level needs_fix chain, running->done->running wake, waiting heartbeat no false-wake & L6 restore unfolds collapsed L3')
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()

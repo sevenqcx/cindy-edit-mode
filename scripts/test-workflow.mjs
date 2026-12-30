@@ -2955,7 +2955,328 @@ import {
   }
 }
 
-console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (32/32)');
+// 33. QA Defect 1: 6-level chain where leaf directly reports phase="needs_fix" (without text receipt) MUST NOT collapse to idle/done or hide rework chain
+{
+  const ids = Array.from({ length: 7 }, (_, i) => `ee000000-0000-4000-8000-00000000000${i}`);
+  const fixedNow = Date.parse('2026-12-30T12:30:00Z');
+  const sessions = [
+    { id: ids[0], title: '六层返修总控', orcaRole: 'lead', status: 'active', lastActivityAt: '2026-12-30T12:25:00Z' },
+    ...ids.slice(1, 6).map((id, idx) => ({
+      id,
+      title: `L${idx + 1}统筹`,
+      parentSessionId: ids[idx],
+      status: 'active',
+      phase: 'done',
+      lastActivityAt: '2026-12-30T11:50:00Z',
+    })),
+    {
+      id: ids[6],
+      title: 'L6直接返修叶子',
+      parentSessionId: ids[5],
+      status: 'active',
+      phase: 'needs_fix',
+      lastActivityAt: '2026-12-30T12:29:00Z',
+    },
+  ];
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const s = sessions.find((x) => x.id === args.session_id);
+            return { structuredContent: { phase: s?.phase || 'idle', status: 'active', title: s?.title || '' } };
+          }
+          return { structuredContent: { messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: ids[0], forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.stats.maxDepth, 6, 'Must penetrate all 6 levels');
+  assert.equal(snap.wrappedWorkers.length, 0, 'No ancestor in a needs_fix chain may wrap up');
+  assert.equal(snap.stats.treeNeedsFixNodes, 1, 'Direct phase="needs_fix" leaf must count as treeNeedsFixNodes');
+  assert.equal(snap.stats.doneWorkers, 0, 'Rework chain must NEVER count as delivered');
+  assert.equal(snap.lead.phase, 'needs_fix', 'Lead must aggregate needs_fix from L6');
+
+  let cur = snap.workers.find((w) => w.sessionId === ids[1]);
+  for (let d = 1; d <= 5; d++) {
+    assert.ok(cur, `Ancestor L${d} must remain visible on canvas`);
+    assert.equal(cur.phase, 'needs_fix', `Ancestor L${d} must elevate to needs_fix (never green done)`);
+    assert.equal(cur.needsWrapUp, false, `Ancestor L${d} must never show 待收尾`);
+    assert.equal(cur.isCoordinating, true, `Ancestor L${d} must be coordinating`);
+    assert.equal(isSubtreeExpanded(cur), true, `Ancestor L${d} must auto-expand all the way to L6`);
+    cur = cur.children[0];
+  }
+  assert.ok(cur && cur.sessionId === ids[6], 'Leaf L6 must be present');
+  assert.equal(cur.phase, 'needs_fix', 'Direct phase="needs_fix" leaf without text receipt must stay needs_fix, never idle');
+  assert.equal(cur.reviewStatus, 'needs_fix');
+}
+
+// 34. QA Defect 2: 22-level deep acyclic tree MUST NOT truncate at depth 20; accurately aggregates L22 running up to L0
+{
+  const depthN = 22;
+  const ids = Array.from({ length: depthN + 1 }, (_, i) => `ff000000-0000-4000-8000-${String(i).padStart(12, '0')}`);
+  const fixedNow = Date.parse('2026-12-30T13:00:00Z');
+  const sessions = [
+    { id: ids[0], title: '22层无环总控', orcaRole: 'lead', status: 'active', lastActivityAt: '2026-12-30T12:59:00Z' },
+    ...ids.slice(1, depthN).map((id, idx) => ({
+      id,
+      title: `深度节点L${idx + 1}`,
+      parentSessionId: ids[idx],
+      status: 'active',
+      phase: 'done',
+      lastActivityAt: '2026-12-30T12:00:00Z',
+    })),
+    {
+      id: ids[depthN],
+      title: `深度节点L${depthN}`,
+      parentSessionId: ids[depthN - 1],
+      status: 'active',
+      phase: 'running',
+      lastActivityAt: '2026-12-30T12:59:50Z',
+    },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const s = sessions.find((x) => x.id === args.session_id);
+            return { structuredContent: { phase: s?.phase || 'idle', status: 'active', title: s?.title || '' } };
+          }
+          return { structuredContent: { messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: ids[0], forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.stats.maxDepth, 22, '22-level acyclic tree must NOT be truncated at depth 20');
+  assert.equal(snap.stats.treeTotalNodes, 22);
+  assert.equal(snap.stats.treeRunningNodes, 1, 'L22 running must be aggregated all the way to root');
+  assert.equal(snap.lead.phase, 'running', 'Lead must show running, NOT done');
+  assert.equal(snap.wrappedWorkers.length, 0);
+
+  let cur = snap.workers[0];
+  for (let d = 1; d < depthN; d++) {
+    assert.ok(cur && cur.depth === d, `Expected depth ${d}`);
+    assert.equal(cur.phase, 'running', `Ancestor L${d} must elevate to running`);
+    assert.equal(cur.needsWrapUp, false);
+    cur = cur.children[0];
+  }
+  assert.ok(cur && cur.depth === 22 && cur.phase === 'running', 'L22 leaf must be reachable and running');
+}
+
+// 35. QA Defects 3, 4 & 5: running->done->same-round running wake, heartbeat lastActivityAt no false-wake & deep L6 restore unfolding collapsed L3 ancestor
+{
+  const backing = new Map();
+  const fakeStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+    removeItem: (k) => { backing.delete(k); },
+  };
+  const build6Chain = (leafPhase = 'running', { leafAct = 1000, leafPending = [], leafOutcome = null, leafReview = null } = {}) => {
+    const nodes = [];
+    for (let d = 6; d >= 1; d--) {
+      const child = nodes[0] || null;
+      const isLeaf = d === 6;
+      const phase = isLeaf ? leafPhase : (leafPhase === 'done' ? 'done' : leafPhase);
+      nodes.unshift({
+        id: `q6-l${d}`,
+        sessionId: `q6-l${d}`,
+        kind: 'ticket',
+        role: `节点L${d}`,
+        phase,
+        ownPhase: isLeaf ? leafPhase : 'done',
+        outcome: isLeaf ? leafOutcome : null,
+        reviewStatus: isLeaf ? leafReview : null,
+        depth: d,
+        parentId: d === 1 ? 'q6-root' : `q6-l${d - 1}`,
+        roundCount: 1,
+        lastActivityAt: isLeaf ? leafAct : 1000,
+        pendingInteractions: isLeaf ? leafPending : [],
+        children: child ? [child] : [],
+        hasChildren: Boolean(child),
+        descendantCounts: child
+          ? { running: leafPhase === 'running' ? 1 : 0, waiting: leafPhase === 'waiting' ? 1 : 0, queued: 0, failed: leafPhase === 'error' ? 1 : 0, needsFix: leafPhase === 'needs_fix' ? 1 : 0, interrupted: 0, stopped: 0, done: leafPhase === 'done' ? (6 - d) : 0, active: (leafPhase === 'running' || leafPhase === 'waiting') ? 1 : 0, total: 6 - d }
+          : { running: 0, waiting: 0, queued: 0, failed: 0, needsFix: 0, interrupted: 0, stopped: 0, done: 0, active: 0, total: 0 },
+      });
+    }
+    return {
+      sessionId: 'q6-root',
+      lead: { id: 'q6-root', sessionId: 'q6-root', kind: 'lead', role: '主控', phase: leafPhase, depth: 0, parentId: null },
+      workers: [nodes[0]],
+      wrappedWorkers: [],
+      stats: { workerCount: 1, wrappedCount: 0 },
+    };
+  };
+
+  // Defect 3: Dismiss L1 while running -> observe done -> restart to SAME-ROUND running => MUST wake!
+  const storeA = createDismissStore({ storage: fakeStorage });
+  const sRun1 = build6Chain('running');
+  storeA.dismissNode('q6-root', sRun1.workers[0], 2000);
+
+  const sDone = build6Chain('done');
+  const rDone = storeA.applyToSnapshot('q6-root', sDone);
+  assert.deepEqual(rDone.wokenIds, [], 'Transitioning running->done while dismissed must NOT wake');
+  assert.equal(rDone.watermarkUpdated, true, 'Transitioning to done must evolve persisted watermark');
+  assert.equal(rDone.snapshot.workers.length, 0);
+
+  // Simulate sidebar reopen with fresh store sharing storage, then same-round running returns!
+  const storeB = createDismissStore({ storage: fakeStorage });
+  const sRunAgain = build6Chain('running', { leafAct: 5000 });
+  const rRestart = storeB.applyToSnapshot('q6-root', sRunAgain);
+  assert.equal(rRestart.changed, true, 'running -> done -> same-round running MUST auto-wake');
+  assert.ok(rRestart.wokenIds.includes('q6-l1'));
+  assert.equal(rRestart.snapshot.workers.length, 1, 'L1..L6 must pop back visible on canvas');
+  assert.equal(storeB.readMap('q6-root')['q6-l1'], undefined, 'Persisted dismissal must be cleared on wake');
+
+  // Defect 4: Same-state waiting / error / needs_fix with ONLY heartbeat lastActivityAt > dismissedAt MUST NOT false-wake!
+  for (const [ph, extra] of [
+    ['waiting', { leafPending: [{ companionId: 'c1', ref: 'same-ref' }] }],
+    ['error', { leafOutcome: 'failed' }],
+    ['needs_fix', { leafReview: 'needs_fix' }],
+  ]) {
+    const sInit = build6Chain(ph, { ...extra, leafAct: 1000 });
+    storeB.dismissNode('q6-hb', sInit.workers[0], 2000);
+    const sHeartbeat = build6Chain(ph, { ...extra, leafAct: 99999 });
+    const rHb = storeB.applyToSnapshot('q6-hb', sHeartbeat);
+    assert.deepEqual(rHb.wokenIds, [], `Same-state ${ph} with bumped lastActivityAt alone MUST NOT false-wake`);
+    assert.equal(rHb.snapshot.workers.length, 0, `Same-state ${ph} must stay hidden after heartbeat update`);
+    storeB.restoreNode('q6-hb', 'q6-l1');
+  }
+
+  // Defect 5: Dismiss deep L6, manually collapse ancestor L3, then restore L6 -> MUST unfold L3..L1 so L6 is visible!
+  const s6 = build6Chain('running');
+  let l6Node = s6.workers[0];
+  const chainNodes = [l6Node];
+  while (l6Node.children.length > 0) {
+    l6Node = l6Node.children[0];
+    chainNodes.push(l6Node);
+  }
+  storeB.dismissNode('q6-restore', l6Node, 3000);
+  const manualCollapsed = new Map([['q6-l3', true], ['q6-l2', true]]);
+  assert.equal(isSubtreeExpanded(chainNodes[2], manualCollapsed), false, 'L3 starts manually collapsed');
+  assert.equal(storeB.restoreNode('q6-restore', 'q6-l6', { snapshot: s6, manualCollapsedMap: manualCollapsed }), true);
+  assert.equal(storeB.readMap('q6-restore')['q6-l6'], undefined);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(isSubtreeExpanded(chainNodes[i], manualCollapsed), true, `Restoring L6 must expand ancestor L${i + 1}`);
+  }
+}
+
+// 36. P1 Real-Hardware Bug: >120-message L1 root (send_to_session rolled out of recent 120 window) + cold start + L2 ticket upgraded to orcaRole="lead" (no userSendAt, no parentSessionId) with running L3 Orca team MUST NOT vanish!
+{
+  const l1RootSid = 'ab000000-0000-4000-8000-000000000001';
+  const l2LeadSid = 'ab000000-0000-4000-8000-000000000002';
+  const l3Worker1Sid = 'ab000000-0000-4000-8000-000000000003';
+  const l3Worker2Sid = 'ab000000-0000-4000-8000-000000000004';
+  const humanRootOrcaSid = 'ab000000-0000-4000-8000-000000000009';
+  const fixedNow = Date.parse('2026-12-30T14:30:00Z');
+
+  // L1 main conversation already has 185 messages; the latest 120 desc messages contain ZERO trace of the old send_to_session to l2LeadSid!
+  const recent120L1 = Array.from({ length: 120 }, (_, i) => ({
+    id: `m-recent-${i}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    createdAt: new Date(Date.parse('2026-12-30T14:00:00Z') + i * 10000).toISOString(),
+    content: `主会话第 ${i + 66} 条日常沟通`,
+  })).reverse();
+
+  const sessions = [
+    { id: l1RootSid, title: '主对话总控', source: 'bot', companion: { role: 'canonical', id: 'comp-main' }, status: 'active', userSendAt: '2026-12-30T14:20:00Z', lastActivityAt: '2026-12-30T14:25:00Z' },
+    // L2 independent ticket: dispatched from L1 earlier, NO userSendAt, NO parentSessionId in list_sessions, upgraded to orcaRole: 'lead', own turn finished >20 min ago!
+    { id: l2LeadSid, title: '二级发版统筹工单', orcaRole: 'lead', status: 'active', phase: 'done', lastActivityAt: '2026-12-30T14:02:00Z' },
+    // L3 Orca workers under L2: NO parentSessionId in list_sessions (only openingMessage points to L2!)
+    { id: l3Worker1Sid, title: 'Worker · 路1构建 · build', orcaRole: 'worker', status: 'active', phase: 'running', lastActivityAt: '2026-12-30T14:29:50Z' },
+    { id: l3Worker2Sid, title: 'Worker · 路2验收 · qa', orcaRole: 'worker', status: 'active', phase: 'waiting-permission', lastActivityAt: '2026-12-30T14:29:40Z' },
+    // Genuine human-initiated top-level Orca Lead (has userSendAt, no upstream) -> MUST remain a top-level root and NOT attach under L1!
+    { id: humanRootOrcaSid, title: '独立真人发起团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:10:00Z', lastActivityAt: '2026-12-30T14:15:00Z' },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const sid = args.session_id;
+            if (sid === l1RootSid) return { structuredContent: { phase: 'idle', title: '主对话总控' } };
+            if (sid === l2LeadSid) return { structuredContent: { phase: 'done', orcaRole: 'lead', title: '二级发版统筹工单' } };
+            if (sid === l3Worker1Sid) return { structuredContent: { phase: 'running', orcaRole: 'worker', title: 'Worker · 路1构建 · build' } };
+            if (sid === l3Worker2Sid) return { structuredContent: { phase: 'waiting-permission', orcaRole: 'worker', pendingQuestion: '请确认发布构建参数', title: 'Worker · 路2验收 · qa' } };
+            return { structuredContent: { phase: 'idle', title: '独立真人发起团队' } };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === l1RootSid) return { structuredContent: { messages: recent120L1, hasMore: true } };
+            if (sid === l2LeadSid && args.order === 'asc') {
+              return {
+                structuredContent: {
+                  messages: [{
+                    id: 'l2-open',
+                    role: 'user',
+                    createdAt: '2026-12-30T13:40:00Z',
+                    agentMeta: { origin: { kind: 'session', senderSessionId: l1RootSid, senderSessionTitle: '主对话总控' } },
+                    content: '请作为二级统筹拆派三级 Orca 团队完成构建与验收。',
+                  }],
+                  hasMore: true,
+                },
+              };
+            }
+            if ((sid === l3Worker1Sid || sid === l3Worker2Sid) && args.order === 'asc') {
+              return {
+                structuredContent: {
+                  messages: [{
+                    id: `open-${sid}`,
+                    role: 'user',
+                    createdAt: '2026-12-30T14:00:00Z',
+                    agentMeta: { origin: { kind: 'orca', senderSessionId: l2LeadSid, senderLabel: '二级发版统筹工单' } },
+                    content: '[From Orca Lead] 请并行推进各自任务。',
+                  }],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  // Cold-start first frame on L1 (>120 messages, zero warm cache) MUST immediately show L2 + complete L3 Orca team!
+  const snap = (await engine.handleFlowSnapshot({ sessionId: l1RootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.stats.maxDepth, 2, 'Must discover L2 coordinator + L3 Orca team on cold start');
+  assert.equal(snap.workers.length, 1, 'Only L2 coordinator should attach under L1 (never humanRootOrcaSid)');
+  const l2Node = snap.workers[0];
+  assert.equal(l2Node.sessionId, l2LeadSid);
+  assert.equal(l2Node.isCoordinating, true, 'L2 coordinator with active L3 team must stay coordinating, never hidden/wrapped');
+  assert.equal(l2Node.needsWrapUp, false);
+  assert.equal(l2Node.phase, 'waiting', 'L2 must elevate to waiting (priority waiting > running) from L3 team');
+  assert.equal(l2Node.children.length, 2, 'Both L3 Orca workers must be attached under L2');
+  assert.ok(l2Node.children.some((c) => c.sessionId === l3Worker1Sid && c.phase === 'running'));
+  assert.ok(l2Node.children.some((c) => c.sessionId === l3Worker2Sid && c.phase === 'waiting'));
+  assert.equal(snap.lead.phase, 'waiting');
+  assert.equal(snap.wrappedWorkers.length, 0);
+
+  // Also verify flow_sessions treats L2 as a secondary child of L1 (NOT a duplicate top-level root), while keeping humanRootOrcaSid as a top-level root!
+  const sessRes = (await engine.handleFlowSessions({ limit: 40, sessionId: l1RootSid })).payload;
+  const rootIds = sessRes.sessions.map((s) => s.id);
+  assert.ok(rootIds.includes(l1RootSid), 'L1 canonical root must appear in flow_sessions');
+  assert.ok(rootIds.includes(humanRootOrcaSid), 'Human-initiated top-level Orca Lead must remain a top-level root');
+  assert.equal(rootIds.includes(l2LeadSid), false, 'Dispatched L2 orcaRole=lead coordinator MUST NOT be duplicated as an orphan top-level root');
+  const l1SessEntry = sessRes.sessions.find((s) => s.id === l1RootSid);
+  assert.ok(l1SessEntry.activeChildCount >= 1, 'L1 root entry must count L2 coordinator in activeChildCount');
+}
+
+console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (36/36)');
 
 await import('../tests/companion-follow.mjs');
 
