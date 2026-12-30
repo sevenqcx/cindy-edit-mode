@@ -2,6 +2,13 @@ import { overviewLayout } from './overview.js';
 
 export const GLOBAL_KEY = '@overview';
 
+// Shared refs are already deduplicated by companion and ref in the overview.
+// Only count an unreferenced wait when it has no corresponding group.
+export function approvalCount(node) {
+  return node.pendingInteractions?.length ||
+    Number(node.phase==='waiting' && !node.groupedApproval && !node.approvalGroup);
+}
+
 // Keep the source DAG flat. Shared descendants count once, even in diamonds.
 export function globalCanvas(view, workers, expanded, saved = []) {
   const byId = new Map(workers.map(n => [n.id, {...n, children:[]}]));
@@ -26,7 +33,7 @@ export function globalCanvas(view, workers, expanded, saved = []) {
     const counts = {waiting:0, failed:0, merges:0};
     for (const child of descendants) {
       for (const sub of child.children) descendants.add(sub);
-      if (child.phase==='waiting' || child.pendingInteractions?.length) counts.waiting++;
+      counts.waiting += approvalCount(child);
       if (['error','needs_fix'].includes(child.phase)) counts.failed++;
       if (merges.has(child.sessionId)) counts.merges++;
     }

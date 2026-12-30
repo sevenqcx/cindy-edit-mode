@@ -121,7 +121,8 @@ export function createOverview({ completionConflict, partnerName, overviewRounds
       }
     }
     for (const t of index.values()) {
-      const interactions = pending(t).filter(x => {
+      const requests = pending(t);
+      const interactions = requests.filter(x => {
         if (owners.get(x.companionId).size===1) return true;
         if (!shared.has(x.companionId)) shared.set(x.companionId,new Map());
         shared.get(x.companionId).set(x.ref,x);
@@ -133,6 +134,9 @@ export function createOverview({ completionConflict, partnerName, overviewRounds
       const worker=workerSession(t);
       nodes.set(t.id,{id:key(t.id),sessionId:t.id,role:partner || t.title || t.id,sessionUrl:'cindy://session/'+t.id,
         ...(worker && t.title ? {...parseWorkerTitle(t.title),title:t.title} : {}),
+        // A shared request is actionable only on the companion group. Keep
+        // this chat's waiting state, without a second fallback approval.
+        ...(requests.length && !interactions.length ? {groupedApproval:true} : {}),
         phase:state || 'idle', messageCount:t.messageCount, kind:partner ? 'partner' : worker ? 'worker' : 'ticket', pendingInteractions:interactions,
         cardSummary:live(state) && typeof t.action === 'string' ? t.action : '',
         lastActivityAt:Math.max(stampMs(t.lastActivityAt),stampMs(t.sessionStamp))});
@@ -213,39 +217,30 @@ export function createOverview({ completionConflict, partnerName, overviewRounds
     // an executing queue row, a cancellation right or a completion candidate.
     if (display) {
       const incoming = new Set(edges.map(([,child])=>child));
-      const ancestry = await limited([...active], async id=>{
-        const t=index.get(id);
-        if (workerSession(t) || nodes.get(id).kind==='partner') return null;
-        const parent=t.parentSessionId || await firstDispatch(id);
-        return local(parent) && parent!==id ? {id,parent} : null;
-      });
-      for (const {id,parent} of ancestry.filter(Boolean)) {
-        nodes.get(id).ticketOrigin=true;
-        if (!incoming.has(key(id)) && index.has(parent)) {
-          active.add(parent);
-          edges.push([key(parent),key(id)]);
+      // Inspect each ancestor once, including quiet tickets discovered only
+      // through the first dispatch. The active set bounds cycles and diamonds.
+      let frontier = [...active];
+      while (frontier.length) {
+        const ancestry = await limited(frontier, async id=>{
+          const t=index.get(id);
+          if (nodes.get(id).kind==='partner') return null;
+          const parent=t.parentSessionId || (!workerSession(t) && await firstDispatch(id));
+          return local(parent) && parent!==id ? {id,parent,explicit:!!t.parentSessionId} : null;
+        });
+        frontier=[];
+        for (const {id,parent,explicit} of ancestry.filter(Boolean)) {
+          const n=nodes.get(id);
+          n.ticketOrigin=true;
+          if (!index.has(parent) || (!explicit && incoming.has(n.id))) continue;
           const p=nodes.get(parent);
-          if (!live(p.phase)) {
-            p.phase=nodes.get(id).phase==='queued' ? 'queued' : 'running';
-            p.isCoordinating=true;
-          }
+          edges.push([p.id,n.id]);
+          if (active.has(parent)) continue;
+          active.add(parent);
+          frontier.push(parent);
+          p.phase=n.phase==='queued' ? 'queued' : 'running';
+          p.isCoordinating=true;
         }
       }
-    }
-    // Walk verified parent links beyond the direct sender. An idle intermediate
-    // ticket can still connect a busy descendant to its companion. Display only.
-    if (display) for (const id of active) {
-      const n=nodes.get(id);
-      if (n.kind==='partner') continue;
-      const parent=index.get(id).parentSessionId;
-      if (!parent || parent===id || !nodes.has(parent)) continue;
-      const p=nodes.get(parent);
-      if (!active.has(parent)) {
-        active.add(parent);
-        p.phase=n.phase==='queued' ? 'queued' : 'running';
-        p.isCoordinating=true;
-      }
-      edges.push([p.id,n.id]);
     }
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {

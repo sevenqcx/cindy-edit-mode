@@ -1,3 +1,4 @@
+import { approvalCount } from '../flow/globalCanvas.js';
 import { buildOrthogonalBusPath } from '../flow/layout.js';
 
 export function overviewWires(view, boxes) {
@@ -200,9 +201,9 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
     if (!scope) return;
     const [here,all]=scope.children;
     here.textContent=t('当前','Current');
-    const approvals=state.overview?.nodes.filter(n=>!current.has(n.sessionId) && (n.phase==='waiting'||n.pendingInteractions?.length)) || [];
+    const approvals=state.overview?.nodes.filter(n=>!current.has(n.sessionId) && approvalCount(n)) || [];
     all.innerHTML=t('全局','All')+(approvals.length?' <span class="studio-tab-dot"></span>':'');
-    all.title=t('其他对话待拍板 · ','Other approvals · ')+approvals.length;
+    all.title=t('其他对话待拍板 · ','Other approvals · ')+approvals.reduce((total,n)=>total+approvalCount(n),0);
     [here,all].forEach((b,i)=>{
       b.classList.toggle('active',!!state.global===!!i);
       b.setAttribute('aria-pressed',String(!!state.global===!!i));

@@ -134,6 +134,25 @@ def run(browser, theme):
             card(sid).wait_for(state='hidden')
             if sid=='unknown':assert resident.evaluate('writes.length')==1
         assert resident.evaluate("writes.slice(1)")==[['complete_sessions','single']]
+        resident.evaluate('''()=>{
+          meta.splice(0,meta.length,
+            {id:'only',kind:'companion',title:'甲',phase:'waiting_interaction',waiting:true,companion:{id:'comp-1',name:'甲',role:'canonical'}},
+            {id:'old',kind:'task',title:'旧',phase:'completed',companion:{id:'comp-1',name:'甲',role:'clone'}});
+          listeners.forEach(fn=>fn({type:'companions-changed'}));
+        }''')
+        p.locator('#flow-refresh-btn').click()
+        group=p.locator('[data-node-id=companion-group-comp-1]')
+        group.wait_for()
+        assert p.locator('#waiting').inner_text()=='待拍板 1'
+        assert p.locator('.wf-approve-seal').count()==1
+        assert not card('only').locator('.wf-approve-seal').count()
+        group.locator('.wf-approve-seal').click()
+        p.locator('.wf-approval-opt').first.wait_for()
+        close()
+        resident.evaluate("meta.push({id:'manual',kind:'task',title:'独立等待',phase:'waiting'})")
+        p.locator('#flow-refresh-btn').click()
+        card('manual').locator('.wf-approve-seal').wait_for()
+        assert p.locator('#waiting').inner_text()=='待拍板 2'
         locale='en'
         resident.evaluate("listeners.forEach(fn=>fn({type:'host-context-changed'}))")
         p.get_by_role('heading',name='Chancery').wait_for()

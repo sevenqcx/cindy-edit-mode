@@ -1,5 +1,7 @@
 import { createFlowViewController } from './flowView.js';
 
+import { approvalCount } from '../flow/globalCanvas.js';
+
 const root = document.documentElement;
 const byId = id => document.getElementById(id);
 const dark = matchMedia('(prefers-color-scheme: dark)');
@@ -78,7 +80,7 @@ const controller = createFlowViewController({
   onOverview(view) {
     const nodes = view?.nodes;
     const active = nodes?.filter(n=>['running','queued'].includes(n.phase)).length;
-    const waiting = nodes?.reduce((sum,n)=>sum+(n.pendingInteractions?.length || Number(n.phase==='waiting')),0);
+    const waiting = nodes?.reduce((sum,n)=>sum+approvalCount(n),0);
     for (const [id,label,count] of [['active',t('活跃','Active'),active],['waiting',t('待拍板','Pending'),waiting]]) {
       const el = byId(id);
       el.textContent = label+' '+(count ?? '–');

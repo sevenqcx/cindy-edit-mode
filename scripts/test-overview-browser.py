@@ -405,8 +405,11 @@ def run(browser,width,theme):
         group.locator('.wf-approve-seal').click()
         f.locator('.wf-approval-opt').first.wait_for()
         assert f.locator('[data-flow-action=interaction-switch]').count()==2
-        f.locator('[data-node-id=global-main] .wf-approve-seal').click()
-        assert f.locator('.wf-approval-opt').count()==0
+        assert not f.locator('[data-node-id=global-main] .wf-approve-seal').count()
+        assert not f.locator('[data-node-id=global-approve] .wf-approve-seal').count()
+        f.locator('[data-flow-action=close-drawer]').click()
+        f.locator('[data-node-id=global-main] .wf-role-name').click()
+        assert not f.locator('.wf-approval-card').count()
     assert not errors,errors
     print('PASS',width,theme,browser.version)
     page.close()

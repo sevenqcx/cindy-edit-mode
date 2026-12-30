@@ -37,6 +37,10 @@ function setup(){
         const queue=id==='job'?f.queue:[];
         return res({session_id:id,queued_count:queue.length,phase:get(id).phase,queue});
       }
+      if(name==='get_chat_history' && f.origins?.[id]) {
+        const first=message(f.origins[id]);
+        return res({messages:args.order==='asc'?[first]:[{id:'human',role:'user',content:'追加核实'}]});
+      }
       if(name==='get_chat_history')return res({messages:id==='fresh'&&f.opening?[f.opening]:id==='job'?f.messages:id==='approval'?[message('other')]:[]});
       if(name==='get_task_digest'){
         f.onDigest?.(id,engine);
@@ -156,6 +160,9 @@ for (const inject of [
   assert.equal(grouped.length,1);
   assert.equal(grouped[0].approvalGroup,true);
   assert.equal(grouped[0].sessionId,'');
+  assert.equal(v.nodes.reduce((total,n)=>total+approvalCount(n),0),1);
+  assert.equal(approvalCount({phase:'waiting'}),1);
+  assert.equal(approvalCount({phase:'waiting',pendingInteractions:[{},{}]}),2);
 }
 console.log('Overview PASS: DAG, active-only, shared queue, approvals, protected inputs, races and completion');
 
@@ -235,6 +242,20 @@ console.log('Independent queue drawer PASS: exclusivity, permissions, explicit c
   assert(!view.nodes.some(n=>n.kind==='partner' && view.links.some(([,id])=>id===n.id)));
 }
 
+{
+  const f=setup();
+  f.tasks.push({...f.get('other'),id:'owner',kind:'companion',phase:'idle',companion:{id:'parent',role:'canonical'}},
+    {...f.get('other'),id:'mid',phase:'completed'},{...f.get('other'),id:'leaf'});
+  f.origins={leaf:'mid',mid:'owner'};
+  const v=await f.run('read');
+  assert(v.nodes.some(n=>n.sessionId==='owner' && n.kind==='partner'));
+  assert(v.links.some(([a,b])=>a==='global-owner' && b==='global-mid'));
+  assert(v.links.some(([a,b])=>a==='global-mid' && b==='global-leaf'));
+  assert(!v.merges.some(m=>m.target==='mid' || m.target==='leaf'));
+  f.get('leaf').phase='completed';
+  assert(!(await f.run('read',{force:true})).nodes.some(n=>n.sessionId==='owner'));
+  assert.deepEqual(f.writes,[]);
+}
 for (const risk of ['none','ticket','worker','pinned','current','liveChild','race','fork','stale','unknownParent']) {
   const f=setup(), t={...f.get('other'),id:'fresh'};
   f.tasks.push(t);
@@ -262,7 +283,7 @@ for (const risk of ['none','ticket','worker','pinned','current','liveChild','rac
 }
 console.log('Global partner activity, single completion, ownership and race guards PASS');
 
-import {globalCanvas,GLOBAL_KEY,revealAncestors} from '../src/flow/globalCanvas.js';
+import {approvalCount,globalCanvas,GLOBAL_KEY,revealAncestors} from '../src/flow/globalCanvas.js';
 import {createDismissStore} from '../src/flow/dismissStore.js';
 {
   const nodes=['a','p1','b','p2'].map(id=>({id,kind:id.startsWith('p')?'partner':'session'}));

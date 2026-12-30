@@ -1059,7 +1059,7 @@ export function createFlowViewController({
     const isWaiting = vState === 'waiting' || extraSource?.phase === 'waiting';
 
     if (items.length === 0) {
-      if (!isWaiting) return '';
+      if (!isWaiting || node?.groupedApproval) return '';
       const qText = extraSource?.pendingQuestion || node?.pendingQuestion || node?.cardSummary || node?.humanSummary || '';
       const targetUrl = sessionUrl || node?.sessionUrl || '';
       return `
@@ -1286,7 +1286,7 @@ export function createFlowViewController({
     const vState = getCalmVisualState(node);
     const pendingList = node.archived ? [] : (Array.isArray(node.pendingInteractions) ? node.pendingInteractions : []);
     const isPromotedWaitingOnly = Boolean(node.isCoordinating && node.ownPhase && node.ownPhase !== 'waiting' && pendingList.length === 0);
-    const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly));
+    const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly && !node.groupedApproval));
     const visualState = hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
     const summary = node.approvalGroup
@@ -1531,7 +1531,7 @@ export function createFlowViewController({
     const vState = getCalmVisualState(node);
     const pendingList = node.archived ? [] : (Array.isArray(node.pendingInteractions) ? node.pendingInteractions : []);
     const isPromotedWaitingOnly = Boolean(node.isCoordinating && node.ownPhase && node.ownPhase !== 'waiting' && pendingList.length === 0);
-    const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly));
+    const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly && !node.groupedApproval));
     const visualState = hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
     const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
