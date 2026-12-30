@@ -1,3 +1,4 @@
+import { excluded, listed, ownerId, groupOwners } from './inbox.js';
 import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
 import { safeOrphanIdentity, safeOrphanRuntime, completionReceipt, isFinishedNode } from './completion.js';
@@ -73,7 +74,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -102,6 +103,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
   async function collect(strict = false, display = false) {
     await refresh(strict);
     const tasks = await list('list_tasks','tasks',{view:'all',limit:100});
+    const suppressed=new Set(tasks.filter(excluded).map(t=>t.id));
     const index = new Map(tasks.filter(t => local(t.id) && available(t) && ['task','companion'].includes(t.kind)).map(t => [t.id,t]));
     // list_tasks provides live state. Session metadata supplies queued-only tasks and Orca lineage.
     let partial = false;
@@ -120,6 +122,14 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     }
     if (strict && missing.size) throw Error('Incomplete sessions');
     partial = missing.size>0;
+    if (display) for (const id of suppressed) index.delete(id);
+    // Recover lead identity even after a later human follow-up replaced the
+    // latest sender. list_tasks omits Workers, including unparented ones.
+    const unlinked=[...index.values()].filter(t=>workerSession(t) && !t.parentSessionId);
+    await limited(unlinked,async t=>{
+      const parent=await firstDispatch(t.id,strict);
+      if (local(parent) && parent!==t.id) t.inferredLead=parent;
+    });
     const nodes = new Map(), edges = [], merges = [];
     // Companion refs are scoped to the companion, not necessarily the canonical chat.
     const owners = new Map(), shared = new Map();
@@ -146,8 +156,10 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
         // A shared request is actionable only on the companion group. Keep
         // this chat's waiting state, without a second fallback approval.
         ...(requests.length && !interactions.length ? {groupedApproval:true} : {}),
+        inbox:t.section==='inbox', section:t.section, unread:!!t.unread,
+        ownerId:ownerId(t), workingDir:t.workingDir, current:!!t.isCurrent || t.id===foreground(),
         phase:state || 'idle', messageCount:t.messageCount, kind:partner ? 'partner' : worker ? 'worker' : 'ticket', pendingInteractions:interactions,
-        cardSummary:live(state) && typeof t.action === 'string' ? t.action : '',
+        cardSummary:live(state) && typeof t.action === 'string' ? t.action : listed(t) ? (t.preview || '') : '',
         lastActivityAt:Math.max(stampMs(t.lastActivityAt),stampMs(t.sessionStamp))});
     }
     const active = new Set([...nodes.keys()].filter(id => live(nodes.get(id).phase)));
@@ -191,7 +203,9 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
       const sources = new Set(rows.map(x=>x.source).filter(Boolean));
       for (const s of sources) {
         const parent=nodes.get(s);
-        if (!live(parent.phase)) {
+        if (display && !live(parent.phase) && !['running','queued','waiting'].includes(nodes.get(target).phase) &&
+            !rows.find(r=>r.source===s)?.rank) parent.hasPendingTasks=true;
+        else if (!live(parent.phase)) {
           parent.phase=rows.find(r=>r.source===s)?.rank ? 'queued' : 'running';
           parent.isCoordinating=true;
         }
@@ -225,6 +239,9 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     // Recover the original ticket identity for display only. Never manufacture
     // an executing queue row, a cancellation right or a completion candidate.
     if (display) {
+      // Inbox-only cards are a display projection. They never count as a
+      // running child or prove completion during the strict safety pass.
+      for (const [id,t] of index) if (listed(t)) active.add(id);
       const incoming = new Set(edges.map(([,child])=>child));
       // Inspect each ancestor once, including quiet tickets discovered only
       // through the first dispatch. The active set bounds cycles and diamonds.
@@ -233,7 +250,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
         const ancestry = await limited(frontier, async id=>{
           const t=index.get(id);
           if (nodes.get(id).kind==='partner') return null;
-          const parent=t.parentSessionId || (!workerSession(t) && await firstDispatch(id));
+          const parent=t.parentSessionId || t.inferredLead || (!workerSession(t) && await firstDispatch(id));
           return local(parent) && parent!==id ? {id,parent,explicit:!!t.parentSessionId} : null;
         });
         frontier=[];
@@ -246,11 +263,14 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
           if (active.has(parent)) continue;
           active.add(parent);
           frontier.push(parent);
-          p.phase=n.phase==='queued' ? 'queued' : 'running';
-          p.isCoordinating=true;
+          if (['running','queued','waiting'].includes(n.phase)) {
+            p.phase=n.phase==='queued' ? 'queued' : 'running';
+            p.isCoordinating=true;
+          } else p.hasPendingTasks=true;
         }
       }
     }
+    if (display) groupOwners(index,nodes,active,edges,shared);
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {
       const items=[...refs.values()];
@@ -269,11 +289,15 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     const {index,view,active} = await collect(true);
     const merge = view.merges.find(m => m.target === target && m.done);
     if (!single && !merge) throw Error();
+    const selected=single ? cached?.view.nodes.find(n=>n.sessionId===target) : null;
+    const inbox=selected?.inbox===true;
+    const protect=t=>inbox ? inboxProtected(t) : protectedRoot(t);
     if (single) {
       const item=index.get(target);
-      if (!item || partnerName(item) || protectedRoot(item) || item.source!=='desktop') throw Error();
-      const selected=cached?.view.nodes.find(n=>n.sessionId===target);
-      if (item.parentSessionId || selected?.kind==='ticket') {
+      if (!item || excluded(item) || partnerName(item) || protect(item) || item.source!=='desktop') throw Error();
+      if (inbox && (item.section!=='inbox' || item.kind!=='task' || ownerId(item)!==selected.ownerId ||
+          item.attention && !item.unread)) throw Error();
+      if (item.parentSessionId || (selected?.kind==='ticket' && !selected.ownedTask)) {
         const sender=await firstDispatch(target,true);
         if (!local(sender) || sender===target || (item.parentSessionId && sender!==item.parentSessionId)) throw Error();
       }
@@ -297,6 +321,14 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
           pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
+      if (inbox) {
+        const q=await must('list_session_queue',{session_id:id});
+        if (q.session_id!==id || q.active!==false || q.queued_count!==0 || !Array.isArray(q.queue) ||
+            q.queue.length || q.queue_block || q.queue_stall || q.queue_paused || q.graceful_stop_state ||
+            !['idle','done'].includes(phase(q.phase)) || d.device || d.tool_in_flight || d.currentTurnActive ||
+            d.active || d.running || d.pending_question!==null || d.queue_block || d.shared_task ||
+            d.pending_approval || d.pendingApproval || d.pending_approvals?.length) return false;
+      }
       const history=await must('get_chat_history',{session_ids:[id],roles:['user'],order:'desc',limit:1,
         include_rewound:false,include_full_history:false});
       if (!Array.isArray(history.messages)) return false;
@@ -308,7 +340,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
           (d.activity?.phase && phase(d.activity.phase)!=='done') || d.queue_paused) return false;
       const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
       // A child outside the verified group must be checked, even when it was hidden on the canvas.
-      const descendants = new Set([...index.values()].filter(c=>c.parentSessionId===id).map(c=>c.id));
+      const descendants = new Set([...index.values()].filter(c=>c.parentSessionId===id || c.inferredLead===id).map(c=>c.id));
       for (const c of children.filter(available)) {
         if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c)) return false;
         descendants.add(c.id);
@@ -323,7 +355,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     for (const {source:id,title} of ordered) {
       const t = index.get(id);
       if (!t.lastActivityAt || !t.title || id===foreground() || t.isCurrent || t.pinned || (!single && t.parentSessionId) || workerSession(t) ||
-          protectedRoot(t) || t.source !== 'desktop' || !await safe(id)) continue;
+          protect(t) || t.source !== 'desktop' || !await safe(id)) continue;
       choices.push({id,title,stamp:t.lastActivityAt});
     }
     if (lastId) {
@@ -333,16 +365,33 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
       const finalIndex=new Map(finalRows.filter(available).map(s=>[s.id,s]));
       for (const id of checked) {
         const s=finalIndex.get(id);
-        if (!s || (single && id===target && (partnerName(s) || protectedRoot(s) || s.isCurrent)) ||
+        if (!s || (single && id===target && (partnerName(s) || protect(s) || s.isCurrent)) ||
             s.pinned || completionConflict(s) || s.lastActivityAt!==index.get(id).sessionStamp ||
             s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
       }
       for (const s of finalIndex.values()) {
         if (checked.has(s.parentSessionId) && !checked.has(s.id)) throw Error('New child');
+        if (inbox && workerSession(s) && !s.parentSessionId && !checked.has(s.id)) {
+          const prior=index.get(s.id);
+          if (!prior?.inferredLead || checked.has(prior.inferredLead) ||
+              prior.sessionStamp!==s.lastActivityAt) throw Error('Unverified worker');
+        }
       }
       const children=await list('list_tasks','tasks',{view:'all',origin_session_id:lastId,limit:100});
       if (children.some(c=>available(c) && (!checked.has(c.id) || phase(c.phase)!=='done' ||
           completionConflict(c)))) throw Error('Children changed');
+    }
+    if (inbox) {
+      const rows=await list('list_tasks','tasks',{view:'all',limit:100});
+      for (const child of rows) {
+        if (checked.has(child.id) && (phase(child.phase)!=='done' || completionConflict(child) ||
+            child.lastActivityAt!==index.get(child.id).lastActivityAt)) throw Error('Subtree changed');
+      }
+      const matches=rows.filter(t=>t.id===target), t=matches[0];
+      if (matches.length!==1 || t.kind!=='task' || t.section!=='inbox' || excluded(t) ||
+          t.isCurrent || t.pinned || t.lastActivityAt!==index.get(target).lastActivityAt ||
+          ownerId(t)!==selected.ownerId || phase(t.phase)!=='done' || completionConflict(t) ||
+          protect(t) || (t.attention && !t.unread)) throw Error('Inbox changed');
     }
     if (generation()!==epoch) throw Error('Session state changed');
     return {target,choices,stamp:index.get(target).lastActivityAt};
@@ -437,14 +486,15 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     const reply = payload => ({ok:true,payload});
     const fail = () => reply({code:'UNVERIFIED'});
     if (action === 'read') {
-      if (busy) return fail();
+      if (busy) return cached ? reply(cached.view) : fail();
       if (!args.force && cached && now()-cached.at<5000) return reply(cached.view);
+      const started=now();
       if (!updating) updating = collect(false,true).then(async ({view,index}) => {
         // Keep a selected session in its drawer as it finishes. Never list
         // unrelated historical sessions, or infer success from inactivity.
         const prior=cached?.view.nodes.find(n=>n.id===id);
         const finished=index.get(prior?.sessionId);
-        if (prior && prior.kind!=='partner' && finished && phase(finished.phase)==='done' && !finished.errored &&
+        if (prior && prior.section===undefined && prior.kind!=='partner' && finished && !excluded(finished) && phase(finished.phase)==='done' && !finished.errored &&
             !view.nodes.some(n=>n.id===id)) {
           view.nodes.push({...prior,phase:'done',isCoordinating:false,pendingInteractions:[],
             lastActivityAt:stampMs(finished.lastActivityAt)});
@@ -453,6 +503,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
         await limited(view.nodes.filter(n=>n.sessionId),async node=>{
           Object.assign(node,await overviewRounds(node,index.get(node.sessionId),args.force));
         });
+        if (!view.partial) await reconcile?.(view.nodes,started);
         cached = {at:now(),view};
         return view;
       }).finally(()=>{updating=null;});
@@ -476,10 +527,12 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
           return reply(result);
         }
         if (node.phase!=='done' || !['ticket','session'].includes(node.kind)) return fail();
+        if (node.current || target===foreground()) return reply({code:'CURRENT'});
+        if (node.section!==undefined && !node.inbox) return fail();
         const epoch=generation();
         const plan=await safePlan(target,target,true);
         if (plan.choices.length!==1 || generation()!==epoch || foreground()===target ||
-            protectedRoot(plan.choices[0]) || stampMs(plan.stamp)!==node.lastActivityAt) return fail();
+            (node.inbox ? inboxProtected : protectedRoot)(plan.choices[0]) || stampMs(plan.stamp)!==node.lastActivityAt) return fail();
         cached=null;
         return reply(completionReceipt(await write('complete_sessions',{session_ids:[target]}),target));
       }

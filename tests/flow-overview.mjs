@@ -158,8 +158,8 @@ for (const inject of [
   const v=await f.run('read');
   const grouped=v.nodes.filter(n=>n.pendingInteractions.length);
   assert.equal(grouped.length,1);
-  assert.equal(grouped[0].approvalGroup,true);
-  assert.equal(grouped[0].sessionId,'');
+  assert.equal(grouped[0].kind,'partner');
+  assert.equal(grouped[0].sessionId,'approval');
   assert.equal(v.nodes.reduce((total,n)=>total+approvalCount(n),0),1);
   assert.equal(approvalCount({phase:'waiting'}),1);
   assert.equal(approvalCount({phase:'waiting',pendingInteractions:[{},{}]}),2);

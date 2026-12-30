@@ -97,7 +97,7 @@ host=r"""()=>{
     }}
   };
   window.bridge=(tool,args)=>{
-    if(tool==='flow_overview'||tool==='flow_node_feed')return new Promise(resolve=>{
+    if(tool==='flow_overview'||tool==='flow_node_feed'||tool==='flow_sessions')return new Promise(resolve=>{
       const callId=String(++seq);replies.set(callId,resolve);handlers.forEach(fn=>fn({type:'tool-call',tool,args,callId}));
     });
     if(tool==='flow_interaction_detail')return reply({ok:true,interaction:{companionId:'comp-1',interactionRef:'ref-q1',kind:'question',questions:[{header:'开场版本',question:'选定开场',options:[{label:'方案一'},{label:'方案二'}]}]}});

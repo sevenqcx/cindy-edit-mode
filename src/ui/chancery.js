@@ -99,7 +99,7 @@ async function loadLocale() {
     controller.setActive(true);
   } catch { /* Retain the last known locale. */ }
 }
-refresh.onclick = () => controller.refresh(true);
+refresh.onclick = () => controller.manualRefresh();
 controller.setActive(true);
 void loadLocale();
 window.addEventListener('pagehide', () => {

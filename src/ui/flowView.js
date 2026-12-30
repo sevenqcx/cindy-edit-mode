@@ -718,7 +718,7 @@ export function createFlowViewController({
   const overview = createOverviewView({state,esc,jumpAttrs,uiIcon,
     roundLabel:n=>formatRoundLabel(n.roundCount,Boolean(n.roundCountAtLeast),tr()),callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail,watchCanvas});
   const syncCanvas=sharedCanvas({callTool,store:dismissStore,key:GLOBAL_KEY,source:globalOnly?'main':'sidebar',
-    readOrder:readSavedOrder,writeOrder:writeSavedOrder,render,
+    readOrder:readSavedOrder,writeOrder:writeSavedOrder,render,refresh:()=>overview.read(true),
     visible:()=>state.global && state.active && !document.hidden,
     onError:()=>onToast(overview.t('全局画布同步失败，请刷新重试','Canvas sync failed. Refresh to retry.'))});
   let canvasTimer;
@@ -809,6 +809,18 @@ export function createFlowViewController({
     return res.snapshot;
   }
 
+  let manualGeneration=0;
+  async function manualRefresh() {
+    const gen=++manualGeneration;
+    setRefreshSpinning(true);
+    try {
+      // Manual feedback tracks this request only, never chained invalidations.
+      if (state.global) await overview.read(true);
+      else await refreshSnapshot(true);
+    } finally {
+      if (gen===manualGeneration) setRefreshSpinning(false);
+    }
+  }
   function setRefreshSpinning(spinning) {
     if (refreshBtnEl) refreshBtnEl.classList.toggle('is-spinning', Boolean(spinning));
   }
@@ -894,10 +906,14 @@ export function createFlowViewController({
           const childCnt = Number(s.activeChildCount || 0);
           const badge = childCnt > 0
             ? `<span class="flow-pop-badge">${esc(txt.collabCountTag(childCnt))}</span>`
-            : ((s.isOrcaLead || s.hasCollab) ? `<span class="flow-pop-badge">${esc(txt.orcaTag)}</span>` : '');
+            : s.pendingCount || s.phase==='waiting'
+              ? `<span class="flow-pop-badge pending">${esc(overview.t('待处理','Pending'))}</span>`
+              : ['running','queued'].includes(s.phase) || s.section==='working'
+                ? `<span class="flow-pop-badge">${esc(overview.t('进行中','Working'))}</span>` : '';
           return `
             <button type="button" class="flow-pop-item ${s.id === curRootId ? 'active' : ''}" data-flow-action="pick-session" data-session-id="${esc(s.id)}" data-working-dir="${esc(s.workingDir || '')}">
               <div class="flow-pop-main">
+                ${s.isPartner ? `<span class="flow-pop-badge partner">${esc(overview.t('伙伴','Partner'))}</span>` : ''}
                 <div class="flow-pop-title">${esc(s.title)}</div>
                 ${badge}
               </div>
@@ -912,6 +928,11 @@ export function createFlowViewController({
   function statusBadgeLabel(vState, node = null) {
     const txt = tr();
     const isPromotedCoord = Boolean(node?.isCoordinating && (!node?.ownPhase || ['done', 'idle'].includes(node.ownPhase)));
+    if (state.global && ['idle','done'].includes(vState)) {
+      if (node?.inbox || node?.hasPendingTasks || node?.section==='needs_attention')
+        return vState==='done' && node?.inbox ? overview.t('已交付 · 待处理','Delivered · Pending') : overview.t('待处理','Pending');
+      if (node?.section==='working') return overview.t('进行中','Working');
+    }
     if (vState === 'running') return node?.isCoordinating ? txt.statusCoordinating : txt.statusRun;
     if (vState === 'queued') return isPromotedCoord ? txt.statusCoordQueued : txt.statusQueued;
     if (vState === 'waiting') return isPromotedCoord ? txt.statusCoordWait : txt.statusWait;
@@ -1813,8 +1834,9 @@ export function createFlowViewController({
             </button>
           ` : ''}
           ${node.kind !== 'lead' && !node.approvalGroup ? `
-            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? overview.t('收起至已收尾。符合条件的完工工单和无主停摆任务会同时尝试归档','Hide in Completed and attempt to archive eligible finished tickets or stopped orphan tasks.') : txt.btnDismissTip)}">
-              <span>${esc(txt.btnDismiss)}</span>
+            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? overview.t('符合条件的任务会同步标为已处理，其余仅在全局画布收起','Mark eligible tasks handled. Otherwise hide on the global canvas only.') : txt.btnDismissTip)}">
+              <span>${esc(state.global && node.inbox && node.phase==='done' && node.kind!=='partner' && !node.current ?
+                overview.t('收起并标为已处理','Hide and mark handled') : txt.btnDismiss)}</span>
             </button>
           ` : ''}
         </div>
@@ -2343,6 +2365,13 @@ export function createFlowViewController({
     const raw=state.overview;
     onOverview?.(raw);
     const previous=dismissStore.readMap(GLOBAL_KEY);
+    if (raw && !raw.partial) {
+      const visible=new Set(raw.nodes.map(n=>n.id));
+      for (const [id,r] of Object.entries(previous)) {
+        if (!visible.has(id) || r.card?.archived) delete previous[id];
+      }
+      dismissStore.writeMap(GLOBAL_KEY,previous);
+    }
     const {snapshot,wokenIds,nextDismissedMap,watermarkUpdated}=dismissStore.applyToSnapshot(GLOBAL_KEY,{workers:raw?.nodes || [],wrappedWorkers:[]});
     if (wokenIds.length || watermarkUpdated) {
       const observed={},dismissed={},wake={};
@@ -2991,6 +3020,7 @@ export function createFlowViewController({
   }
 
   function computeNextPollDelayMs() {
+    if (state.global || state.taskMenuOpen) return 5100;
     if (state.snapshot?.indexRetryPending && state.snapshot?.indexRetryAt) {
       const untilRetry = Number(state.snapshot.indexRetryAt) - Date.now() + 60;
       return Math.max(POLL_BACKOFF_MS[0], Math.min(3000, untilRetry));
@@ -3057,10 +3087,8 @@ export function createFlowViewController({
         if (force) state.pendingForce = true;
         return state.inFlightPromise;
       }
-      if (force) setRefreshSpinning(true);
       state.inFlightPromise = overview.read(force).finally(() => {
         state.inFlightPromise = null;
-        setRefreshSpinning(false);
         if (!state.active) return;
         if (state.pendingForce) {
           state.pendingForce = false;
@@ -3088,6 +3116,7 @@ export function createFlowViewController({
       return state.pendingRefreshPromise;
     }
 
+    if (state.taskMenuOpen) void refreshSessions();
     void overview.read(force);
     const reqGen = ++snapshotReqGen;
     state.inFlight = true;
@@ -3097,7 +3126,6 @@ export function createFlowViewController({
     state.pendingForce = false;
     if (force) {
       state.idleStreak = 0;
-      setRefreshSpinning(true);
     }
     if (!state.snapshot) {
       state.loading = true;
@@ -3163,7 +3191,6 @@ export function createFlowViewController({
           state.inFlightPromise = null;
           state.inFlightForce = false;
           state.inFlightSid = '';
-          if (force) setRefreshSpinning(false);
           if (state.pendingRefresh && state.active) {
             const nextForce = state.pendingForce;
             state.pendingRefresh = false;
@@ -3182,11 +3209,13 @@ export function createFlowViewController({
     return runPromise;
   }
 
+  let menuGen=0;
   async function refreshSessions() {
+    const request=++menuGen;
     const gen = contextGeneration;
     try {
       const data = await callTool('flow_sessions', { limit: 40, sessionId: effectiveSessionId() });
-      if (gen === contextGeneration && data && Array.isArray(data.sessions)) {
+      if (request===menuGen && gen === contextGeneration && data && Array.isArray(data.sessions)) {
         state.sessions = data.sessions;
         if (typeof data.activeRootSessionId === 'string') {
           state.activeRootSessionId = data.activeRootSessionId;
@@ -3403,8 +3432,9 @@ export function createFlowViewController({
         let mode, message=txt.dismissedToast;
         const orphan=['error','interrupted','stopped'].includes(original.phase) &&
           ['worker','session','ticket'].includes(original.kind);
+        if (original.current && original.phase==='done') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
         if (orphan) message=overview.t('仅在画布收起，未能确认已无上级和待处理事项','Hidden only. Could not verify orphan status and inactivity.');
-        if (!state.overview.partial && !original.archived && original.lastActivityAt &&
+        if (!original.current && !state.overview.partial && !original.archived && original.lastActivityAt &&
             (orphan || (original.phase==='done' && ['ticket','session'].includes(original.kind)))) {
           dismissing.add(target);
           let result;
@@ -3414,11 +3444,21 @@ export function createFlowViewController({
           } catch {} finally { dismissing.delete(target); }
           if (mode==='archived') message=orphan ? overview.t('已收起并自动归档无主停摆任务','Hidden and archived the stopped orphan task.') : txt.archivedToast;
           else if (mode==='handled') message=txt.handledToast;
+          else if (result?.code==='CURRENT') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
+          else if (result?.code==='UNVERIFIED' && !orphan) message=overview.t('仅在画布收起，未通过安全核验，左侧状态不变','Hidden only. Safety checks did not pass.');
           else if (result?.code==='HOST_REFUSED') message=overview.t('已收起，宿主未确认归档','Hidden. Host did not confirm archival.');
           else if (!orphan || result?.code!=='UNVERIFIED') message=txt.localToast;
         }
-        const record=dismissStore.dismissNode(GLOBAL_KEY,original,at,mode,true);
-        void syncCanvas({dismissed:{[nid]:record}});
+        if (mode) {
+          const map=dismissStore.readMap(GLOBAL_KEY);
+          delete map[nid];
+          dismissStore.writeMap(GLOBAL_KEY,map);
+          if (state.overview) state.overview.nodes=state.overview.nodes.filter(n=>n.id!==nid);
+          void syncCanvas();
+        } else {
+          const record=dismissStore.dismissNode(GLOBAL_KEY,original,at,null,true);
+          void syncCanvas({dismissed:{[nid]:record}});
+        }
         if (!state.global) return;
         if (state.selectedNodeId===nid) { clearDetail(); state.selectedNodeId=null; }
         render();
@@ -4195,6 +4235,7 @@ export function createFlowViewController({
       }
       updateHeaderIndicators();
     },
+    manualRefresh,
     refresh(force = true) {
       state.idleStreak = 0;
       state.currentPollDelayMs = POLL_BACKOFF_MS[0];

@@ -2138,6 +2138,8 @@ textarea.sel-note-textarea {
   font-weight: 650;
   flex-shrink: 0;
 }
+.flow-pop-badge.partner { background: var(--wf-iris-soft); color: var(--wf-iris); }
+.flow-pop-badge.pending { background: var(--accent-soft); color: var(--accent); }
 .flow-dev-chip {
   padding: 2px 6px;
   border-radius: 5px;

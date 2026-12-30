@@ -24,7 +24,7 @@ import {
   renderTxtReadView,
 } from './richFormatViews.js';
 
-const app = new App({ name: '协同编辑台', version: '3.15.1' }, {}, { autoResize: false });
+const app = new App({ name: '协同编辑台', version: '3.16.0' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 
@@ -6665,7 +6665,7 @@ async function boot() {
   if (studioTabDocBtn) studioTabDocBtn.addEventListener('click', () => setStudioTab('doc'));
   if (flowRefreshBtn) {
     flowRefreshBtn.addEventListener('click', () => {
-      if (flowController) void flowController.refresh(true);
+      if (flowController) void flowController.manualRefresh();
     });
   }
 

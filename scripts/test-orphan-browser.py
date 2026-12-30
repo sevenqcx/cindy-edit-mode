@@ -125,4 +125,116 @@ with sync_playwright() as pw:
     assert host.evaluate('window.pages>=2')
     assert not errors,errors
     print('Chromium PASS',browser.version,'two origins, drag, restore, reload, six zero-write guards, exact archives',host.evaluate('writes'))
+    host.evaluate("""()=>{
+      meta.length=0; writes.length=0; queue.length=0;
+      const row=(id,extra={})=>({id,title:id,kind:'task',phase:'completed',section:'inbox',
+        lastActivityAt:1000,userSendAt:100,status:'active',source:'desktop',queuedCount:0,...extra});
+      meta.push(row('rh',{title:'定制原生体验：rhTV-ai',unread:true,attention:true}),
+        row('zh',{title:'知微 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
+        row('deliver',{title:'独立待办',ownerBotId:'bot'}),row('done',{parentSessionId:'rh',section:null}),
+        row('quiet',{kind:'companion',section:null,phase:'idle',companion:{id:'quiet',role:'canonical'}}),
+        row('temp',{phase:'running',section:'working'}));
+      window.find=id=>meta.find(x=>x.id===id);
+      cindy.companions.list=async()=>({companions:[{id:'bot',name:'知微 📖',interactions:[]}]});
+      window.reads=0;
+      cindy.host.call=async (_,name,args)=>{
+        const id=args.session_id||args.session_ids?.[0],t=find(id);
+        const reply=data=>({structuredContent:{ok:true,...data}});
+        if(name==='list_history_devices')return reply({devices:[]});
+        if(name==='list_tasks'){
+          reads++;
+          if(window.slow)await new Promise(ok=>setTimeout(ok,320));
+          if(window.failRead)throw Error('test failure');
+          return reply({tasks:meta.filter(x=>x.status!=='archived'&&(!args.origin_session_id||x.parentSessionId===args.origin_session_id))});
+        }
+        if(name==='list_sessions')return reply({sessions:meta.map(({section,ownerBotId,phase,...x})=>x)});
+        if(name==='get_chat_history')return reply({messages:[]});
+        if(name==='get_task_digest')return reply({session_id:id,phase:'finished',queued_count:0,pending_question:null});
+        if(name==='list_session_queue')return reply({session_id:id,active:t.phase==='running',phase:t.phase,queued_count:0,queue:[]});
+        if(name==='complete_sessions'){
+          writes.push(id);
+          if(id==='rh')t.status='archived';
+          else t.section='handled';
+          return reply({count:1,changed:[{session_id:id,mode:id==='rh'?'archived':'handled'}]});
+        }
+        throw Error(name);
+      };
+      window.events=new BroadcastChannel('sidecar.chancery.v1');
+      window.invalidate=()=>events.postMessage({type:'invalidate'});
+    }""")
+    def refresh(p):
+        p.locator('#flow-refresh-btn').click()
+        p.locator('#flow-refresh-btn.is-spinning').wait_for(state='detached')
+    def watch(p):
+        p.evaluate("""()=>{
+          window.spins=0;
+          const b=document.querySelector('#flow-refresh-btn');
+          new MutationObserver(records=>{
+            if(b.matches('.is-spinning') || records.some(r=>r.oldValue?.includes('is-spinning')))spins++;
+          }).observe(b,{attributeFilter:['class'],attributeOldValue:true});
+        }""")
+    for p in [side,main]:
+        refresh(p)
+        card(p,'rh').wait_for()
+        assert '待处理' in card(p,'rh').inner_text()
+        assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-zh'
+        assert not card(p,'quiet').count() and not card(p,'deliver').count()
+        watch(p)
+    host.evaluate("()=>{window.slow=true;find('rh').section='snoozed';for(let i=0;i<10;i++)invalidate()}")
+    card(main,'rh').wait_for(state='detached',timeout=10000)
+    card(side,'rh').wait_for(state='detached',timeout=12000)
+    host.evaluate("()=>{find('rh').section='inbox';for(let i=0;i<10;i++)invalidate()}")
+    for p in [main,side]:
+        card(p,'rh').wait_for(timeout=12000)
+        assert p.evaluate('spins')==0
+    for p in [main,side]:
+        host.evaluate('window.failRead=true')
+        p.locator('#flow-refresh-btn').click()
+        p.locator('#flow-refresh-btn.is-spinning').wait_for()
+        p.locator('#flow-refresh-btn.is-spinning').wait_for(state='detached')
+        host.evaluate('window.failRead=false')
+        p.evaluate("()=>{const b=document.querySelector('#flow-refresh-btn');b.click();b.click()}")
+        p.locator('#flow-refresh-btn.is-spinning').wait_for()
+        p.locator('#flow-refresh-btn.is-spinning').wait_for(state='detached')
+        card(p,'rh').wait_for()
+    host.evaluate('window.slow=false')
+    side.locator('#wf-scope button').first.click()
+    def menu():
+        side.locator('#flow-task-btn').click()
+        side.locator('.flow-pop-item[data-session-id=rh]').wait_for()
+    def item(sid):return side.locator('.flow-pop-item[data-session-id='+sid+']')
+    menu()
+    assert side.locator('.flow-pop-item').first.get_attribute('data-session-id')=='zh'
+    assert item('zh').locator('.partner').count()==1
+    for sid in ['rh','zh']:
+        assert '待处理' in item(sid).inner_text() and '协同中' not in item(sid).inner_text()
+    assert not item('quiet').count()
+    host.evaluate("find('deliver').phase='running'")
+    item('zh').get_by_text('协同中 · 1').wait_for(timeout=13000)
+    host.evaluate("find('deliver').phase='completed'")
+    item('zh').get_by_text('待处理').wait_for(timeout=13000)
+    side.locator('#flow-task-btn').click()
+    side.locator('#wf-scope button').last.click()
+    refresh(main)
+    hide(main,'rh')
+    card(side,'rh').wait_for(state='detached',timeout=9000)
+    assert host.evaluate('writes')==['rh']
+    assert not main.locator('[data-flow-action=open-wrapped]').count()
+    main.locator('[data-toggle-node-id=global-zh]').click()
+    hide(main,'deliver')
+    assert host.evaluate('writes')==['rh','deliver']
+    card(main,'zh').wait_for(state='detached')
+    assert not main.locator('[data-flow-action=open-wrapped]').count()
+    hide(main,'temp')
+    main.locator('[data-flow-action=open-wrapped]').wait_for()
+    host.evaluate("find('temp').status='archived'")
+    refresh(main)
+    assert not main.locator('[data-flow-action=open-wrapped]').count()
+    side.locator('#wf-scope button').first.click()
+    side.locator('#flow-task-btn').click()
+    side.wait_for_function("!document.querySelector('.flow-pop-item[data-session-id=zh]')")
+    assert not item('rh').count() and not item('zh').count()
+    assert host.evaluate("async()=>Object.keys((await bridge('flow_overview',{action:'canvas'})).structuredContent.dismissed).length")==0
+    assert not errors,errors
+    print('Chromium PASS inbox, partner, switcher, silent invalidations/polling, manual success/failure/overlap, zero residue')
     browser.close()

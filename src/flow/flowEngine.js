@@ -1,3 +1,4 @@
+import {menuRoots,excluded,listed} from './inbox.js';
 import { createCanvasState } from './canvasState.js';
 import { parseWorkerTitle } from './workerName.js';
 import { safeBase, toolInput, visibleText } from './feedText.js';
@@ -4879,7 +4880,7 @@ export function createFlowEngine(deps = {}) {
     const currentScope = parseScopedSessionId(currentSessionId);
 
     let devices = [{ deviceId: 'local', deviceName: '本机', local: true, available: true }];
-    const [dRes, sRes] = await Promise.all([
+    const [dRes, sRes, , overview] = await Promise.all([
       hostCall('cindy_helper', 'list_history_devices', {}).catch(() => ({ ok: false, data: null })),
       hostCall('cindy_helper', 'list_sessions', {
         device: 'all',
@@ -4889,7 +4890,9 @@ export function createFlowEngine(deps = {}) {
         limit: Math.max(limit, 40),
       }).catch(() => ({ ok: false, data: null })),
       ensureCompanionsWatch().catch(() => {}),
+      overviewHandler({action:'read',force:true}).catch(()=>null),
     ]);
+    const localView=overview?.payload?.nodes ? overview.payload : null;
 
     if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
       const local = dRes.data.devices.find(d => d.local && d.deviceId && d.deviceId !== 'local');
@@ -5071,43 +5074,60 @@ export function createFlowEngine(deps = {}) {
     }
 
 
-    // Layer 3: ONLY retain Tier-1 roots with active collaboration (or the current Tier-1 root itself)
-    const sessions = [];
-    for (const r of rootCandidates) {
-      const activeChildCount = activeChildrenByParent.get(r.scopedId)?.size || 0;
-      const cachedSnap = sessionCaches.get(r.scopedId)?.lastSnapshot || null;
-      const hasCachedActive = Boolean(cachedSnap && Array.isArray(cachedSnap.workers) && cachedSnap.workers.length > 0);
-      const hasCollab = Boolean(r.isOrcaLead || activeChildCount > 0 || hasCachedActive);
-      const isCurrentRoot = Boolean(effectiveCurrentRootId && (r.scopedId === effectiveCurrentRootId));
-
-      if (!hasCollab && !isCurrentRoot) continue;
-
-      sessions.push({
-        id: r.id,
-        title: r.title,
-        isOrcaLead: r.isOrcaLead,
-        activeChildCount,
-        hasCollab,
-        isLocal: r.isLocal,
-        deviceId: r.deviceId,
-        deviceName: r.deviceName,
-        workingDir: r.workingDir,
-        lastActivityMs: r.lastActivityMs,
-        sessionUrl: r.sessionUrl,
-      });
+    // Local rows come from the global inbox projection. Resolve remote and legacy runtimes separately.
+    const sessions=localView ? menuRoots(localView,currentScope.scopedId) : [];
+    const selected=sessions.find(r=>r.selected);
+    if (selected) effectiveCurrentRootId=selected.id;
+    const known=new Set(sessions.map(r=>r.id));
+    const fallback=rootCandidates.filter(r=>!localView || !r.isLocal);
+    const runtime=new Map();
+    const probes=new Set();
+    function descendants(root) {
+      const ids=new Set([root]);
+      for (const id of ids) for (const child of activeChildrenByParent.get(id)||[]) ids.add(child);
+      return ids;
     }
-
-    sessions.sort((a, b) =>
-      (Number(b.isOrcaLead || b.activeChildCount > 0) - Number(a.isOrcaLead || a.activeChildCount > 0))
-      || (Number(b.hasCollab) - Number(a.hasCollab))
-      || (b.lastActivityMs - a.lastActivityMs)
-    );
+    for (const r of fallback) for (const id of descendants(r.id)) probes.add(id);
+    await mapLimited([...probes],async id=>{
+      const meta=probeIndex.get(id);
+      if (!meta || excluded(meta)) return;
+      let row=meta;
+      if (!row.phase && !row.queuedCount) {
+        const result=await hostCall('cindy_helper','get_task_digest',{session_id:id}).catch(()=>null);
+        if (!result?.ok || result.data?.ok===false || excluded(result.data)) return;
+        row={...meta,...result.data};
+      }
+      const phase=mapPhaseString(row.phase);
+      if (['running','queued','waiting'].includes(phase) || row.phase==='waiting_interaction' ||
+          row.queuedCount>0 || row.queued_count>0 || row.pending_question) runtime.set(id,'active');
+      else if (listed(row) || phase==='error') runtime.set(id,'pending');
+    });
+    for (const r of rootCandidates) {
+      if (known.has(r.id)) continue;
+      const current=r.id===effectiveCurrentRootId;
+      if (localView && r.isLocal && !current) continue;
+      const ids=[...descendants(r.id)];
+      const activeChildCount=ids.filter(id=>id!==r.id && runtime.get(id)==='active').length;
+      const pendingCount=ids.filter(id=>runtime.get(id)==='pending').length;
+      if (!current && !activeChildCount && !pendingCount && !runtime.has(r.id)) continue;
+      sessions.push({...r,activeChildCount,pendingCount,hasCollab:activeChildCount>0,
+        phase:runtime.get(r.id)==='active'?'running':'idle',isPartner:isCompanionRoot(probeIndex.get(r.id))});
+    }
+    if (currentScope.scopedId && !effectiveCurrentRootId && !known.has(currentScope.scopedId)) {
+      const row=probeIndex.get(currentScope.scopedId);
+      if (row && !['deleted','archived'].includes(row.status)) {
+        effectiveCurrentRootId=currentScope.scopedId;
+        sessions.push({id:row.id,title:row.title || row.id,isLocal:!currentScope.isRemote,
+          isPartner:isCompanionRoot(row),workingDir:row.workingDir,activeChildCount:0});
+      }
+    }
+    sessions.sort((a,b)=>Number(!!b.isPartner)-Number(!!a.isPartner));
 
     return {
       ok: true,
       payload: {
         devices,
-        sessions: sessions.slice(0, 30),
+        sessions,
         activeRootSessionId: effectiveCurrentRootId,
         generatedAt: getNow(),
       },
@@ -5694,9 +5714,24 @@ export function createFlowEngine(deps = {}) {
   }
 
   const canvasState=createCanvasState(readKv,patchKv);
-  const handleFlowOverview=args=>args?.action==='canvas' ? canvasState(args) : overviewHandler(args);
+  async function handleFlowOverview(args) {
+    if (args?.action==='canvas') return canvasState({id:args.id,canvas:args.canvas});
+    const result=await overviewHandler(args);
+    const completed=result.payload?.mode ? [args.target] : result.payload?.done;
+    if (completed?.length) await canvasState({completed}).catch(()=>{});
+    return result;
+  }
   const overviewHandler = createOverview({
     overviewRounds, completionConflict,
+    reconcile: (nodes,at)=>canvasState({reconcile:{ids:new Set(nodes.map(n=>n.id)),at}}).catch(()=>{}),
+    inboxProtected(t) {
+      if (deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || t.isCanonicalCompanion ||
+          t.kind==='companion' || (t.companion && t.companion.role!=='clone') ||
+          (t.source && t.source!=='desktop') || t.remote || t.deviceId || t.orcaRemoteLead) return true;
+      const ids=extractCompanionIdsFromMeta({companion:t.companion,companionId:t.companionId,botId:t.ownerBotId});
+      return !!(t.companion && !ids.length) || ids.some(id=>!companionsState.verified || companionsState.denied ||
+        !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+    },
     orphanProtected(t) {
       const ids=extractCompanionIdsFromMeta({companion:t.companion,companionId:t.companionId,botId:t.botId});
       return deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() ||
@@ -5710,6 +5745,7 @@ export function createFlowEngine(deps = {}) {
     },
     async firstDispatch(id, force=false) {
       const first = await openingMessage(id,force);
+      if (first?.agentMeta?.origin?.kind==='orca') return dispatchSource(first);
       if (!isDispatchTurn(first) || !['session','ticket'].includes(first.agentMeta?.origin?.kind)) return '';
       return dispatchSource(first);
     },

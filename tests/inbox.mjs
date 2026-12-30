@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import {createFlowEngine} from '../src/flow/flowEngine.js';
+import {createDismissStore} from '../src/flow/dismissStore.js';
+
+function setup() {
+  const task=(id,extra={})=>({id,kind:'task',title:id,phase:'completed',section:'inbox',status:'active',
+    lastActivityAt:'2026-12-30T02:20:00Z',userSendAt:100,source:'desktop',...extra});
+  const rows=[
+    task('main',{title:'定制原生体验：rhTV-ai',attention:true,unread:true}),
+    task('zh',{kind:'companion',source:'bot',companion:{id:'bot',role:'canonical'},phase:'idle',section:null}),
+    task('owned',{ownerBotId:'bot'}),
+    task('closed',{parentSessionId:'main',section:null}),
+    task('ignore',{section:'snoozed',phase:'running'}),task('mute',{section:null}),
+    task('working',{phase:'running',section:'working'}),
+    task('fg',{section:null,phase:'idle',isCurrent:true}),
+  ];
+  const get=id=>rows.find(r=>r.id===id);
+  let kv={},writes=[];
+  const f={rows,get,writes,task};
+  const host={async call(_,tool,a) {
+    const id=a.session_id||a.session_ids?.[0], t=get(id);
+    const ok=data=>({structuredContent:{ok:true,...data}});
+    if(tool==='list_sessions')return ok({sessions:rows.map(({phase,section,ownerBotId,...r})=>r)});
+    if(tool==='list_history_devices')return ok({devices:[]});
+    if(tool==='list_tasks')return ok({tasks:rows.filter(r=>!r.orcaRole && r.status!=='archived' &&
+      (!a.origin_session_id||r.parentSessionId===a.origin_session_id))});
+    if(tool==='get_chat_history')return ok({messages:[]});
+    if(tool==='list_session_queue')return ok({session_id:id,active:false,queued_count:0,queue:[],phase:t.phase,...f.queue?.[id]});
+    if(tool==='get_task_digest'){
+      f.change?.();
+      return ok({session_id:id,phase:'finished',queued_count:0,pending_question:null,...f.digest?.[id]});
+    }
+    if(tool==='complete_sessions'){
+      writes.push(id);
+      if(f.refuse)return {isError:true};
+      t.section=f.handled?'handled':'archived';
+      if(!f.handled)t.status='archived';
+      return ok({count:1,changed:[{session_id:id,mode:f.handled?'handled':'archived'}]});
+    }
+    throw Error(tool);
+  }};
+  const engine=createFlowEngine({cindy:{host,companions:{list:async()=>({companions:[{id:'bot',name:'知微 📖',interactions:f.interactions||[]}]})}},
+    fetch:async(_,args)=>{if(args?.body)kv=JSON.parse(args.body);return Response.json(kv);}});
+  engine.updateForegroundSession('fg','');
+  f.run=async(action,opts={})=>(await engine.handleFlowOverview({action,force:true,...opts})).payload;
+  f.menu=async()=>(await engine.handleFlowSessions({sessionId:'fg'})).payload.sessions;
+  f.dismiss=id=>f.run('dismiss',{target:id,id:String(Date.parse(get(id).lastActivityAt))});
+  return f;
+}
+{
+  const f=setup();
+  const v=await f.run('read');
+  assert(v.nodes.some(n=>n.sessionId==='main' && n.phase==='done' && n.inbox));
+  assert(v.links.some(([a,b])=>a==='global-zh' && b==='global-owned'));
+  assert(!v.nodes.some(n=>['ignore','mute','closed'].includes(n.sessionId)));
+  const menu=await f.menu();
+  assert.equal(menu[0].title,'知微 📖');
+  for(const id of ['zh','main']){
+    const row=menu.find(r=>r.id===id);
+    assert.equal(row.activeChildCount,0);
+    assert.equal(row.pendingCount,1);
+  }
+  assert(menu.some(r=>r.id==='fg'));
+  assert(!menu.some(r=>r.id==='owned'));
+  for (const phase of ['running','waiting_interaction','queued']){
+    f.get('owned').phase=phase;
+    assert.equal((await f.menu())[0].activeChildCount,1);
+  }
+  f.get('owned').section='snoozed';
+  f.get('main').section='handled';
+  assert(!(await f.menu()).some(r=>['main','zh'].includes(r.id)));
+  assert(!(await f.run('read')).nodes.some(n=>['main','zh','owned'].includes(n.sessionId)));
+  f.get('owned').section='inbox';
+  f.get('owned').phase='completed';
+  f.get('owned').companion={id:'bot',role:'clone'};
+  delete f.get('owned').ownerBotId;
+  assert.equal((await f.menu())[0].pendingCount,1);
+  assert.equal((await f.dismiss('owned')).mode,'archived');
+}
+for (const id of ['main','owned']) {
+  const f=setup();
+  f.handled=id==='owned';
+  const view=await f.run('read');
+  const node=view.nodes.find(n=>n.sessionId===id);
+  const record=createDismissStore({storage:null}).dismissNode('x',node,123,null,true);
+  await f.run('canvas',{canvas:{dismissed:{[node.id]:record}}});
+  assert.equal((await f.dismiss(id)).mode,f.handled?'handled':'archived');
+  assert.deepEqual(f.writes,[id]);
+  assert.deepEqual((await f.run('canvas')).dismissed,{});
+  assert(!(await f.run('read')).nodes.some(n=>n.sessionId===id));
+}
+{
+  const f=setup();
+  const node=(await f.run('read')).nodes.find(n=>n.sessionId==='working');
+  const record=createDismissStore({storage:null}).dismissNode('x',node,123,null,true);
+  await f.run('canvas',{canvas:{dismissed:{[node.id]:record}}});
+  await f.run('read');
+  assert((await f.run('canvas')).dismissed[node.id]);
+  f.get('working').status='archived';
+  await f.run('read');
+  assert.deepEqual((await f.run('canvas')).dismissed,{});
+}
+for(const conflict of [{activity:{reviewStatus:'rejected'}},{state:{pendingQuestion:'?'}},
+  {activity:{status:'running'}},{pending_question:'?'},{waiting:true},{errored:true},
+  {reviewStatus:'passed',activity:{review_status:'needs_fix'}},{activity:{phase:'finished',status:'running'}},
+  {state:{activity:{status:'queued'}}},{state:{pending_interactions:[{}]}},{activity:{error:'failed'}},
+  {state:{queued_count:1}},{state:{question:'?'}},{activity:{phase:'blocked'}},{tool_in_flight:true}]){
+  for(const id of ['main','closed','leaf']){
+    const f=setup();
+    f.rows.push(f.task('leaf',{section:null,parentSessionId:'closed'}));
+    f.digest={[id]:conflict};
+    await f.run('read');
+    await f.dismiss('main');
+    assert.deepEqual(f.writes,[],JSON.stringify({id,conflict}));
+  }
+}
+for(const risk of ['current','live','queue','canonical','approval','snooze','owner','approvalUnknown']) {
+  const f=setup();
+  if(risk==='current')f.get('main').isCurrent=true;
+  if(risk==='live')f.get('closed').phase='running';
+  if(risk==='queue')f.queue={main:{queued_count:1}};
+  if(risk==='approval')f.interactions=[{ref:'q',kind:'permission'}];
+  if(risk==='snooze')f.change=()=>{f.get('main').section='snoozed';};
+  if(risk==='owner')f.change=()=>{f.get('owned').ownerBotId='other';};
+  if(risk==='approvalUnknown')f.get('owned').ownerBotId='missing';
+  await f.run('read');
+  await f.dismiss(risk==='canonical'?'zh':['approval','owner','approvalUnknown'].includes(risk)?'owned':'main');
+  assert.deepEqual(f.writes,[],risk);
+}
+console.log('Inbox, partner grouping, switcher, receipts, cleanup and 53 safety cases PASS');

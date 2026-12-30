@@ -141,11 +141,12 @@ def run(browser, theme):
           listeners.forEach(fn=>fn({type:'companions-changed'}));
         }''')
         p.locator('#flow-refresh-btn').click()
-        group=p.locator('[data-node-id=companion-group-comp-1]')
+        group=card('only')
         group.wait_for()
         assert p.locator('#waiting').inner_text()=='待拍板 1'
         assert p.locator('.wf-approve-seal').count()==1
-        assert not card('only').locator('.wf-approve-seal').count()
+        assert group.locator('.wf-approve-seal').count()==1
+        assert not p.locator('[data-node-id=companion-group-comp-1]').count()
         group.locator('.wf-approve-seal').click()
         p.locator('.wf-approval-opt').first.wait_for()
         close()

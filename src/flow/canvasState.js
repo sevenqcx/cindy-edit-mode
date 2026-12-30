@@ -33,11 +33,25 @@ async function unpack(data) {
 }
 export function createCanvasState(readKv,patchKv) {
   let value, chain=Promise.resolve();
-  async function run({id,canvas}) {
+  async function run({id,canvas,reconcile,completed}) {
     value ??= await unpack((await readKv(true))[field]);
     const next={...value,dismissed:{...value.dismissed}};
     let dirty=false;
-    if (canvas?.migrate) {
+    if (reconcile || completed) {
+      // Only the resident can supply a complete host snapshot or a receipt.
+      // A partial read must never erase another window's temporary hides.
+      for (const [key,r] of Object.entries(next.dismissed)) {
+        if (completed?.includes(r.card.sessionId) || (reconcile && r.dismissedAt<=reconcile.at &&
+            (r.card.archived || !reconcile.ids.has(key)))) {
+          delete next.dismissed[key];
+          dirty=true;
+        }
+      }
+      if (completed?.length) {
+        next.receipt=(value.receipt || 0)+1;
+        dirty=true;
+      }
+    } else if (canvas?.migrate) {
       const source=canvas.migrate;
       if (['sidebar','main'].includes(source) && !value.migrated.includes(source)) {
         next.migrated=[...value.migrated,source];
@@ -49,7 +63,7 @@ export function createCanvasState(readKv,patchKv) {
       // Merge individual edits, never replace a second window's entire map.
       if (Array.isArray(canvas.order)) { next.order=orderOf(canvas.order); dirty=true; }
       for (const [key,r] of Object.entries(clean(canvas.dismissed))) {
-        if (canvas.observed && value.dismissed[key]?.dismissedAt!==canvas.observed[key]) continue;
+        if (canvas.observed && (!value.dismissed[key] || value.dismissed[key].dismissedAt!==canvas.observed[key])) continue;
         // Observation is not an explicit dismissal. Never undo a restore
         // acknowledged while the other window was processing this snapshot.
         const prior=value.dismissed[key];

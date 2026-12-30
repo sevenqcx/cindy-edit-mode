@@ -731,11 +731,11 @@ import {
                 deviceName: '本机',
                 local: true,
                 sessions: [
-                  { id: orca1Sid, title: '工作台协同流改造', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-29T11:58:00Z', lastActivityAt: '2026-12-29T12:00:00Z' },
-                  { id: orca2Sid, title: '预告片精剪协同团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-29T11:30:00Z', lastActivityAt: '2026-12-29T11:50:00Z' },
+                  { id: orca1Sid, phase:'running', title: '工作台协同流改造', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-29T11:58:00Z', lastActivityAt: '2026-12-29T12:00:00Z' },
+                  { id: orca2Sid, phase:'running', title: '预告片精剪协同团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-29T11:30:00Z', lastActivityAt: '2026-12-29T11:50:00Z' },
                   // 2 active secondary dispatched tickets (NO userSendAt!)
-                  { id: child1Sid, title: '补全资料条目与外部链接', status: 'active', lastActivityAt: '2026-12-29T11:59:00Z' },
-                  { id: child2Sid, title: '将4个参考条目链接回写文档', status: 'active', lastActivityAt: '2026-12-29T11:59:30Z' },
+                  { id: child1Sid, phase:'running', title: '补全资料条目与外部链接', status: 'active', lastActivityAt: '2026-12-29T11:59:00Z' },
+                  { id: child2Sid, phase:'running', title: '将4个参考条目链接回写文档', status: 'active', lastActivityAt: '2026-12-29T11:59:30Z' },
                   // Canonical companion (root of child1 & child2!)
                   { id: zhiweiSid, title: '文稿伙伴', source: 'bot', companion: { role: 'canonical', id: 'partner-doc' }, status: 'active', userSendAt: '2026-12-29T11:55:00Z', lastActivityAt: '2026-12-29T11:59:40Z' },
                   // Non-collab ordinary chat & non-collab companion
@@ -1284,7 +1284,7 @@ import {
 // 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.15.1');
+  assert.equal(manifest.version, '3.16.0');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.mcpApps.host.views[0].title, '协同编辑台');
   assert.equal(manifest.mcpApps.host.contributions[0].title, '协同编辑台');
@@ -1441,8 +1441,8 @@ import {
   assert.equal(buildSessionUrl('../abc'),'');
   assert.deepEqual(extractDocPathsFromText('"%2e%2e/secret.md"'),[]);
   const engine = createFlowEngine({cindy:{host:{async call(_,tool){
-    return {structuredContent:tool === 'list_sessions' ? {groups:[{local:true,sessions:[{id:'abc',orcaRole:'lead'}]},
-      {deviceId:'studio-2',local:false,sessions:[{id:'abc',orcaRole:'lead'}]}]} : {}};
+    return {structuredContent:tool === 'list_sessions' ? {groups:[{local:true,sessions:[{id:'abc',orcaRole:'lead',phase:'running'}]},
+      {deviceId:'studio-2',local:false,sessions:[{id:'abc',orcaRole:'lead',phase:'running'}]}]} : {}};
   }}}});
   const roots = (await engine.handleFlowSessions({sessionId:'studio-2::abc'})).payload;
   assert.equal(roots.activeRootSessionId,'studio-2::abc');
@@ -3195,7 +3195,7 @@ import {
     { id: l3Worker1Sid, title: 'Worker · 路1构建 · build', orcaRole: 'worker', status: 'active', phase: 'running', lastActivityAt: '2026-12-30T14:29:50Z' },
     { id: l3Worker2Sid, title: 'Worker · 路2验收 · qa', orcaRole: 'worker', status: 'active', phase: 'waiting-permission', lastActivityAt: '2026-12-30T14:29:40Z' },
     // Genuine human-initiated top-level Orca Lead (has userSendAt, no upstream) -> MUST remain a top-level root and NOT attach under L1!
-    { id: humanRootOrcaSid, title: '独立真人发起团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:10:00Z', lastActivityAt: '2026-12-30T14:15:00Z' },
+    { id: humanRootOrcaSid, phase:'running', title: '独立真人发起团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:10:00Z', lastActivityAt: '2026-12-30T14:15:00Z' },
   ];
 
   const engine = createFlowEngine({
@@ -3297,7 +3297,7 @@ import {
     { id: l2ChimedSid, title: '二级协同（大七插话过）', orcaRole: 'lead', status: 'active', phase: 'done', userSendAt: '2026-12-30T14:40:00Z', lastActivityAt: '2026-12-30T14:45:00Z' },
     { id: l3MemberSid, title: 'Worker · 核查员 · check', orcaRole: 'worker', status: 'active', phase: 'running', lastActivityAt: '2026-12-30T14:59:00Z' },
     // Genuine human-initiated top-level Orca Lead (userSendAt non-empty, plain human opening message)
-    { id: humanLeadSid, title: '真人直开顶级团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:30:00Z', lastActivityAt: '2026-12-30T14:50:00Z' },
+    { id: humanLeadSid, phase:'running', title: '真人直开顶级团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:30:00Z', lastActivityAt: '2026-12-30T14:50:00Z' },
   ];
 
   const engine = createFlowEngine({
@@ -3742,7 +3742,7 @@ import {
   assert.equal(snap.workers.some((w) => w.sessionId === recentDoneNoReceiptSid), true, 'Recent (<24h) done ticket stays visible on main canvas');
 }
 
-console.log('ALL V3.15.1 WORKFLOW TESTS PASSED (43/43)');
+console.log('ALL V3.16.0 WORKFLOW TESTS PASSED (43/43)');
 
 await import('../tests/companion-follow.mjs');
 
