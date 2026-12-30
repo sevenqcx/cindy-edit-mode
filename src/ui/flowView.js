@@ -922,7 +922,12 @@ export function createFlowViewController({
   function getPendingInteractionsFor(node, extraSource = null) {
     const fromExtra = Array.isArray(extraSource?.pendingInteractions) ? extraSource.pendingInteractions : [];
     const fromNode = Array.isArray(node?.pendingInteractions) ? node.pendingInteractions : [];
-    const merged = fromExtra.length > 0 ? fromExtra : fromNode;
+    // A worker-detail lookup can include the entire companion's approval inbox.
+    // It must not override explicit grouping or reattach shared refs to a chat.
+    const grouped = state.overview?.nodes.filter(n=>n.approvalGroup) || [];
+    if (node?.approvalGroup) return fromNode;
+    const merged = (fromExtra.length > 0 && !state.global ? fromExtra : fromNode)
+      .filter(x=>!grouped.some(g=>g.pendingInteractions.some(y=>x?.companionId===y.companionId && x.ref===y.ref)));
     return merged.filter((it) => it && it.companionId && it.ref);
   }
 
@@ -1263,13 +1268,15 @@ export function createFlowViewController({
     const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly));
     const visualState = hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
-    const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
+    const summary = node.approvalGroup
+      ? overview.t('多个对话共用此伙伴，按伙伴汇总待拍板事项。','Requests across this companion’s chats.')
+      : node.cardSummary || node.humanSummary || node.shortStatus || '';
     const isRunning = visualState === 'running';
     const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
     const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
-    const kindTag = kindBadgeLabel(node.kind, txt);
+    const kindTag = node.approvalGroup ? overview.t('伙伴待拍板','Companion requests') : kindBadgeLabel(node.kind, txt);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
     const unlocked = !state.global && !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;

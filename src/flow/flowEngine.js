@@ -949,6 +949,7 @@ export function createFlowEngine(deps = {}) {
   const liveTaskState = new BoundedMap(512);
   const liveWorkerTrail = new BoundedMap(512);
   let indexGeneration = 0;
+  let overviewGeneration = 0;
   let sessionIndexCache = {
     map: new Map(),
     fetchedAt: 0,
@@ -1307,6 +1308,7 @@ export function createFlowEngine(deps = {}) {
   }
 
   function handleCompanionsChanged(msg) {
+    overviewGeneration++;
     if (!msg || msg.type !== 'companions-changed' || !hasCompanionsApi() || companionsState.denied) return;
     if (companionsState.subscriptionId && msg.subscriptionId && msg.subscriptionId !== companionsState.subscriptionId) {
       return;
@@ -3099,6 +3101,7 @@ export function createFlowEngine(deps = {}) {
   }
 
   function handleHostEvent(msg) {
+    overviewGeneration++;
     if (!msg) return;
     if (msg.dropped && msg.dropped > 0) {
       openingBySession.clear();
@@ -5538,10 +5541,14 @@ export function createFlowEngine(deps = {}) {
     write: (tool,args) => getCindy().host.call('cindy_helper',tool,args),
     phase: mapPhaseString, limited: mapLimited, now: getNow,
     foreground: () => foregroundSession.sessionId,
+    generation: () => [overviewGeneration, foregroundSession.seq, deps.visibleRevision?.()].join('/'),
     protectedRoot: t => deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
     refresh: strict => refreshCompanions(strict),
     pending(t) {
-      const comp = findCompanionMatch(extractCompanionIdsFromMeta(t));
+      // A creator bot may own many unrelated tasks. Only use explicit membership.
+      const comp = findCompanionMatch(extractCompanionIdsFromMeta({
+        companion:t.companion, companionId:t.companionId, botId:t.botId
+      }));
       return comp ? formatPendingInteractionsForCompanion(comp) : [];
     },
   });

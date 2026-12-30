@@ -23,6 +23,7 @@ host=r"""()=>{
   ].map(([id,title,phase,action])=>({id,title,phase,action,kind:'task',source:'desktop',
     status:'active',lastActivityAt:'2026-12-30T03:00:00Z',queuedCount:0}));
   const byId=id=>meta.find(t=>t.id===id);
+  window.meta=meta;
   Object.assign(byId('approve'),{waiting:true,companion:{id:'comp-1',role:'canonical'}});
   Object.assign(byId('qa'),{orcaRole:'worker',parentSessionId:'job'});
   window.finish=()=>{
@@ -41,9 +42,15 @@ host=r"""()=>{
     companions:{async list(){return {companions:[{id:'comp-1',name:'开场画面',interactions:[{ref:'ref-q1',kind:'question',title:'选定片头版本'}]}]}}},
     host:{async call(_,name,a){
       const id=a.session_id || a.session_ids?.[0];
-      if(name==='list_tasks') return reply({tasks:a.origin_session_id?meta.filter(t=>before[t.id]===a.origin_session_id):meta});
-      if(name==='list_sessions') return reply({sessions:meta});
-      if(name==='get_task_digest')return reply({session_id:id,phase:byId(id).phase,queued_count:0});
+      if(name==='list_tasks') return reply({tasks:meta.filter(t=>t.orcaRole!=='worker' &&
+        (!a.origin_session_id || before[t.id]===a.origin_session_id))});
+      if(name==='list_sessions')return reply({
+        sessions:meta.filter(t=>(t.orcaRole==='worker')===!!a.cursor).map(({phase,...t})=>t),
+        ...(!a.cursor?{nextCursor:'workers',hasMore:true}:{})});
+      if(name==='get_task_digest'){
+        window.onDigest?.(id);
+        return reply({session_id:id,phase:byId(id).phase==='completed'?'finished':byId(id).phase,queued_count:0});
+      }
       if(name==='complete_sessions'){
         writes.push([name,id]);
         return reply({ok:true,count:1,changed:[{session_id:id,mode:'handled'}]});
@@ -146,9 +153,49 @@ def run(browser,width,theme):
     confirm.wait_for()
     assert f.evaluate('writes.length===2')
     assert '非遗口述史' in f.locator('.wf-merge .flow-drawer-desc').last.inner_text()
+    if width==1040:
+        for change in ['worker','split']:
+            f.evaluate('''change=>{
+              let visits=0;
+              window.onDigest=id=>{
+                if(id==='third' && ++visits===2){
+                  if(change==='worker') meta.push({id:'race',parentSessionId:'second',orcaRole:'worker',phase:'running'});
+                  else listeners.forEach(fn=>fn({type:'ui-consumers',consumers:['main','second','other'].map(sessionId=>({id:'titlebar-editor',sessionId}))}));
+                }
+              };
+            }''',change)
+            confirm.click()
+            f.wait_for_function("document.querySelector('#toast').textContent.includes('0/2')")
+            assert f.evaluate('writes.length===2')
+            f.evaluate('''()=>{
+              window.onDigest=null;
+              if(meta.at(-1).id==='race')meta.pop();
+              listeners.forEach(fn=>fn({type:'ui-consumers',consumers:[{id:'titlebar-editor',sessionId:'main'}]}));
+              document.querySelector('#toast').textContent='';
+            }''')
+            f.locator('#flow-refresh-btn').click()
+            f.locator('[data-flow-action=merge-preview]').click()
+            confirm.wait_for()
     confirm.click()
     f.wait_for_function('writes.length===4')
     assert f.evaluate("writes.slice(-2).map(x=>x[1])")==['second','third']
+    if width==1040:
+        f.evaluate('''()=>{
+          Object.assign(meta[0],{companion:{id:'comp-1',role:'clone'},waiting:true});
+          cindy.companions.list=async()=>({companions:[{id:'comp-1',name:'开场画面',interactions:[
+            {ref:'ref-q1',kind:'question'},{ref:'ref-q2',kind:'question'}]}]});
+          listeners.forEach(fn=>fn({type:'companions-changed'}));
+        }''')
+        f.locator('#wf-scope button').last.click()
+        f.locator('#flow-refresh-btn').click()
+        group=f.locator('[data-node-id=companion-group-comp-1]')
+        group.wait_for()
+        assert '伙伴待拍板' in group.inner_text()
+        group.locator('.wf-approve-seal').click()
+        f.locator('.wf-approval-opt').first.wait_for()
+        assert f.locator('[data-flow-action=interaction-switch]').count()==2
+        f.locator('[data-node-id=global-main] .wf-approve-seal').click()
+        assert f.locator('.wf-approval-opt').count()==0
     assert not errors,errors
     print('PASS',width,theme,browser.version)
     page.close()

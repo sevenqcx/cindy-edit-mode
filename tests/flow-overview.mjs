@@ -18,7 +18,7 @@ function setup(){
   Object.assign(get('approval'),{kind:'companion',companion:{id:'co',role:'canonical'}});
   const f={get,tasks,writes:[],messages:[message('a')],reads:0,
     queue:['b','c'].map((source_label,position)=>({source:'session',source_label,consuming:false,position,queued_message_id:'q'+position}))};
-  const engine=createFlowEngine({cindy:{
+  const engine=createFlowEngine({isVisible:id=>id===f.visible,cindy:{
     companions:{list:async()=>({companions:[{id:'co',name:'Review',interactions:[{ref:'approval-1',kind:'question'}]}]})},
     host:{async call(_,name,args){
       const id=args.session_id || args.session_ids?.[0];
@@ -27,15 +27,21 @@ function setup(){
         f.reads++;
         const rows=args.origin_session_id ? tasks.filter(t=>t.parentSessionId===args.origin_session_id):tasks;
         if (f.broken) return res({tasks:[],hasMore:true});
-        return res({tasks:rows});
+        return res({tasks:rows.filter(t=>t.orcaRole!=='worker')});
       }
-      if(name==='list_sessions')return res({sessions:tasks});
+      if(name==='list_sessions'){
+        const sessions=tasks.filter(t=>!!args.cursor===(t.orcaRole==='worker')).map(({phase,...t})=>t);
+        return res({sessions,...(args.cursor?{}:{hasMore:true,nextCursor:'workers'})});
+      }
       if(name==='list_session_queue'){
         const queue=id==='job'?f.queue:[];
         return res({session_id:id,queued_count:queue.length,phase:get(id).phase,queue});
       }
       if(name==='get_chat_history')return res({messages:id==='job'?f.messages:id==='approval'?[message('other')]:[]});
-      if(name==='get_task_digest')return res({session_id:id,phase:get(id).phase,queued_count:0,...f.digest?.[id]});
+      if(name==='get_task_digest'){
+        f.onDigest?.(id,engine);
+        return res({session_id:id,phase:get(id).phase==='completed'?'finished':get(id).phase,queued_count:0,...f.digest?.[id]});
+      }
       f.writes.push([name,args]);
       if(f.denied)return {isError:true};
       if(name==='complete_sessions')return res({ok:true,count:1,changed:[{session_id:id,mode:'handled'}]});
@@ -116,5 +122,33 @@ for(const change of [
   f.tasks.push({id:'other-child',parentSessionId:'b',kind:'task',phase:'running'});
   const {choices}=await f.run('preview');
   assert.deepEqual(choices.map(x=>x.id),['c']);
+}
+// The second page contains only Workers, with no phase in list_sessions.
+for (const inject of [
+  f=>{f.visible='b'},
+  f=>{f.digest={b:{pinned:true}}},
+  f=>{f.tasks.push({id:'new-worker',parentSessionId:'b',kind:'task',orcaRole:'worker',phase:'running'})},
+  f=>{f.tasks.push({id:'new-job',parentSessionId:'b',kind:'task',phase:'running'})},
+  (f,e)=>e.handleHostEvent({name:'did-message-created',data:{sessionId:'b'}}),
+  f=>{f.get('b').lastActivityAt='changed'}
+]) {
+  const f=setup();
+  await f.finish();
+  const {choices}=await f.run('preview');
+  let visits=0;
+  f.onDigest=(id,engine)=>{if(id==='c' && ++visits===2) inject(f,engine);};
+  await f.run('complete',{choices});
+  assert.equal(visits,2);
+  assert.deepEqual(f.writes,[]);
+}
+{
+  const f=setup();
+  f.get('a').companion={id:'co',role:'clone'};
+  f.get('a').waiting=f.get('approval').waiting=true;
+  const v=await f.run('read');
+  const grouped=v.nodes.filter(n=>n.pendingInteractions.length);
+  assert.equal(grouped.length,1);
+  assert.equal(grouped[0].approvalGroup,true);
+  assert.equal(grouped[0].sessionId,'');
 }
 console.log('Overview PASS: DAG, active-only, shared queue, approvals, protected inputs, races and completion');

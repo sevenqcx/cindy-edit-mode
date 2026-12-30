@@ -65,7 +65,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ read, write, phase, pending, refresh, limited, foreground, protectedRoot, now }) {
+export function createOverview({ read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -82,47 +82,46 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
       if (!Array.isArray(page[field])) throw Error('Missing index');
       rows.push(...page[field]);
       cursor = page.nextCursor;
-
-      if ((page.hasMore && !cursor) || (cursor && cursors.has(cursor)) ||
+      if (cursors.size>=50 || (page.hasMore && !cursor) || (cursor && cursors.has(cursor)) ||
           (!cursor && page.totalMatching > rows.length)) throw Error('Incomplete index');
       cursors.add(cursor);
     } while (cursor);
     return rows;
   }
+  const sessionQuery={limit:200,time_field:'activity',order:'desc',include_deleted:false};
   async function collect(strict = false) {
     await refresh(strict);
     const tasks = await list('list_tasks','tasks',{view:'all',limit:100});
     const index = new Map(tasks.filter(t => local(t.id) && available(t) && ['task','companion'].includes(t.kind)).map(t => [t.id,t]));
     // list_tasks provides live state. Session metadata supplies queued-only tasks and Orca lineage.
-    let cursor, partial = false;
-    const missing = new Set(index.keys()), seenCursors = new Set();
-    do {
-      const page = await must('list_sessions',{limit:200,time_field:'activity',order:'desc',include_deleted:false,...(cursor ? {cursor} : {})});
-      if (!Array.isArray(page.sessions)) throw Error('Missing sessions');
-      for (const s of page.sessions) {
-        if (!local(s.id)) continue;
-        missing.delete(s.id);
-        if (!available(s)) { index.delete(s.id); continue; }
-        if (strict || index.has(s.id) || s.queuedCount || s.orcaRole === 'worker') {
-          index.set(s.id,{...s,...index.get(s.id),verified:true});
-        }
+    let partial = false;
+    // list_tasks omits Orca workers; even the last session page may have a live child.
+    const missing = new Set(index.keys());
+    for (const s of await list('list_sessions','sessions',sessionQuery)) {
+      if (!local(s.id)) continue;
+      missing.delete(s.id);
+      if (!available(s)) { index.delete(s.id); continue; }
+      if (strict || index.has(s.id) || s.queuedCount || s.orcaRole === 'worker' || s.companion) {
+        index.set(s.id,{...s,...index.get(s.id),verified:true,sessionStamp:s.lastActivityAt});
       }
-      if (!page.hasMore || (!strict && ![...missing].some(id=>{
-        const t=index.get(id);
-        return t.waiting || t.errored || live(phase(t.phase)) || t.queuedCount;
-      }))) break;
-      if (!page.nextCursor || seenCursors.has(page.nextCursor) || seenCursors.size>=50) throw Error('Incomplete sessions');
-      cursor = page.nextCursor;
-      seenCursors.add(cursor);
-    } while (cursor);
+    }
     if (strict && missing.size) throw Error('Incomplete sessions');
-    const nodes = new Map(), edges = [], merges = [], claims = new Set();
+    partial = missing.size>0;
+    const nodes = new Map(), edges = [], merges = [];
+    // Companion refs are scoped to the companion, not necessarily the canonical chat.
+    const owners = new Map(), shared = new Map();
+    for (const t of index.values()) {
+      for (const x of pending(t)) {
+        if (!owners.has(x.companionId)) owners.set(x.companionId,new Set());
+        owners.get(x.companionId).add(t.id);
+      }
+    }
     for (const t of index.values()) {
       const interactions = pending(t).filter(x => {
-        const id = JSON.stringify([x.companionId,x.ref]);
-        if (claims.has(id)) return false;
-        claims.add(id);
-        return true;
+        if (owners.get(x.companionId).size===1) return true;
+        if (!shared.has(x.companionId)) shared.set(x.companionId,new Map());
+        shared.get(x.companionId).set(x.ref,x);
+        return false;
       });
       const p = interactions.length || t.waiting || t.phase==='waiting_interaction' ? 'waiting' : t.errored ? 'error' : phase(t.phase);
       const state = !live(p) && t.queuedCount ? 'queued' : p;
@@ -140,7 +139,13 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
         const rows = queueRows(q,index);
         if (!rows) throw Error();
         const n = nodes.get(t.id);
-        if (!t.phase && !n.pendingInteractions.length) n.phase = phase(q.phase) || n.phase;
+        if (!t.phase && !n.pendingInteractions.length) {
+          n.phase = phase(q.phase) || n.phase;
+          if (t.orcaRole==='worker') {
+            if (q.active && !live(n.phase)) n.phase='running';
+            t.workerPhase = n.phase || (q.active===false ? 'idle' : '');
+          }
+        }
         if (!live(n.phase) && !rows.length) return null;
         active.add(t.id);
         const history = await must('get_chat_history',{session_ids:[t.id],roles:['user'],order:'desc',limit:1,
@@ -191,12 +196,19 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
       if (rows.length>=2 || (strict && sent.size>=2)) merges.push({target,rows,done:true});
     }
     const visible = [...active].map(id=>nodes.get(id));
+    for (const refs of shared.values()) {
+      const items=[...refs.values()];
+      visible.push({id:'companion-group-'+encodeURIComponent(items[0].companionId), sessionId:'',
+        role:items[0].companionName || 'Companion', kind:'session', phase:'waiting',
+        approvalGroup:true, pendingInteractions:items});
+    }
     const children = new Set(edges.map(([,child])=>child));
     for (const n of visible) if (!children.has(n.id) && n.kind==='ticket') n.kind='session';
     return {index,active,view:{nodes:visible,merges,partial,...overviewLayout(visible,edges)}};
   }
 
-  async function safePlan(target) {
+  async function safePlan(target, lastId = '') {
+    const epoch=generation();
     if (!local(foreground())) throw Error('Missing foreground');
     const {index,view,active} = await collect(true);
     const merge = view.merges.find(m => m.target === target && m.done);
@@ -209,6 +221,13 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
       const t = index.get(id);
       if (!t || active.has(id) || t.errored || t.waiting || pending(t).length) return false;
       const d = await must('get_task_digest',{session_id:id});
+      // Worker metadata has no phase. Require both a quiet live queue and a
+      // fresh, explicitly finished digest. Idle alone never proves completion.
+      if (t.orcaRole==='worker' && !t.phase) {
+        if (!['idle','done'].includes(t.workerPhase) || phase(d.phase)!=='done') return false;
+        t.phase='done';
+      }
+      if (d.pinned || d.isCurrent || d.is_current) return false;
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
           pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
@@ -234,12 +253,31 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
     };
     if (!await safe(target)) throw Error();
     const choices = [];
-    for (const {source:id,title} of merge.rows) {
+    const ordered=merge.rows.slice().sort((a,b)=>Number(a.source===lastId)-Number(b.source===lastId));
+    for (const {source:id,title} of ordered) {
       const t = index.get(id);
       if (!t.lastActivityAt || !t.title || id===foreground() || t.isCurrent || t.pinned || t.parentSessionId || t.orcaRole==='worker' ||
           protectedRoot(t) || t.source !== 'desktop' || !await safe(id)) continue;
       choices.push({id,title,stamp:t.lastActivityAt});
     }
+    if (lastId) {
+      // Repeat lineage discovery after asynchronous sibling checks. This also
+      // catches workers added without a task event or visible inbox entry.
+      const finalRows=await list('list_sessions','sessions',sessionQuery);
+      const finalIndex=new Map(finalRows.filter(available).map(s=>[s.id,s]));
+      for (const id of checked) {
+        const s=finalIndex.get(id);
+        if (!s || s.pinned || s.queuedCount || s.lastActivityAt!==index.get(id).sessionStamp ||
+            s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
+      }
+      for (const s of finalIndex.values()) {
+        if (checked.has(s.parentSessionId) && !checked.has(s.id)) throw Error('New child');
+      }
+      const children=await list('list_tasks','tasks',{view:'all',origin_session_id:lastId,limit:100});
+      if (children.some(c=>available(c) && (!checked.has(c.id) || phase(c.phase)!=='done' ||
+          c.waiting || c.errored || c.queuedCount))) throw Error('Children changed');
+    }
+    if (generation()!==epoch) throw Error('Session state changed');
     return {target,choices,stamp:index.get(target).lastActivityAt};
   }
 
@@ -273,9 +311,11 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
         const done = [];
         for (const item of plan.choices) {
           try {
-            const latest=await safePlan(target);
+            const epoch=generation();
+            const latest=await safePlan(target,item.id);
             if (!latest.choices.some(x=>JSON.stringify(x)===JSON.stringify(item)) ||
-              latest.stamp!==plan.stamp || foreground()===item.id) break;
+              latest.stamp!==plan.stamp || generation()!==epoch || protectedRoot(item) ||
+              foreground()===item.id || now()-old.at>60000) break;
             const raw = await write('complete_sessions',{session_ids:[item.id]});
             if (!completionReceipt(raw,item.id).mode) break;
             done.push(item.id);

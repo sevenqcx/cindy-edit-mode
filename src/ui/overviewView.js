@@ -22,6 +22,7 @@ export function createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,
     return row.done ? t('已完成','Done') : row.rank ? t('排队 #','Queue #')+row.rank : t('进行中','Running');
   }
   function badge(sid) {
+    if (!sid) return '';
     const m = mergeFor(sid);
     if (m) {
       const count = new Set(m.rows.map(r=>r.source).filter(Boolean)).size;
@@ -135,7 +136,7 @@ export function createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,
     });
     if (reveal && state.overview) {
       reveal=false;
-      const first=approvals[0];
+      const first=approvals.find(n=>n.pendingInteractions?.length) || approvals[0];
       if (first) requestAnimationFrame(()=>{
         if (state.global) stageEl.querySelector('[data-node-id="'+first.id+'"]')?.scrollIntoView({block:'nearest',inline:'center'});
       });

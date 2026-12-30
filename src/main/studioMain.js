@@ -1,7 +1,8 @@
 // Sidecar Studio - sandboxed main.js bridge between MCP Apps UI, Node worker, and Cindy host tools.
 import { createFlowEngine } from '../flow/flowEngine.js';
 
-const flowEngine = createFlowEngine({ foregroundSeqBase: Date.now(), isVisible: id => activeConsumerSessions.has(id) });
+const flowEngine = createFlowEngine({ foregroundSeqBase: Date.now(), isVisible: id => activeConsumerSessions.has(id),
+  visibleRevision: () => titlebarConsumerRevision });
 
 function replyOk(callId, structuredContent, textSummary = 'OK', extra = {}) {
   return cindy.send({
