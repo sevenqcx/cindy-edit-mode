@@ -867,6 +867,35 @@ with sync_playwright() as pw:
         assert not unsafe.count()
     assert b.evaluate('syncCalls')==before==7
     print('3.12 inbox PASS: local archive, scoped handled, double click, drawer, prune/restore, failures and unsafe branches')
+    # Three compacted launches from two hours ago alongside a real running ticket.
+    b.evaluate("""async ()=>{
+      const old=Date.now()-7200000;
+      const history=[], sessions=[{id:'history-root'}];
+      for(const id of ['archived','finished','missing','live']){
+        const title='测试工单-'+id;
+        const createdAt=new Date(id==='live'?Date.now()-3000:old).toISOString();
+        if(id!=='missing') sessions.push({id,title,createdAt,model:'gpt-5.4',status:id==='archived'?'archived':'active'});
+        history.push({id:'u'+id,role:'tool_use',toolUseId:'tool-'+id,createdAt,
+          content:{name:'send_to_session',input:{title,message:'核对'}}},
+          {id:'r'+id,role:'tool_result',toolUseId:'tool-'+id,createdAt,
+          content:id==='live'?{target_session_id:id}:{type:'tool_result_compacted',version:1,diagnostics:{ok:true}}});
+      }
+      cindy.host.call=async(_,tool,a)=>{
+        if(tool==='list_sessions') return {structuredContent:{sessions}};
+        if(tool==='get_chat_history') return {structuredContent:{messages:a.session_ids[0]==='history-root'&&a.order==='desc'?[...history].reverse():[]}};
+        if(tool==='get_task_digest') return {structuredContent:{phase:a.session_id==='live'?'running':'finished',session_id:a.session_id}};
+        throw Error(tool);
+      };
+      window.rootId='history-root';
+      await reloadTree();
+    }""")
+    assert b.locator('.wf-card .wf-elapsed-live').count()==1
+    assert b.locator('[data-node-id="live"] .wf-elapsed-live').is_visible()
+    assert b.locator('[data-node-id="finished"] .wf-model-chip').is_visible()
+    assert not b.locator('[data-node-id^="tool-"]').count()
+    b.locator(wrapped).click()
+    assert b.locator('[data-wrapped-id="archived"] .wf-archived-chip').is_visible()
+    print('3.12 compacted history PASS: only live job counts time, finished model visible, archived in drawer')
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()

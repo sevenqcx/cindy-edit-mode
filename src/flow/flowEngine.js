@@ -364,6 +364,10 @@ function parseToolResultPayload(content) {
   return null;
 }
 
+function isCompactedToolResult(resMsg, payload) {
+  return resMsg?.content?.type === 'tool_result_compacted' || payload?.type === 'tool_result_compacted';
+}
+
 function extractWorkerRecordFields(rec) {
   if (!rec || typeof rec !== 'object') return null;
   const rawSid = rec.session_id || rec.sessionId || rec.target_session_id || rec.worker_session_id || '';
@@ -1515,6 +1519,7 @@ export function createFlowEngine(deps = {}) {
                 id: scopeSessionId(devId, rawId),
                 queuedCount: Number(s.queuedCount || s.queued_count || 0),
                 rawId,
+                createdAt: s.createdAt || s.created_at || null,
                 rawTitle: s.title || '',
                 title: liveCompName || s.title || '',
                 status,
@@ -1845,6 +1850,7 @@ export function createFlowEngine(deps = {}) {
           id: item.id,
           rawId: item.rawId,
           title: item.title || '',
+          createdAt: item.createdAt,
           kind: isOrcaWorker ? 'worker' : 'ticket',
           model: item.model || '',
           phase: item.phase || '',
@@ -1879,6 +1885,7 @@ export function createFlowEngine(deps = {}) {
     const leadLive = !scopeInfo.isRemote ? (liveTaskState.get(scopeInfo.rawSessionId) || null) : null;
     const leadTool = !scopeInfo.isRemote ? (liveToolActivity.get(scopeInfo.rawSessionId) || null) : null;
 
+    const receiptCandidates = [];
     const toolResultsByUseId = new Map();
     const aliasToCanonical = new Map();
     const knownMetaBySid = new Map();
@@ -1944,11 +1951,55 @@ export function createFlowEngine(deps = {}) {
         }
       } else if (msg.role === 'user') {
         for (const rep of extractWorkerReportInfos(msg)) {
+          if (rep.senderSessionId && rep.hasReceipt && rep.senderLabel) {
+            const sender = parseScopedSessionId(msg.agentMeta?.origin?.senderSessionId);
+            if (!sender.deviceId || sender.deviceId === scopeInfo.deviceId) {
+              receiptCandidates.push({ rawId: rep.senderSessionId, title: rep.senderLabel,
+                kind: rep.reportKind, receivedAt: parseTimestampMs(msg.createdAt) });
+            }
+          }
           if (rep.senderSessionId && rep.workerId && !upstreamParentIds.has(rep.senderSessionId)) {
             aliasToCanonical.set(rep.workerId, rep.senderSessionId);
           }
         }
       }
+    }
+
+    // Compaction removes launch IDs. Only consider an exact title/role in the
+    // same device and lineage. A receipt can arrive hours after creation.
+    const recovered = new Set();
+    function recoverLaunch(spec, ts, worker = false) {
+      const names = new Set([spec.title, spec.role, spec.label].map(normalizeRoleKey).filter(Boolean));
+      if (!names.size || !ts) return '';
+      const hits = new Set();
+      function consider(row, linked) {
+        const id = row.rawId || parseScopedSessionId(row.id).rawSessionId;
+        if (!id || id === scopeInfo.rawSessionId || upstreamParentIds.has(id)) return;
+        const meta = sessionIndexMap?.get(scopeSessionId(scopeInfo.deviceId, id)) || row;
+        if (isCompanionRoot(meta) || ['scheduler', 'plugin-page'].includes(meta.source) ||
+            (row.kind === 'worker' || isOrcaMember(meta)) !== worker) return;
+        if (meta.parentSessionId) {
+          const parent = parseScopedSessionId(meta.parentSessionId);
+          if (scopeSessionId(parent.deviceId || scopeInfo.deviceId, parent.rawSessionId) !== scopedLeadId) return;
+          linked = true;
+        }
+        const created = parseTimestampMs(meta.createdAt || row.createdAt);
+        if (created ? Math.abs(created - ts) > 120000 : !linked) return;
+        if (row.receivedAt && row.receivedAt < ts) return;
+        const title = row.rawTitle || row.title || '';
+        const parsed = worker ? parseWorkerTitle(title) : {};
+        if ([title, parsed.role, parsed.label].some(v => v && names.has(normalizeRoleKey(v)))) hits.add(id);
+      }
+      for (const item of sessionIndexMap?.values() || []) {
+        if (item.deviceId === scopeInfo.deviceId) consider(item, false);
+      }
+      for (const item of injectedChildren || []) consider(item, true);
+      for (const item of receiptCandidates) consider(item, true);
+      if (hits.size !== 1) return '';
+      const [id] = hits;
+      if (recovered.has(id)) return '';
+      recovered.add(id);
+      return id;
     }
 
     const nodesMap = new Map();
@@ -2106,6 +2157,10 @@ export function createFlowEngine(deps = {}) {
         const resMsg = msg.toolUseId ? toolResultsByUseId.get(msg.toolUseId) : null;
         const payload = resMsg ? parseToolResultPayload(resMsg.content) : null;
 
+        const compacted = isCompactedToolResult(resMsg, payload);
+        // A compacted acknowledgement is neither a live job nor proof of success.
+        // Unresolved launches remain in history only, never as toolUseId cards.
+        if (compacted && ['workflow', 'swarm', 'subagent'].includes(channel)) continue;
         if (channel === 'orca') {
           if (action === 'create_workers') {
             const specs = Array.isArray(input.workers) ? input.workers : [];
@@ -2114,6 +2169,10 @@ export function createFlowEngine(deps = {}) {
             for (let i = 0; i < count; i++) {
               const spec = specs[i] || {};
               const rec = extractWorkerRecordFields(resArr[i] || {}) || {};
+              if (compacted && !rec.sessionId) {
+                rec.sessionId = recoverLaunch(spec, tsMs, true);
+                if (!rec.sessionId) continue;
+              }
               if (!rec.sessionId && !rec.workerId && (resArr[i]?.ok === false || resArr[i]?.created === false)) continue;
               const node = ensureWorker({
                 sessionId: rec.sessionId,
@@ -2135,6 +2194,10 @@ export function createFlowEngine(deps = {}) {
             }
           } else if (action === 'create_worker') {
             const rec = extractWorkerRecordFields(payload || {}) || {};
+            if (compacted && !rec.sessionId) {
+              rec.sessionId = recoverLaunch(input, tsMs, true);
+              if (!rec.sessionId) continue;
+            }
             if (rec.sessionId || rec.workerId || !(resMsg?.isError || payload?.ok === false)) {
               const node = ensureWorker({
                 sessionId: rec.sessionId,
@@ -2160,7 +2223,7 @@ export function createFlowEngine(deps = {}) {
             const wid = rec.workerId || input.worker_id || '';
             const sid = rec.sessionId || aliasToCanonical.get(wid) ||
               (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : '');
-            if (!sid && !wid) continue;
+            if (!sid && (compacted || !wid)) continue;
             const node = ensureWorker({
               sessionId: sid,
               workerId: wid,
@@ -2240,7 +2303,11 @@ export function createFlowEngine(deps = {}) {
             }
           }
         } else if (channel === 'session') {
-          const sid = sessionTarget(input, payload, sessionIndexMap, scopeInfo);
+          let sid = sessionTarget(input, payload, sessionIndexMap, scopeInfo);
+          if (compacted && !sid && !input.receipt_status) {
+            sid = recoverLaunch(input, tsMs);
+            if (!sid) continue;
+          }
           // Replies sent back to the creator are not new assignments.
           if (input.receipt_status || upstreamParentIds.has(sid)) continue;
           const wakeKind = String(payload?.wake_kind || payload?.wakeKind || '').toLowerCase();
@@ -2273,7 +2340,7 @@ export function createFlowEngine(deps = {}) {
             node.syntheticOutcome = 'failed';
             node.errorText = extractResultText(payload) || '派单执行失败';
           } else {
-            node.syntheticPhase = 'running';
+            node.syntheticPhase = compacted ? '' : 'running';
             node.syntheticOutcome = null;
             node.lastReviewStatus = null;
           }

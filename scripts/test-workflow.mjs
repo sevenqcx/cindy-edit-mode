@@ -3751,3 +3751,4 @@ await import('../tests/flow-parent-direction.mjs');
 await import('../tests/companion-approval.mjs');
 await import('../tests/flow-companion-name-and-archive.mjs');
 await import('../tests/flow-completion.mjs');
+await import('../tests/flow-compacted.mjs');
