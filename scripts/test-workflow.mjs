@@ -791,11 +791,11 @@ import {
   assert.equal(zhiweiItem.activeChildCount, 2, 'Zhiwei must aggregate activeChildCount = 2 from its 2 secondary tickets');
   assert.equal(zhiweiItem.hasCollab, true);
   assert.equal(firstRes.payload.activeRootSessionId, zhiweiSid, 'Viewing a secondary ticket must resolve activeRootSessionId to its Tier-1 root');
-  assert.equal(probeCalls.length, 2, 'First call probes exactly the 2 uncached secondary tickets');
+  assert.equal(probeCalls.length, 4, 'First call probes the 2 uncached secondary tickets + 2 uncached orcaRole=lead sessions (never idle human chat)');
 
-  // Call 2: subsequent dropdown opens MUST make ZERO additional secondary ticket probes!
+  // Call 2: subsequent dropdown opens MUST make ZERO additional secondary/lead probes!
   const secondRes = await engine.handleFlowSessions({ limit: 40, sessionId: zhiweiSid });
-  assert.equal(probeCalls.length, 2, 'Second call must incur ZERO extra secondary probe RPCs');
+  assert.equal(probeCalls.length, 4, 'Second call must incur ZERO extra probe RPCs thanks to parent/no-parent caching');
   assert.equal(secondRes.payload.sessions.length, 3);
   assert.equal(secondRes.payload.sessions.find((s) => s.id === zhiweiSid)?.activeChildCount, 2);
 }
@@ -3276,7 +3276,255 @@ import {
   assert.ok(l1SessEntry.activeChildCount >= 1, 'L1 root entry must count L2 coordinator in activeChildCount');
 }
 
-console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (36/36)');
+// 37. User chime-in (hasUserSend) on dispatched Level-2 orcaRole="lead" coordinator MUST NOT unlink it from main companion canvas (>120 msgs, cold start), while genuine human top-level Orca Lead stays top-level root
+{
+  const compRootSid = 'bc000000-0000-4000-8000-000000000001';
+  const l2ChimedSid = 'bc000000-0000-4000-8000-000000000002';
+  const l3MemberSid = 'bc000000-0000-4000-8000-000000000003';
+  const humanLeadSid = 'bc000000-0000-4000-8000-000000000009';
+  const fixedNow = Date.parse('2026-12-30T15:00:00Z');
+
+  const recent120Comp = Array.from({ length: 120 }, (_, i) => ({
+    id: `cm-${i}`,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    createdAt: new Date(Date.parse('2026-12-30T14:20:00Z') + i * 10000).toISOString(),
+    content: `主伙伴近期消息 ${i + 1}`,
+  })).reverse();
+
+  const sessions = [
+    { id: compRootSid, title: '主伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-chief' }, status: 'active', userSendAt: '2026-12-30T14:55:00Z', lastActivityAt: '2026-12-30T14:56:00Z' },
+    // Dispatched L2 coordinator that upgraded to orcaRole='lead' AND user later typed inside it (userSendAt is non-empty!)
+    { id: l2ChimedSid, title: '二级协同（大七插话过）', orcaRole: 'lead', status: 'active', phase: 'done', userSendAt: '2026-12-30T14:40:00Z', lastActivityAt: '2026-12-30T14:45:00Z' },
+    { id: l3MemberSid, title: 'Worker · 核查员 · check', orcaRole: 'worker', status: 'active', phase: 'running', lastActivityAt: '2026-12-30T14:59:00Z' },
+    // Genuine human-initiated top-level Orca Lead (userSendAt non-empty, plain human opening message)
+    { id: humanLeadSid, title: '真人直开顶级团队', orcaRole: 'lead', status: 'active', userSendAt: '2026-12-30T14:30:00Z', lastActivityAt: '2026-12-30T14:50:00Z' },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const s = sessions.find((x) => x.id === args.session_id);
+            return { structuredContent: { phase: s?.phase || 'idle', orcaRole: s?.orcaRole || '', title: s?.title || '' } };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === compRootSid) return { structuredContent: { messages: recent120Comp, hasMore: true, nextCursor: 'comp-older-2' } };
+            if (sid === l2ChimedSid && args.order === 'asc') {
+              return {
+                structuredContent: {
+                  messages: [{
+                    id: 'l2-first',
+                    role: 'user',
+                    createdAt: '2026-12-30T13:00:00Z',
+                    agentMeta: { origin: { kind: 'session', senderSessionId: compRootSid, senderSessionTitle: '主伙伴' } },
+                    content: '请开三级协同推进交付。',
+                  }],
+                  hasMore: true,
+                },
+              };
+            }
+            if (sid === l3MemberSid && args.order === 'asc') {
+              return {
+                structuredContent: {
+                  messages: [{
+                    id: 'l3-first',
+                    role: 'user',
+                    createdAt: '2026-12-30T13:05:00Z',
+                    agentMeta: { origin: { kind: 'orca', senderSessionId: l2ChimedSid, senderLabel: '二级协同（大七插话过）' } },
+                    content: '[From Orca Lead] 推进核查。',
+                  }],
+                  hasMore: false,
+                },
+              };
+            }
+            if (sid === humanLeadSid && args.order === 'asc') {
+              return {
+                structuredContent: {
+                  messages: [{ id: 'h-first', role: 'user', createdAt: '2026-12-30T14:30:00Z', content: '直接拉起一个独立研发团队。' }],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: compRootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.workers.length, 1, 'Chimed-in L2 orcaRole=lead must attach to main companion (and humanLeadSid must NOT)');
+  assert.equal(snap.workers[0].sessionId, l2ChimedSid);
+  assert.equal(snap.workers[0].isNestedOrcaLead, true);
+  assert.equal(snap.workers[0].children.length, 1);
+  assert.equal(snap.workers[0].children[0].sessionId, l3MemberSid);
+  assert.equal(snap.workers[0].phase, 'running');
+
+  const sessRes = (await engine.handleFlowSessions({ limit: 40, sessionId: compRootSid })).payload;
+  const rootIds = sessRes.sessions.map((s) => s.id);
+  assert.ok(rootIds.includes(compRootSid));
+  assert.ok(rootIds.includes(humanLeadSid), 'Genuine human-initiated Orca Lead must stay a top-level root');
+  assert.equal(rootIds.includes(l2ChimedSid), false, 'Chimed-in dispatched L2 coordinator must NOT become a duplicate orphan top-level root');
+}
+
+// 38. Inbox-mode 24h idle auto-wrap vs permanent display for open nested Orca Lead & Orca workers, plus active/attention protection
+{
+  const compSid = 'cd000000-0000-4000-8000-000000000001';
+  const nestedLead48h = 'cd000000-0000-4000-8000-000000000002';
+  const orcaWorker48h = 'cd000000-0000-4000-8000-000000000003';
+  const oldTicket25h = 'cd000000-0000-4000-8000-000000000004';
+  const freshTicket12h = 'cd000000-0000-4000-8000-000000000005';
+  const waitTicket30h = 'cd000000-0000-4000-8000-000000000006';
+  const errTicket30h = 'cd000000-0000-4000-8000-000000000007';
+  const fixTicket30h = 'cd000000-0000-4000-8000-000000000008';
+
+  const nowMs = Date.parse('2026-12-30T16:00:00Z');
+  const isoAgo = (hours) => new Date(nowMs - hours * 3600 * 1000).toISOString();
+
+  const sessions = [
+    { id: compSid, title: '主伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-inbox' }, status: 'active', lastActivityAt: isoAgo(0.5) },
+    { id: nestedLead48h, title: '常显二级协同48h', orcaRole: 'lead', parentSessionId: compSid, status: 'active', phase: 'done', lastActivityAt: isoAgo(48) },
+    { id: orcaWorker48h, title: 'Worker · 常显队员48h · w', orcaRole: 'worker', parentSessionId: compSid, status: 'active', phase: 'done', lastActivityAt: isoAgo(48) },
+    { id: oldTicket25h, title: '普通已完成旧单25h', parentSessionId: compSid, status: 'active', phase: 'done', lastActivityAt: isoAgo(25) },
+    { id: freshTicket12h, title: '普通已完成近单12h', parentSessionId: compSid, status: 'active', phase: 'done', lastActivityAt: isoAgo(12) },
+    { id: waitTicket30h, title: '待确认旧单30h', parentSessionId: compSid, status: 'active', phase: 'waiting-permission', lastActivityAt: isoAgo(30) },
+    { id: errTicket30h, title: '报错旧单30h', parentSessionId: compSid, status: 'active', phase: 'error', lastActivityAt: isoAgo(30) },
+    { id: fixTicket30h, title: '待返修旧单30h', parentSessionId: compSid, status: 'active', phase: 'needs_fix', lastActivityAt: isoAgo(30) },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => nowMs,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const s = sessions.find((x) => x.id === args.session_id);
+            return { structuredContent: { phase: s?.phase || 'idle', orcaRole: s?.orcaRole || '', status: 'active', title: s?.title || '' } };
+          }
+          return { structuredContent: { messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: compSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const onCanvasIds = new Set(snap.workers.map((w) => w.sessionId));
+  const wrappedIds = new Set(snap.wrappedWorkers.map((w) => w.sessionId));
+
+  assert.equal(onCanvasIds.has(nestedLead48h), true, 'Open nested orcaRole=lead MUST stay permanently on canvas even after 48h idle');
+  assert.equal(onCanvasIds.has(orcaWorker48h), true, 'Open Orca worker MUST stay permanently on canvas even after 48h idle');
+  assert.equal(onCanvasIds.has(freshTicket12h), true, 'Ordinary completed ticket <24h (12h) stays on canvas');
+  assert.equal(onCanvasIds.has(waitTicket30h), true, 'Waiting ticket >24h MUST NOT auto-wrap');
+  assert.equal(onCanvasIds.has(errTicket30h), true, 'Errored ticket >24h MUST NOT auto-wrap');
+  assert.equal(onCanvasIds.has(fixTicket30h), true, 'needs_fix ticket >24h MUST NOT auto-wrap');
+  assert.equal(onCanvasIds.has(oldTicket25h), false, 'Ordinary non-collab completed ticket silent >24h (25h) MUST auto-wrap in inbox mode');
+  assert.equal(wrappedIds.has(oldTicket25h), true, '25h silent ordinary ticket must move into wrappedWorkers');
+}
+
+// 39. Non-companion standalone long task auto-paginates full history (<=2000 msgs / 16 pages), while companion root strictly stays 1-page (120 msgs)
+{
+  const standaloneSid = 'de000000-0000-4000-8000-000000000001';
+  const earlyTicketSid = 'de000000-0000-4000-8000-000000000002';
+  const compBigSid = 'de000000-0000-4000-8000-000000000010';
+  const compChildLeadSid = 'de000000-0000-4000-8000-000000000011';
+  const nowMs = Date.parse('2026-12-30T17:00:00Z');
+
+  // Build 3 pages (360 messages total) for standaloneSid: 6 human messages per page = 18 total human turns;
+  // page 3 contains the early send_to_session dispatch to earlyTicketSid!
+  const mkPage = (pageIdx, extraMsgs = []) => {
+    const baseMs = Date.parse('2026-12-30T16:00:00Z') + (3 - pageIdx) * 1000000;
+    const msgs = [];
+    for (let i = 0; i < 6; i++) {
+      msgs.push({ id: `p${pageIdx}-h-${i}`, role: 'user', createdAt: new Date(baseMs + i * 2000).toISOString(), content: `第 ${pageIdx} 页真人指令 ${i + 1}` });
+    }
+    for (let i = 0; i < 114 - extraMsgs.length; i++) {
+      msgs.push({ id: `p${pageIdx}-t-${i}`, role: 'tool_use', toolUseId: `tu-${pageIdx}-${i}`, createdAt: new Date(baseMs + 20000 + i * 100).toISOString(), content: { name: 'read_file', input: { path: `f${i}.md` } } });
+    }
+    msgs.push(...extraMsgs);
+    return msgs.reverse();
+  };
+
+  const page1 = mkPage(1);
+  const page2 = mkPage(2);
+  const page3 = mkPage(3, [
+    { id: 'early-tu', role: 'tool_use', toolUseId: 'tu-early', createdAt: '2026-12-30T16:00:05Z', content: { name: 'send_to_session', input: { title: '早期历史派单', message: '执行早期任务' } } },
+    { id: 'early-tr', role: 'tool_result', toolUseId: 'tu-early', createdAt: '2026-12-30T16:00:06Z', content: JSON.stringify({ target_session_id: earlyTicketSid, target_title: '早期历史派单', wake_kind: 'created' }) },
+  ]);
+
+  let standalonePagesCalled = 0;
+  let compPagesCalled = 0;
+
+  const sessions = [
+    { id: standaloneSid, title: '普通长独立任务', status: 'active', userSendAt: '2026-12-30T16:50:00Z', lastActivityAt: '2026-12-30T16:55:00Z' },
+    { id: earlyTicketSid, title: '早期历史派单', status: 'active', phase: 'running', lastActivityAt: '2026-12-30T16:58:00Z' },
+    { id: compBigSid, title: '2.5万条主伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-25k' }, status: 'active', userSendAt: '2026-12-30T16:55:00Z', lastActivityAt: '2026-12-30T16:56:00Z' },
+    { id: compChildLeadSid, title: '伙伴二级协同', orcaRole: 'lead', status: 'active', phase: 'running', userSendAt: '2026-12-30T16:40:00Z', lastActivityAt: '2026-12-30T16:57:00Z' },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => nowMs,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const s = sessions.find((x) => x.id === args.session_id);
+            return { structuredContent: { phase: s?.phase || 'idle', orcaRole: s?.orcaRole || '', title: s?.title || '' } };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === standaloneSid) {
+              standalonePagesCalled += 1;
+              if (!args.cursor) return { structuredContent: { messages: page1, hasMore: true, nextCursor: 'st-p2' } };
+              if (args.cursor === 'st-p2') return { structuredContent: { messages: page2, hasMore: true, nextCursor: 'st-p3' } };
+              return { structuredContent: { messages: page3, hasMore: false } };
+            }
+            if (sid === compBigSid) {
+              compPagesCalled += 1;
+              return { structuredContent: { messages: page1, hasMore: true, nextCursor: 'comp-p2' } };
+            }
+            if (sid === compChildLeadSid && args.order === 'asc') {
+              return {
+                structuredContent: {
+                  messages: [{
+                    id: 'ccl-open',
+                    role: 'user',
+                    createdAt: '2026-12-30T15:00:00Z',
+                    agentMeta: { origin: { kind: 'session', senderSessionId: compBigSid, senderSessionTitle: '2.5万条主伙伴' } },
+                    content: '主伙伴派发的二级协同。',
+                  }],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  // 1) Standalone task automatically paginates all 3 pages -> recovers page-3 dispatch AND exact 18 rounds!
+  const stSnap = (await engine.handleFlowSnapshot({ sessionId: standaloneSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(standalonePagesCalled, 3, 'Non-companion standalone task must paginate all 3 pages');
+  assert.equal(stSnap.lead.roundCount, 18, 'Standalone full-scan must compute exact 18 human rounds across all 3 pages');
+  assert.equal(stSnap.lead.roundCountAtLeast, false, 'Full scan completed without truncation -> roundCountAtLeast=false');
+  assert.ok(stSnap.workers.some((w) => w.sessionId === earlyTicketSid), 'Must recover page-3 early send_to_session dispatch');
+
+  // 2) Companion root strictly stays single-page (120 msgs) and recovers L2 coordinator via reverse openingMessage probe!
+  const compSnap = (await engine.handleFlowSnapshot({ sessionId: compBigSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(compPagesCalled, 1, 'Canonical companion root MUST strictly stay 1 history page (never full-scan 25k msgs)');
+  assert.ok(compSnap.workers.some((w) => w.sessionId === compChildLeadSid), 'Companion root must still recover active L2 coordinator via reverse probe');
+}
+
+console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (39/39)');
 
 await import('../tests/companion-follow.mjs');
 

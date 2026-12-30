@@ -39,6 +39,9 @@ const REMOTE_LIVE_POLL_BYPASS_MS = 6000;
 const FEED_IDLE_CACHE_TTL_MS = 6000;
 const RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1000;
 const CROSS_SESSION_GRACE_MS = 15 * 60 * 1000;
+const INBOX_IDLE_WRAP_MS = 24 * 3600 * 1000;
+const MAX_STANDALONE_HISTORY_MESSAGES = 2000;
+const MAX_STANDALONE_HISTORY_PAGES = 16;
 const MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
 const INDEX_BACKOFF_STEPS_MS = [2000, 4000, 8000, 15000];
 const MAX_TURN_COUNT_PAGES = 12;
@@ -631,18 +634,25 @@ function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), pro
   }
   if (node.isCurrentSession) return false;
 
-  // Rule 2: Orca team members stay on canvas while active (!archived)
-  if (node.kind === 'worker') {
+  // Rule 2: Orca team members (kind==='worker') AND unarchived nested Orca Lead coordinators (orcaRole==='lead')
+  // stay permanently visible on the main canvas while open/unarchived (exempt from 24h inbox auto-wrap)
+  if (node.kind === 'worker' || node.isNestedOrcaLead || String(node.orcaRole || '').toLowerCase() === 'lead') {
     return Boolean(node.archived);
   }
 
   const ts = Number(node.lastActivityAt || node.startedAt || 0);
 
-  // Rule 3: Independent tickets & unarchived non-canonical-companion sessions (e.g. follow-up send_to_session to an active ticket/clone)
+  // Rule 3: Independent tickets & unarchived non-canonical-companion sessions (non-collab one-off tasks)
   const isIndependentSession = node.kind === 'ticket'
     || (node.kind === 'session' && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion);
   if (isIndependentSession) {
-    if (!node.archived) return false;
+    if (!node.archived) {
+      // Inbox mode: non-collab one-off completed/idle tickets silent for >24h auto-wrap into Wrapped Up drawer
+      if (ts > 0 && (nowMs - ts) > INBOX_IDLE_WRAP_MS) {
+        return true;
+      }
+      return false;
+    }
     // Archived ticket: only keep briefly if finished AFTER the latest real user message AND within 3 minutes
     if (ts > 0 && ts >= lastRealUserTurnAt && (nowMs - ts) <= RECENT_ARCHIVE_GRACE_MS) {
       return false;
@@ -717,10 +727,8 @@ function isRootSession(meta) {
   if (isCompanionRoot(meta)) return true;
   const hasExplicitParent = Boolean(meta.parentSessionId || meta.parent_session_id || meta.leadSessionId || meta.lead_session_id);
   if (hasExplicitParent) return false;
-  const hasUserSend = Boolean(meta.userSendAt || meta.user_send_at);
-  // Only treat an Orca Lead as unconditionally top-level when directly started by a human (hasUserSend);
-  // a dispatched Level-2 ticket upgraded to orcaRole==='lead' (no userSendAt) must still inspect its opening origin!
-  if (meta.orcaRole === 'lead' && hasUserSend) return true;
+  // Never assume orcaRole==='lead' (even with userSendAt!) is unconditionally top-level:
+  // a dispatched Level-2 coordinator that the user chimed into still carries its upstream origin in openingMessage.
   return meta.source === 'bot' && meta.companion?.role !== 'clone' && !hasExplicitParent;
 }
 
@@ -896,6 +904,7 @@ export function createFlowEngine(deps = {}) {
   const workerToLeads = new BoundedMap(512);
   const childToParentMap = new BoundedMap(2048);
   const openingBySession = new BoundedMap(512);
+  const probedNoParentSet = new BoundedMap(512);
   const roundsBySession = new BoundedMap(512);
   const roundsAtLeastBySession = new BoundedMap(512);
   const reads = new BoundedMap(128);
@@ -1549,14 +1558,34 @@ export function createFlowEngine(deps = {}) {
     return res.map;
   }
 
+  function finalizeLeadHistoryCache(cache, receipts, maxCachedMessages = 600) {
+    for (const row of cache.messagesById.values()) {
+      if (row.role === 'tool_use' && row.toolUseId && receipts.has(row.toolUseId)) {
+        const rec = receipts.get(row.toolUseId);
+        cache.messagesById.set(rec.id, rec);
+      }
+    }
+    if (cache.messagesById.size > maxCachedMessages) {
+      const keepCount = Math.max(480, Math.floor(maxCachedMessages * 0.8));
+      const recent = [...cache.messagesById.values()]
+        .sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt))
+        .slice(0, keepCount);
+      cache.messagesById = new Map(recent.map((m) => [m.id, m]));
+      cache.leadHistoryPruned = true;
+    }
+    const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
+    cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
+    cache.hasInitialLoad = true;
+    cache.revision = ++serial;
+  }
+
   async function syncLeadHistory(cache, forceRefresh) {
     const requestId = cache.requestId;
     cache.dirty = false;
     const receipts = new Map();
 
     // Fast single-page load (latest 120 messages) for sub-second cold open;
-    // active/unarchived downstream tickets (including dispatched orcaRole="lead" coordinators) that rolled out of the
-    // 120-message window are recovered via reverse openingMessage probing in resolveActiveChildrenForLead!
+    // companion main chats strictly stop at page 1, while non-companion standalone tasks can paginate further via syncLeadHistoryMorePages.
     const args = {
       session_ids: [cache.leadSessionId],
       roles: ['user', 'tool_use', 'tool_result'],
@@ -1566,7 +1595,7 @@ export function createFlowEngine(deps = {}) {
       include_full_history: false,
     };
     const res = await hostCall('cindy_helper', 'get_chat_history', args).catch(error => ({ ok: false, error: error?.message }));
-    if (cache.requestId !== requestId) return;
+    if (cache.requestId !== requestId) return null;
     if (!res.ok) {
       cache.dirty = true;
       cache.retryAt = getNow() + LIVE_POLL_BYPASS_MS;
@@ -1574,9 +1603,12 @@ export function createFlowEngine(deps = {}) {
     }
     cache.retryAt = 0;
     if (forceRefresh) cache.messagesById.clear();
+    let pageHasMore = false;
+    let nextCursor = '';
     if (res.ok) {
       const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
-      const pageHasMore = Boolean(res.data?.hasMore);
+      pageHasMore = Boolean(res.data?.hasMore);
+      nextCursor = String(res.data?.nextCursor || res.data?.next_cursor || '').trim();
       if (pageHasMore) cache.historyHasMore = true;
       else if (forceRefresh || !cache.leadHistoryPruned) cache.historyHasMore = false;
       for (const row of rows) {
@@ -1592,32 +1624,86 @@ export function createFlowEngine(deps = {}) {
       }
     }
 
-    for (const row of cache.messagesById.values()) {
-      if (row.role === 'tool_use' && row.toolUseId && receipts.has(row.toolUseId)) {
-        const rec = receipts.get(row.toolUseId);
-        cache.messagesById.set(rec.id, rec);
+    finalizeLeadHistoryCache(cache, receipts, 600);
+    return { requestId, pageHasMore, nextCursor, receipts };
+  }
+
+  async function syncLeadHistoryMorePages(cache, page1Info) {
+    if (!page1Info || !page1Info.pageHasMore || !page1Info.nextCursor) return;
+    const { requestId, receipts } = page1Info;
+    let cursor = page1Info.nextCursor;
+    let pageHasMore = true;
+    let pagesFetched = 1;
+    let fetchedRowsTotal = cache.messagesById.size;
+    const seenCursors = new Set([cursor]);
+
+    while (pagesFetched < MAX_STANDALONE_HISTORY_PAGES && fetchedRowsTotal < MAX_STANDALONE_HISTORY_MESSAGES) {
+      const res = await hostCall('cindy_helper', 'get_chat_history', {
+        session_ids: [cache.leadSessionId],
+        roles: ['user', 'tool_use', 'tool_result'],
+        order: 'desc',
+        limit: 120,
+        cursor,
+        include_rewound: false,
+        include_full_history: false,
+      }).catch(() => ({ ok: false }));
+      if (cache.requestId !== requestId) return;
+      if (!res.ok) {
+        pageHasMore = true;
+        break;
       }
+      pagesFetched += 1;
+      const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+      pageHasMore = Boolean(res.data?.hasMore);
+      let addedNew = 0;
+      for (const row of rows) {
+        if (!row || !row.id) continue;
+        fetchedRowsTotal += 1;
+        if (isRealHumanUserMessage(row)) {
+          cache.observedHumanMsgIds.add(String(row.id));
+        }
+        if (row.role === 'tool_result') {
+          if (row.toolUseId && !receipts.has(row.toolUseId)) {
+            receipts.set(row.toolUseId, row);
+            addedNew += 1;
+          }
+          continue;
+        }
+        if (!cache.messagesById.has(row.id)) {
+          cache.messagesById.set(row.id, row);
+          addedNew += 1;
+        }
+      }
+      const nextCur = String(res.data?.nextCursor || res.data?.next_cursor || '').trim();
+      if (!pageHasMore || !nextCur || seenCursors.has(nextCur) || rows.length === 0 || addedNew === 0) {
+        if (nextCur && seenCursors.has(nextCur)) pageHasMore = true;
+        break;
+      }
+      seenCursors.add(nextCur);
+      cursor = nextCur;
     }
-    if (cache.messagesById.size > 600) {
-      const recent = [...cache.messagesById.values()].sort((a,b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, 480);
-      cache.messagesById = new Map(recent.map(m => [m.id, m]));
-      cache.leadHistoryPruned = true;
+
+    cache.historyHasMore = Boolean(pageHasMore && (pagesFetched >= MAX_STANDALONE_HISTORY_PAGES || fetchedRowsTotal >= MAX_STANDALONE_HISTORY_MESSAGES || pageHasMore));
+    if (!pageHasMore) {
+      cache.historyHasMore = false;
+      cache.leadHistoryPruned = false;
     }
-    const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
-    cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
-    cache.hasInitialLoad = true;
-    cache.revision = ++serial;
+    finalizeLeadHistoryCache(cache, receipts, MAX_STANDALONE_HISTORY_MESSAGES);
   }
 
   async function openingMessage(id) {
     const cached = openingBySession.get(id);
-    if (cached) return cached;
+    if (cached !== undefined) return cached;
     const res = await hostCall('cindy_helper', 'get_chat_history', {
       session_ids: [id], roles: ['user'], order: 'asc', limit: 1,
       include_rewound: false, include_full_history: false,
     }).catch(() => null);
-    const first = res?.ok && res.data?.messages?.[0];
-    if (!first || first.role !== 'user') return null;
+    if (!res?.ok) return null;
+    const first = res.data?.messages?.[0];
+    if (!first || first.role !== 'user') {
+      openingBySession.set(id, null);
+      return null;
+    }
     openingBySession.set(id, first);
     return first;
   }
@@ -1626,12 +1712,16 @@ export function createFlowEngine(deps = {}) {
     const first = await openingMessage(id);
     const scope = parseScopedSessionId(id);
     const parent = detectUpstreamParent(first ? [first] : [], null, index.get(id), false, scope, index);
-    if (!parent) return;
+    if (!parent) {
+      if (openingBySession.has(id)) probedNoParentSet.set(id, true);
+      return;
+    }
+    probedNoParentSet.delete(id);
     childToParentMap.set(id, parent.parentScopedId);
     if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, parent.parentScopedId);
   }
 
-  async function resolveActiveChildrenForLead(scopedLeadId, sessionIndexMap) {
+  async function resolveActiveChildrenForLead(scopedLeadId, sessionIndexMap, excludeIds = null) {
     if (!scopedLeadId || !sessionIndexMap || sessionIndexMap.size === 0) return [];
     const leadScope = parseScopedSessionId(scopedLeadId);
     const seenRaw = new Set();
@@ -1641,20 +1731,18 @@ export function createFlowEngine(deps = {}) {
       if (!item || item.deviceId !== leadScope.deviceId || !item.rawId || seenRaw.has(item.rawId)) continue;
       seenRaw.add(item.rawId);
       if (item.rawId === leadScope.rawSessionId) continue;
+      if (excludeIds && (excludeIds.has(item.id) || excludeIds.has(item.rawId))) continue;
       if (item.archived || ['archived','deleted'].includes(item.status)) continue;
       const src = String(item.source || '').toLowerCase();
       if (src === 'scheduler' || src === 'plugin-page') continue;
 
       const isOrcaWorker = isOrcaMember(item);
       const isCanonicalCompanion = isCompanionRoot(item);
-      const isOrcaLead = String(item.orcaRole || '').toLowerCase() === 'lead';
       const hasExplicitParent = Boolean(item.parentSessionId);
-      const hasUserSend = Boolean(item.userSendAt || item.user_send_at);
-      // Keep dispatched Level-2 coordinators (upgraded to orcaRole==='lead', no userSendAt) eligible for openingMessage probing!
-      const isPotentialNestedOrcaLead = isOrcaLead && !isCanonicalCompanion && (hasExplicitParent || childToParentMap.has(item.id) || !hasUserSend);
-      const isActiveSecondaryTicket = !isOrcaWorker && !hasUserSend && !isOrcaLead && !isCanonicalCompanion;
-
-      if (isCanonicalCompanion || (isOrcaLead && !isPotentialNestedOrcaLead) || (!isOrcaWorker && !isActiveSecondaryTicket && !isPotentialNestedOrcaLead && !hasExplicitParent)) continue;
+      // Never exclude active non-companion orcaRole==='lead' coordinators or tickets by !hasUserSend:
+      // if the user chimed into a dispatched Level-2 coordinator, userSendAt becomes non-empty, yet its
+      // openingMessage still proves upstream lineage!
+      if (isCanonicalCompanion) continue;
 
       if (hasExplicitParent) {
         const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
@@ -1676,7 +1764,7 @@ export function createFlowEngine(deps = {}) {
       const { item } = c;
       const cachedParent = childToParentMap.get(item.id)
         || (item.isLocal && workerToLeads.get(item.rawId)?.size > 0 ? [...workerToLeads.get(item.rawId)][0] : '');
-      if (!cachedParent) {
+      if (!cachedParent && !probedNoParentSet.has(item.id)) {
         toProbe.push(item);
       }
     }
@@ -2470,6 +2558,9 @@ export function createFlowEngine(deps = {}) {
       }
 
       if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = 'worker';
+      const resolvedOrcaRole = String(dg?.orcaRole || idxMeta?.orcaRole || node.orcaRole || '').toLowerCase();
+      if (resolvedOrcaRole) node.orcaRole = resolvedOrcaRole;
+      node.isNestedOrcaLead = Boolean(resolvedOrcaRole === 'lead' && !node.isCanonicalCompanion);
 
       const liveRawPhase = !node.archived && liveSt?.state ? extractExplicitPhaseFromRecord(liveSt.state) : '';
       const digestRawPhase = extractExplicitPhaseFromRecord(dg);
@@ -2692,7 +2783,7 @@ export function createFlowEngine(deps = {}) {
         node.kind === 'ticket'
         || (node.kind === 'session' && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion)
       );
-      const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp &&
+      const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !node.isNestedOrcaLead && !awaitingFollowUp &&
         !node.queuedCount && node.phase === 'done' && node.outcome !== 'failed' &&
         node.reviewStatus !== 'needs_fix' && node.reviewStatus !== 'rejected' &&
         !['blocked', 'needs_fix', 'rejected', 'error'].includes(node.lastReportStatus);
@@ -2745,6 +2836,8 @@ export function createFlowEngine(deps = {}) {
         outcome: node.outcome,
         reviewStatus: node.reviewStatus,
         modelDisplay,
+        orcaRole: node.orcaRole || '',
+        isNestedOrcaLead: Boolean(node.isNestedOrcaLead),
         archived: Boolean(node.archived),
         isCurrentSession: Boolean(node.isCurrentSession),
         needsWrapUp,
@@ -2881,6 +2974,7 @@ export function createFlowEngine(deps = {}) {
     if (!msg) return;
     if (msg.dropped && msg.dropped > 0) {
       openingBySession.clear();
+      probedNoParentSet.clear();
       droppedAt = ++serial;
       feedRevisionBySession.clear();
       digestCache.clear();
@@ -2918,6 +3012,7 @@ export function createFlowEngine(deps = {}) {
       if (updSid) {
         const rawUpd = parseScopedSessionId(updSid).rawSessionId;
         openingBySession.delete(updSid);
+        probedNoParentSet.delete(updSid);
         digestCache.delete(updSid);
         workerActCache.delete(updSid);
         invalidateIndex();
@@ -3368,17 +3463,27 @@ export function createFlowEngine(deps = {}) {
     const requestId = cache.requestId = ++serial;
     if (cache.variant !== variant) cache.revision = ++serial;
 
-    // Parallel single-page history fetch + 1 batch list_sessions index (12s TTL, backoff retry on failure)
+    // Parallel page-1 history fetch + 1 batch list_sessions index (12s TTL, backoff retry on failure)
     const shouldSyncHist = forceRefresh || cache.dirty || !cache.hasInitialLoad || (scope.isRemote && needsLivePoll);
     const indexAtStart = indexGeneration;
-    const [, indexResult] = await Promise.all([
-      shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
+    const [syncPage1Info, indexResult] = await Promise.all([
+      shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(null),
       fetchSessionIndexResult(forceRefresh),
       ensureCompanionsWatch().catch(() => {}),
     ]);
     const sessionIndexMap = indexResult.map;
     syncCompanionNamesIntoIndex(sessionIndexMap);
     if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+
+    const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
+
+    // Non-companion standalone tasks paginate full history (up to 2000 msgs / 16 pages) when nextCursor is available;
+    // canonical companion roots strictly remain single-page (120 msgs) + reverse child probing so 25k-msg companions stay instant!
+    if (syncPage1Info && syncPage1Info.pageHasMore && syncPage1Info.nextCursor && !isCompanionRoot(selfIndexMeta)) {
+      await syncLeadHistoryMorePages(cache, syncPage1Info);
+      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+    }
+
     const wasIndexDegraded = Boolean(cache.indexDegraded || cache.lastSnapshot?.degraded);
     const isIndexDegraded = Boolean(indexResult.degraded);
     if ((!shouldSyncHist && needsLivePoll) || (wasIndexDegraded !== isIndexDegraded) || (isIndexDegraded && indexRetryDue)) {
@@ -3394,8 +3499,6 @@ export function createFlowEngine(deps = {}) {
       minRounds: Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size),
       atLeast: Boolean(cache.historyHasMore || cache.leadHistoryPruned),
     };
-
-    const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
 
     // Resolve direction before any incoming report can seed the child index.
     const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
@@ -3426,7 +3529,6 @@ export function createFlowEngine(deps = {}) {
       const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
       const childMeta = sessionIndexMap.get(scopedChild);
       if (isCompanionRoot(childMeta)) continue;
-      if (childMeta?.orcaRole === 'lead' && Boolean(childMeta.userSendAt || childMeta.user_send_at) && !childMeta.parentSessionId) continue;
       childToParentMap.set(scopedChild, scope.scopedId);
       if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
     }
@@ -3629,7 +3731,7 @@ export function createFlowEngine(deps = {}) {
 
       const indexChildLists = await mapLimited(
         frontier,
-        async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap),
+        async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap, visitedTreeKeys),
         MAX_ACTIVE_ENRICH_CONCURRENCY
       );
 
@@ -3912,7 +4014,7 @@ export function createFlowEngine(deps = {}) {
       };
 
       const t = getNow();
-      const expiries = result.workers.flatMap(w => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS]
+      const expiries = result.workers.flatMap(w => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS, INBOX_IDLE_WRAP_MS]
         .map(delay => w.lastActivityAt + delay + 1));
       if (cache.requestId === requestId) cache.nextExpiry = Math.min(Infinity, ...expiries.filter(x => x > t));
       return result;
@@ -4502,9 +4604,10 @@ export function createFlowEngine(deps = {}) {
             sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl),
           };
 
-          // Secondary (Tier-2) dispatched child ticket OR potential nested Orca Lead (no userSendAt or already linked to a parent):
-          // Probe upstream origin first; if an unparented orcaRole==='lead' has no upstream origin, promote back to rootCandidates!
-          if (isOrcaMember(s) || (!isCanonicalCompanion && (isKnownChild || !hasUserSend))) {
+          // Probe upstream origin for ALL Orca members, ALL non-companion orcaRole==='lead' sessions (even when userSendAt
+          // is non-empty after user chime-in!), and ALL unparented non-userSend secondary tickets.
+          // Any unparented orcaRole==='lead' with no upstream origin promotes cleanly back to rootCandidates!
+          if (isOrcaMember(s) || (!isCanonicalCompanion && (isKnownChild || isOrcaLead || !hasUserSend))) {
             secondaryCandidates.push({
               id: s.id,
               scopedId,
@@ -4522,12 +4625,13 @@ export function createFlowEngine(deps = {}) {
       }
     }
 
-    // Reverse-resolve active tickets with bounded concurrency. Failed probes can retry.
+    // Reverse-resolve active tickets & potential nested Orca Leads with bounded concurrency. Failed probes can retry.
     const toProbe = [];
     for (const sec of secondaryCandidates) {
       const hasCached = Boolean(
         sec.explicitParent
         || childToParentMap.has(sec.scopedId)
+        || probedNoParentSet.has(sec.scopedId)
         || (sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0)
       );
       if (!hasCached) {
