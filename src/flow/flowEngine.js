@@ -585,26 +585,36 @@ function extractResultText(payload) {
   return '';
 }
 
+// Current Cindy stores the human's original text here as a string. Only
+// structured envelopes describe automated, delegated or scheduled inputs.
+function reviewEnvelope(meta) {
+  const value = meta?.autoReviewUserText;
+  return value !== null && typeof value === 'object' ? value : null;
+}
+
+function excludedTurn(msg) {
+  if (msg?.role !== 'user') return true;
+  const meta = msg.agentMeta;
+  const origin = meta?.origin;
+  const review = reviewEnvelope(meta);
+  const body = typeof msg.content === 'string' ? msg.content : msg.content?.text || msg.content?.content || '';
+  return Boolean(
+    structuredReceiptStatus(msg) || meta?.dispatchReceipt || origin?.dispatchReceipt ||
+    origin?.reportOutcome || origin?.reportSummary || meta?.senderConversationId ||
+    meta?.scheduled || meta?.isScheduled || meta?.cron || meta?.timer ||
+    ['scheduler','scheduled','cron','timer','subagent','agent','system','hook','automation'].includes(origin?.kind) ||
+    review?.kind === 'scheduled-continuation' || review?.interrupted ||
+    origin?.role === 'worker' || origin?.orcaRole === 'worker' || msg.content?.orcaSource === 'worker' ||
+    receiptHeader(body) || /^\s*\[(?:From Orca Worker|(?:From )?Subagent|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(body)
+  );
+}
+
 function isRealHumanUserMessage(msg) {
-  if (!msg || msg.role !== 'user') return false;
-  if (extractWorkerReportInfos(msg).length > 0) return false;
-  const meta = msg.agentMeta && typeof msg.agentMeta === 'object' ? msg.agentMeta : null;
-  const origin = meta?.origin && typeof meta.origin === 'object' ? meta.origin : null;
-  const originKind = String(origin?.kind || '').toLowerCase();
-  if (originKind && !['user', 'human', 'chat', 'im', 'feishu', 'wechat', 'discord', 'desktop', 'mobile'].includes(originKind)) {
-    return false;
-  }
-  if (meta?.isScheduled || meta?.scheduled || meta?.cron || meta?.timer || meta?.autoReviewUserText) {
-    return false;
-  }
-  const rawText = typeof msg.content === 'string'
-    ? msg.content
-    : (typeof msg.content?.content === 'string' ? msg.content.content : (typeof msg.content?.text === 'string' ? msg.content.text : ''));
-  const head = String(rawText || '').trimStart();
-  if (/^\[(?:From Orca|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(head)) {
-    return false;
-  }
-  return true;
+  if (excludedTurn(msg) || reviewEnvelope(msg.agentMeta) || extractWorkerReportInfos(msg).length) return false;
+  const originKind = String(msg.agentMeta?.origin?.kind || '').toLowerCase();
+  if (originKind && !['user', 'human', 'chat', 'im', 'feishu', 'wechat', 'discord', 'desktop', 'mobile'].includes(originKind)) return false;
+  const body = typeof msg.content === 'string' ? msg.content : msg.content?.text || msg.content?.content || '';
+  return msg.content?.orcaSource !== 'lead' && !/^\s*\[From Orca\b/i.test(body);
 }
 
 function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), protectedIds = null } = {}) {
@@ -820,7 +830,7 @@ function detectUpstreamParent(messages, digest, self, historyHasMore, scope, ind
   const origin = meta?.origin;
   const content = first?.content;
   const body = typeof content === 'string' ? content : content?.content || content?.text || '';
-  const auto = meta?.autoReviewUserText?.request;
+  const auto = reviewEnvelope(meta)?.request;
   const prior = priorDispatches(messages, index, scope);
   const creator = findCanonical(index, scope, digest?.creator_bot_id || self?.creatorBotId);
   const creatorHit = creator && parent(creator.id, creator.title);
@@ -890,15 +900,21 @@ function normalizeTeamPreset(raw, idx = 0) {
 }
 
 function isDispatchTurn(m) {
-  const meta = m?.agentMeta;
-  const origin = meta?.origin;
-  if (m?.role !== 'user' || structuredReceiptStatus(m) || meta?.dispatchReceipt || origin?.dispatchReceipt ||
-      meta?.scheduled || meta?.isScheduled || meta?.cron || meta?.timer) return false;
-  if (meta?.autoReviewUserText) return Boolean(meta.autoReviewUserText.request?.delegatedText);
+  if (excludedTurn(m)) return false;
+  const origin = m.agentMeta?.origin;
+  const review = reviewEnvelope(m.agentMeta);
   const body = typeof m.content === 'string' ? m.content : m.content?.text || m.content?.content || '';
-  if (origin?.role === 'lead' || origin?.orcaRole === 'lead' || /^\s*\[From Orca Lead\]/i.test(body)) return true;
-  return origin?.role !== 'worker' && origin?.orcaRole !== 'worker' && !origin?.workerId &&
-    !/^\s*\[(?:From Orca Worker|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(body);
+  // Orca sends the same delegated-continuation envelope in both directions.
+  // Its lead inputs count; worker reports were excluded above.
+  if (origin?.role === 'lead' || origin?.orcaRole === 'lead' || m.content?.orcaSource === 'lead' ||
+      /^\s*\[From Orca Lead\]/i.test(body)) return true;
+  if (origin?.workerId) return false;
+  if (review) {
+    if (review.request?.delegatedText) return true;
+    return review.kind === 'agent-request' && !review.request &&
+      ['session','ticket','partner'].includes(origin?.kind) && !!origin.senderSessionId;
+  }
+  return !origin?.kind || ['session','ticket','partner','orca','user','human','chat','im','feishu','wechat','discord','desktop','mobile'].includes(origin.kind);
 }
 
 class BoundedMap extends Map {
@@ -3044,7 +3060,9 @@ export function createFlowEngine(deps = {}) {
     leadNode.cardSummary = leadNode.shortStatus;
     leadNode.humanSummary = buildNodeHumanSummary(leadNode, locale);
 
-    const windowHumanRounds = messages.filter(isRealHumanUserMessage).length;
+    // A middle-tier coordinator can be the visible root of its own subtree.
+    // Its incoming assignments count there, but never advance lastRealUserTurnAt.
+    const windowHumanRounds = messages.filter(upstream ? isDispatchTurn : isRealHumanUserMessage).length;
     const leadRoundCount = Math.max(1, windowHumanRounds, Number(leadRoundMeta?.minRounds || 0));
     const leadRoundCountAtLeast = Boolean(leadRoundMeta?.atLeast);
 
@@ -3285,8 +3303,8 @@ export function createFlowEngine(deps = {}) {
       roundsAtLeastBySession.set(sid, false);
       return;
     }
-    const seen = new Set();
-    let count = 0, cursor, pages = 0, truncated = false;
+    const seen = new Set(), inputs = new Set();
+    let cursor, pages = 0, truncated = false;
     try {
       do {
         pages += 1;
@@ -3298,7 +3316,9 @@ export function createFlowEngine(deps = {}) {
           truncated = true;
           break;
         }
-        count += r.data.messages.filter(isDispatchTurn).length;
+        for (const m of r.data.messages) {
+          if (isDispatchTurn(m)) inputs.add(m.id || m.clientId || m);
+        }
         const hasMore = r.data.hasMore !== false;
         cursor = hasMore ? (r.data.nextCursor || null) : null;
         if (hasMore && !cursor) { truncated = true; break; }
@@ -3306,7 +3326,7 @@ export function createFlowEngine(deps = {}) {
         if (cursor) seen.add(cursor);
       } while (cursor);
       const prevMax = roundsBySession.get(sid) || 0;
-      roundsBySession.set(sid, Math.max(prevMax, count, activity?.userTurnCount || 0));
+      roundsBySession.set(sid, Math.max(prevMax, inputs.size, activity?.userTurnCount || 0));
       roundsAtLeastBySession.set(sid, truncated);
     } catch {
       /* Retain last valid count on transient history failure. */
@@ -4632,6 +4652,9 @@ export function createFlowEngine(deps = {}) {
     let earliestTs = 0;
     let latestUserTs = 0;
     let userRoundCount = 0;
+    const tree = sessionCaches.get(scope.scopedId)?.lastSnapshot;
+    const ownLead = tree?.lead?.sessionId===scope.scopedId && !tree.upstreamSession ? tree.lead : null;
+    const countInput = ownLead ? isRealHumanUserMessage : isDispatchTurn;
 
     for (let i = 0; i < rawMsgs.length; i++) {
       const m = rawMsgs[i];
@@ -4641,7 +4664,7 @@ export function createFlowEngine(deps = {}) {
       const mid = String(m.id || `m-${i}`);
 
       if (m.role === 'user') {
-        if (isDispatchTurn(m)) userRoundCount += 1;
+        if (countInput(m)) userRoundCount += 1;
         const rawTxt = typeof m.content === 'string'
           ? m.content
           : (typeof m.content?.content === 'string' ? m.content.content : (typeof m.content?.text === 'string' ? m.content.text : ''));
@@ -4711,10 +4734,13 @@ export function createFlowEngine(deps = {}) {
       .map(item=>({...item,title:visibleText(item.title)}));
     const effectivePhase = blocked ? 'blocked' : (!isArchived && pendingInteractions.length > 0 && phase !== 'error' && phase !== 'stopped' && phase !== 'interrupted') ? 'waiting' : phase;
     const effectiveRuntimeState = ['running', 'waiting', 'queued', 'stopped', 'interrupted'].includes(effectivePhase) ? effectivePhase : 'idle';
-    const feedRoundCount = Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount);
+    // The feed only loads the newest 16 mixed messages. Reuse an already
+    // counted tree instead of reporting the visible tail as the whole session.
+    const knownRounds = ownLead?.roundCount ?? roundsBySession.get(scope.scopedId);
+    const feedRoundCount = Math.max(1, knownRounds || 0, userRoundCount);
     const feedRoundCountAtLeast = Boolean(
-      roundsAtLeastBySession.get(scope.scopedId)
-      || (!roundsBySession.has(scope.scopedId) && histRes.data.hasMore === true)
+      (ownLead ? ownLead.roundCountAtLeast : roundsAtLeastBySession.get(scope.scopedId))
+      || (knownRounds == null && histRes.data.hasMore === true)
     );
     const feedSignature = [
       role, modelDisplay?.name, feedRoundCount, feedRoundCountAtLeast ? '1' : '0', sessionUrl,
@@ -5546,7 +5572,47 @@ export function createFlowEngine(deps = {}) {
     }
   }
 
+  // Global cards do not share the current tree's worker instances. Count only
+  // visible sessions, reuse results until the host's user/message stamp changes,
+  // and never load a companion's older history beyond the first page.
+  const overviewRoundCache = new BoundedMap(256);
+  async function overviewRounds(node, meta, force) {
+    const sid = node.sessionId;
+    const human = node.kind === 'session' && !meta.parentSessionId;
+    const stamp = JSON.stringify([human,meta.latestInputId ||
+      [meta.userSendAt,meta.messageCount,meta.lastActivityAt,revisionFor(sid)]]);
+    const old = overviewRoundCache.get(sid);
+    if (!force && old?.stamp === stamp && !old.result.roundCountAtLeast) return old.result;
+    const seen = new Set(), cursors = new Set();
+    let cursor, truncated = false;
+    const matches = human ? isRealHumanUserMessage : isDispatchTurn;
+    try {
+      do {
+        const r = await hostCall('cindy_helper','get_chat_history',{
+          session_ids:[sid], roles:['user'], order:'desc', limit:120,
+          include_rewound:false, include_full_history:false, ...(cursor ? {cursor} : {}),
+        });
+        if (!r.ok || !Array.isArray(r.data?.messages)) throw Error('Incomplete history');
+        for (const m of r.data.messages) {
+          if (matches(m)) seen.add(m.id || m.clientId || m);
+        }
+        cursor = r.data.nextCursor || r.data.next_cursor;
+        if (r.data.hasMore === false || (!r.data.hasMore && !cursor)) break;
+        if (isCompanionRoot(meta) || !cursor || cursors.has(cursor) || cursors.size+1>=MAX_TURN_COUNT_PAGES) {
+          truncated = true;
+          break;
+        }
+        cursors.add(cursor);
+      } while (cursor);
+    } catch { truncated = true; }
+    const prior = human ? sessionCaches.get(sid)?.maxObservedLeadRounds : roundsBySession.get(sid);
+    const result = { roundCount:Math.max(1,seen.size,prior || 0), roundCountAtLeast:truncated };
+    overviewRoundCache.set(sid,{stamp,result});
+    return result;
+  }
+
   const handleFlowOverview = createOverview({
+    overviewRounds,
     read: (tool,args) => hostCall('cindy_helper',tool,args),
     write: (tool,args) => getCindy().host.call('cindy_helper',tool,args),
     phase: mapPhaseString, limited: mapLimited, now: getNow,

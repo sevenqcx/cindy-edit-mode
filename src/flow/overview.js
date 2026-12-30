@@ -65,7 +65,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ overviewRounds, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -151,6 +151,9 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
         const history = await must('get_chat_history',{session_ids:[t.id],roles:['user'],order:'desc',limit:1,
           include_rewound:false,include_full_history:false});
         const latest = history.messages?.[0];
+        // Retain only the last input identifier in the transient index. Tool
+        // events should not cause a full recount of unchanged user history.
+        t.latestInputId = latest?.id || latest?.clientId;
         const sender = dispatchSource(latest);
         const src = sender || (t.orcaRole==='worker' ? t.parentSessionId : '');
         if (index.has(src) && src !== t.id && n.phase !== 'queued') {
@@ -288,7 +291,10 @@ export function createOverview({ read, write, phase, pending, refresh, limited, 
     if (action === 'read') {
       if (busy) return fail();
       if (!args.force && cached && now()-cached.at<5000) return reply(cached.view);
-      if (!updating) updating = collect().then(({view}) => {
+      if (!updating) updating = collect().then(async ({view,index}) => {
+        await limited(view.nodes.filter(n=>n.sessionId),async node=>{
+          Object.assign(node,await overviewRounds(node,index.get(node.sessionId),args.force));
+        });
         cached = {at:now(),view};
         return view;
       }).finally(()=>{updating=null;});

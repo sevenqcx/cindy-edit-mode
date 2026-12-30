@@ -257,8 +257,82 @@ def run(browser,width,theme):
     assert not errors,errors
     print('PASS',width,theme,browser.version)
     page.close()
+def run_rounds(browser):
+    page=browser.new_page(viewport={'width':540,'height':760},device_scale_factor=1.5)
+    errors=[]
+    page.on('pageerror',lambda e:errors.append(str(e)))
+    page.set_default_timeout(5000)
+    page.route('**/*',shared['route'])
+    page.set_content('<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe src="https://studio.test/studio.html"></iframe>')
+    f=page.frames[1]
+    f.wait_for_function('!!window.__SIDECAR_STUDIO_TEST__')
+    f.evaluate(r"""()=>{
+      const root='main',job='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+      const listeners=[],replies=new Map();
+      let serial=0;
+      const rows=[{id:root,title:'城市记忆 · 纪录片',orcaRole:'lead'},{id:job,title:'字幕校对',parentSessionId:root}]
+        .map(x=>({...x,kind:'task',status:'active',phase:'running',source:'desktop',lastActivityAt:new Date().toISOString()}));
+      const turn=(text,meta={})=>({id:'turn-'+(++serial),role:'user',createdAt:new Date(Date.now()-50000+serial*100).toISOString(),
+        content:{text},agentMeta:{autoReviewUserText:text,delivery:'turn',...meta}});
+      const order=()=>turn('复核人名',{origin:{kind:'session',senderSessionId:root},
+        autoReviewUserText:{kind:'agent-request',request:{sessionId:root,delegatedText:'复核人名'}}});
+      const messages={[root]:[turn('检查字幕')],[job]:[order()]};
+      window.followUps=()=>{
+        messages[root].push(...Array.from({length:7},()=>turn('再检查下一场')),
+          turn('定时检查',{origin:{kind:'scheduler'},autoReviewUserText:{kind:'scheduled-continuation'}}));
+        messages[job].push(order(),turn('补查时间码'),
+          turn('复核结果',{origin:{kind:'orca',reportOutcome:'done'},autoReviewUserText:{kind:'delegated-continuation'}}));
+        messages[job].push(order());
+        for(const sessionId of [root,job])listeners.forEach(fn=>fn({type:'event',name:'did-message-created',data:{sessionId,role:'user'}}));
+      };
+      const result=structuredContent=>({structuredContent});
+      window.cindy={
+        onHostMessage(fn){listeners.push(fn)},async send(m){replies.get(m.callId)?.(m.result);replies.delete(m.callId)},
+        host:{async call(_,name,a){
+          const id=a.session_id||a.session_ids?.[0];
+          if(name==='list_sessions')return result({sessions:rows});
+          if(name==='list_tasks')return result({tasks:rows});
+          if(name==='list_session_queue')return result({session_id:id,queued_count:0,queue:[]});
+          if(name==='get_task_digest')return result({session_id:id,phase:'running',title:rows.find(r=>r.id===id)?.title});
+          if(name==='get_chat_history'){
+            const list=(messages[id]||[]).slice();
+            if(a.order!=='asc')list.reverse();
+            return result({messages:list.slice(0,a.limit),hasMore:list.length>a.limit});
+          }
+          throw Error(name);
+        }}
+      };
+      window.bridge=(tool,args)=>new Promise(resolve=>{
+        const callId='test-'+(++serial);
+        replies.set(callId,resolve);
+        listeners.forEach(fn=>fn({type:'tool-call',tool,args,callId}));
+      });
+    }""")
+    f.add_script_tag(content=(ui.parent/'main.js').read_text())
+    f.locator('#flow-refresh-btn').click()
+    lead=f.locator('.wf-lead-card .wf-meta-pill')
+    job=f.locator('.wf-card .wf-meta-pill').first
+    assert lead.inner_text()=='第 1 轮'
+    assert job.inner_text()=='第 1 轮'
+    f.evaluate('followUps()')
+    f.locator('#flow-refresh-btn').click()
+    f.wait_for_function("document.querySelector('.wf-lead-card .wf-meta-pill')?.innerText==='第 8 轮'")
+    assert job.inner_text()=='第 4 轮',job.inner_text()
+    if '--capture' in argv:
+        page.screenshot(path=str(ui.parent.parent/'tests'/'overview-rounds.png'))
+    f.locator('.wf-card').first.dblclick()
+    assert f.locator('.wf-feed-head .wf-meta-pill').inner_text()=='第 4 轮'
+    f.locator('[data-flow-action=close-feed]').click()
+    f.locator('#wf-scope button').last.click()
+    f.wait_for_function("document.querySelector('[data-node-id=global-main] .wf-meta-pill')?.innerText==='第 8 轮'")
+    assert f.locator('[data-feed-session^=bbbb] .wf-meta-pill').first.inner_text()=='第 4 轮'
+    assert not errors,errors
+    print('Chromium rounds PASS: 1 → 8 lead, 1 → 4 ticket on current, global and ticket feed')
+    page.close()
+
 with sync_playwright() as pw:
     browser=pw.chromium.launch()
+    run_rounds(browser)
     for width,theme in [(1040,'light'),(540,'light'),(420,'dark'),(480,'light')]:
         run(browser,width,theme)
     if '--preview' in argv:

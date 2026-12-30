@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node scripts/test-archive.mjs && node scripts/test-doc-safety.mjs && node scripts/test-workflow.mjs && node tests/flow-overview.mjs && node tests/flow-feed-text.mjs"
+    "test": "node scripts/test-archive.mjs && node scripts/test-doc-safety.mjs && node scripts/test-workflow.mjs && node tests/flow-overview.mjs && node tests/flow-feed-text.mjs && node tests/flow-real-turns.mjs"
   },
   "dependencies": {
     "esbuild": "^0.25.0",
