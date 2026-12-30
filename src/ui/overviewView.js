@@ -134,7 +134,7 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
     return {title:t('合流队列','Shared queue')+' ('+m.rows.length+')',rows,trigger,footer};
   }
   async function read(force=false) {
-    if (!scope || busy || (!force && Date.now()-lastRead<4500)) return;
+    if ((!scope && !state.globalOnly) || busy || (!force && Date.now()-lastRead<4500)) return;
     lastRead=Date.now();
     const gen=++generation;
     let data;

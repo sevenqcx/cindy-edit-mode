@@ -7,3 +7,6 @@ plugin/ui/pdf-engine.mjs
 plugin/ui/md-engine.mjs
 plugin/ui/studio.css
 tests/overview-preview.html
+plugin/ui/chancery.html
+plugin/ui/chancery.css
+plugin/ui/chancery.js

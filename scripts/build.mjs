@@ -155,3 +155,22 @@ await buildWorker();
 await buildPdfEngine();
 await buildMdEngine();
 await buildUi();
+
+async function buildChancery() {
+  const dir = path.join(pluginDir, 'ui');
+  const source = file => path.join(root, 'src/ui', file);
+  fs.copyFileSync(source('chancery.html'), path.join(dir,'chancery.html'));
+  // Adapt the shared MCP stylesheet to Cindy's injected scheme, including when
+  // the host disagrees with the OS. Do not shadow the host's color-scheme.
+  const base = fs.readFileSync(source('styles.css'),'utf8')
+    .replace('color-scheme: light dark;', '')
+    .replaceAll('@media (prefers-color-scheme: dark) {\n  :root:not([style*="color-scheme: light"])', '@media all {\n  :root[data-scheme="dark"]')
+    .replaceAll(':root:not([style*="color-scheme: light"])', ':root[data-scheme="dark"]')
+    .replaceAll(':root[style*="color-scheme: dark"]', ':root[data-scheme="dark"]');
+  const css = base + '\n' + fs.readFileSync(source('chancery.css'),'utf8');
+  const result = await esbuild.transform(css,{loader:'css',minify:true,charset:'utf8'});
+  fs.writeFileSync(path.join(dir,'chancery.css'),result.code);
+  await esbuild.build({entryPoints:[source('chancery.js')],outfile:path.join(dir,'chancery.js'),
+    bundle:true,format:'iife',platform:'browser',target:'es2022',minify:true,charset:'utf8'});
+}
+await buildChancery();

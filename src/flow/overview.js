@@ -66,7 +66,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ completionConflict, partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -232,11 +232,20 @@ export function createOverview({ completionConflict, partnerName, visible: isOpe
         }
       }
     }
-    // Include quiet partners only in the display. Never grant them queue or
-    // archive eligibility based on recency, selection or display names.
-    if (display) for (const [id,n] of nodes) {
-      if (n.kind==='partner' && (id===foreground() || isOpen(id) || index.get(id).isCurrent ||
-          (n.lastActivityAt>0 && n.lastActivityAt>=now()-86400000))) active.add(id);
+    // Walk verified parent links beyond the direct sender. An idle intermediate
+    // ticket can still connect a busy descendant to its companion. Display only.
+    if (display) for (const id of active) {
+      const n=nodes.get(id);
+      if (n.kind==='partner') continue;
+      const parent=index.get(id).parentSessionId;
+      if (!parent || parent===id || !nodes.has(parent)) continue;
+      const p=nodes.get(parent);
+      if (!active.has(parent)) {
+        active.add(parent);
+        p.phase=n.phase==='queued' ? 'queued' : 'running';
+        p.isCoordinating=true;
+      }
+      edges.push([p.id,n.id]);
     }
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {
@@ -347,7 +356,7 @@ export function createOverview({ completionConflict, partnerName, visible: isOpe
         // unrelated historical sessions, or infer success from inactivity.
         const prior=cached?.view.nodes.find(n=>n.id===id);
         const finished=index.get(prior?.sessionId);
-        if (prior && finished && phase(finished.phase)==='done' && !finished.errored &&
+        if (prior && prior.kind!=='partner' && finished && phase(finished.phase)==='done' && !finished.errored &&
             !view.nodes.some(n=>n.id===id)) {
           view.nodes.push({...prior,phase:'done',isCoordinating:false,pendingInteractions:[],
             lastActivityAt:stampMs(finished.lastActivityAt)});

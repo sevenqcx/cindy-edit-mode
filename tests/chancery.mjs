@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { serveChancery } from '../src/main/chanceryBridge.js';
+
+const file = path => fs.readFileSync(new URL('../plugin/'+path,import.meta.url),'utf8');
+const manifest = JSON.parse(file('ghost.json'));
+assert.equal(manifest.mainView.title,'中书省');
+assert.deepEqual(manifest.agent.hostTools,['history','control']);
+assert.equal(manifest.mcpApps.ui.resources[0].file,'ui/studio.html');
+const html = file(manifest.mainView.html);
+assert.match(html,/name="color-scheme" content="light dark"/);
+assert.doesNotMatch(html,/wf-scope|flow-task-btn|studio-mode-switch|doc-popover/);
+for (const path of ['ui/chancery.js','ui/chancery.css',manifest.mainView.navIcon]) assert(file(path).length);
+assert.match(file(manifest.mainView.navIcon),/stroke-width="1.75"/);
+assert.match(file(manifest.mainView.navIcon),/prefers-color-scheme:dark/);
+
+const replies=[], channel={postMessage:m=>replies.push(m)};
+let calls=0;
+serveChancery({async handleFlowOverview(){ calls++; return {ok:true,payload:{changed:true}}; }},channel);
+const send = (tool, args, id='a'.repeat(32))=>channel.onmessage({data:{type:'request',id,tool,args}});
+for (const tool of ['studio_write','flow_launch_team','constructor','__proto__']) await send(tool,{});
+await send('flow_overview',{action:'delete'});
+await send('flow_overview',{action:'cancel'},'');
+assert.equal(replies.length,0);
+await Promise.all([1,2,3].map(()=>send('flow_overview',{action:'cancel'})));
+assert.equal(calls,1);
+assert.equal(replies.filter(m=>m.type==='reply' && m.payload.changed).length,1);
+console.log('Chancery manifest, assets, RPC allowlist and duplicate suppression PASS');

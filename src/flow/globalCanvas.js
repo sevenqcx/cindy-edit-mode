@@ -12,9 +12,14 @@ export function globalCanvas(view, workers, expanded, saved = []) {
     byId.get(a).children.push(byId.get(b));
     incoming.add(b);
   }
-  const rank = new Map((saved.length ? saved : view.groups.flatMap(rows=>rows[0])).map((id,i)=>[id,i]));
+  const rank = new Map(view.groups.flatMap(rows=>rows[0]).map((id,i)=>[id,i]));
+  const custom = new Map(saved.map((id,i)=>[id,i]));
+  // Explicit drags take precedence, including after relocking. Unranked
+  // roots retain the original group order within each kind.
   const roots = [...byId.values()].filter(n=>!incoming.has(n.id))
-    .sort((a,b)=>(rank.get(a.id) ?? Infinity)-(rank.get(b.id) ?? Infinity));
+    .sort((a,b)=> (custom.get(a.id) ?? Infinity)-(custom.get(b.id) ?? Infinity)
+      || Number(b.kind==='partner')-Number(a.kind==='partner')
+      || (rank.get(a.id) ?? Infinity)-(rank.get(b.id) ?? Infinity));
   const visible = new Set(roots);
   for (const n of visible) {
     const descendants = new Set(n.children);

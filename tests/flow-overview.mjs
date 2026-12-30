@@ -211,18 +211,27 @@ console.log('Overview PASS: DAG, active-only, shared queue, approvals, protected
 }
 console.log('Independent queue drawer PASS: exclusivity, permissions, explicit confirmation only');
 
-// Active and open partners survive the age cut. Cold/archived partners never leak in.
+// Activity and live ancestry only. Neither focus nor recency is work.
 {
   const f=setup(), now=Date.now();
-  for (const [id,phase,hours] of [['recent','idle',23],['cold','idle',25],['open','idle',72],
+  for (const [id,phase,hours] of [['recent','idle',1],['current','completed',1],['owner','idle',50],['waiting','waiting',1],['cold','idle',25],['open','idle',72],
     ['hot','running',72],['bad','error',72],['queue','queued',72],['gone','running',1]]) {
     f.tasks.push({id,phase,kind:'companion',companion:{role:'canonical',id,name:'P'+id},
       status:id==='gone'?'archived':'active',lastActivityAt:now-3600000*hours});
   }
   f.visible='open';
+  f.get('current').isCurrent=true;
+  f.tasks.push({...f.get('other'),id:'middle',parentSessionId:'owner',phase:'completed'},
+    {...f.get('other'),id:'leaf',parentSessionId:'middle'});
+  Object.assign(f.get('b'),{kind:'companion',companion:{id:'merge',role:'canonical'}});
   const view=await f.run('read');
   assert.deepEqual(view.nodes.filter(n=>n.kind==='partner').map(n=>n.sessionId).sort(),
-    ['approval','bad','hot','open','queue','recent']);
+    ['approval','b','bad','hot','owner','queue','waiting']);
+  assert(view.links.some(([a,b])=>a==='global-owner' && b==='global-middle'));
+  assert(view.links.some(([a,b])=>a==='global-b' && b==='global-job'));
+  f.get('leaf').phase=f.get('hot').phase='completed';
+  const ended=await f.run('read',{force:true,id:'global-hot'});
+  assert(!ended.nodes.some(n=>['owner','hot'].includes(n.sessionId)));
   assert(!view.nodes.some(n=>n.kind==='partner' && view.links.some(([,id])=>id===n.id)));
 }
 
@@ -251,10 +260,18 @@ for (const risk of ['none','ticket','worker','pinned','current','liveChild','rac
     assert.deepEqual(f.writes,[['complete_sessions',{session_ids:['fresh']}]]);
   } else assert.deepEqual(f.writes,[],risk);
 }
-console.log('Global partner recency, single completion, ownership and race guards PASS');
+console.log('Global partner activity, single completion, ownership and race guards PASS');
 
 import {globalCanvas,GLOBAL_KEY,revealAncestors} from '../src/flow/globalCanvas.js';
 import {createDismissStore} from '../src/flow/dismissStore.js';
+{
+  const nodes=['a','p1','b','p2'].map(id=>({id,kind:id.startsWith('p')?'partner':'session'}));
+  const v={...overviewLayout(nodes,[]),nodes,merges:[]};
+  const order=saved=>globalCanvas(v,nodes,new Set(),saved).groups.flatMap(g=>g[0]);
+  assert.deepEqual(order([]),['p1','p2','a','b']);
+  assert.deepEqual(order(['old']),['p1','p2','a','b']);
+  assert.deepEqual(order(['b','p2','a','p1']),['b','p2','a','p1']);
+}
 {
   const nodes=['a','b','c','job','qa'].map(id=>({id,sessionId:id,phase:id==='qa'?'waiting':'running'}));
   const links=[['a','job'],['c','job'],['job','qa']];

@@ -1,8 +1,12 @@
 // Sidecar Studio - sandboxed main.js bridge between MCP Apps UI, Node worker, and Cindy host tools.
+import { serveChancery } from './chanceryBridge.js';
 import { createFlowEngine } from '../flow/flowEngine.js';
 
 const flowEngine = createFlowEngine({ foregroundSeqBase: Date.now(), isVisible: id => activeConsumerSessions.has(id),
   visibleRevision: () => titlebarConsumerRevision });
+
+const notifyChancery = typeof BroadcastChannel === 'function'
+  ? serveChancery(flowEngine, new BroadcastChannel('sidecar.chancery.v1')) : null;
 
 function replyOk(callId, structuredContent, textSummary = 'OK', extra = {}) {
   return cindy.send({
@@ -1740,7 +1744,9 @@ cindy.onHostMessage((msg) => {
     syncTitlebarVisibility(msg.consumers);
     return;
   }
+  if (msg?.type === 'host-context-changed') notifyChancery?.('locale');
   if (msg?.type === 'companions-changed') {
+    notifyChancery?.();
     flowEngine.handleCompanionsChanged(msg);
     return;
   }
@@ -1766,6 +1772,7 @@ cindy.onHostMessage((msg) => {
       if (dirtyCorpus.size > 128) dirtyCorpus.delete(dirtyCorpus.values().next().value);
     }
     flowEngine.handleHostEvent(msg);
+    notifyChancery?.();
   }
 });
 

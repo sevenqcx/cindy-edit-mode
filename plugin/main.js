@@ -1,4 +1,47 @@
 (() => {
+  // src/main/chanceryBridge.js
+  function serveChancery(engine, channel) {
+    const routes = /* @__PURE__ */ new Map([
+      ["flow_overview", engine.handleFlowOverview],
+      ["flow_worker_detail", engine.handleFlowWorkerDetail],
+      ["flow_node_feed", engine.handleFlowNodeFeed],
+      ["flow_open_session", engine.handleFlowOpenSession],
+      ["flow_interaction_detail", engine.handleFlowInteractionDetail],
+      ["flow_interaction_answer", engine.handleFlowInteractionAnswer]
+    ]);
+    const seen = /* @__PURE__ */ new Map();
+    channel.onmessage = async ({ data }) => {
+      const { type, id, tool, args } = data || {};
+      if (type !== "request" || typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id) || !routes.has(tool) || !args || Object.getPrototypeOf(args) !== Object.prototype || tool === "flow_overview" && !["read", "preview", "dismiss", "cancel", "complete"].includes(args.action)) return;
+      const now = Date.now();
+      for (const [key2, expiry] of seen) if (expiry < now) seen.delete(key2);
+      channel.postMessage({ type: "ack", id });
+      if (seen.has(id)) return;
+      if (seen.size >= 1024) {
+        channel.postMessage({ type: "reply", id, error: "Busy" });
+        return;
+      }
+      seen.set(id, now + 9e4);
+      try {
+        const result = await routes.get(tool)(args);
+        if (!result?.ok) throw Error(result?.message || "Unavailable");
+        channel.postMessage({ type: "reply", id, payload: result.payload });
+      } catch (e) {
+        channel.postMessage({ type: "reply", id, error: String(e?.message || "Unavailable") });
+      }
+    };
+    let scheduled = false;
+    return function notify(type = "invalidate") {
+      if (type === "locale") return channel.postMessage({ type });
+      if (scheduled) return;
+      scheduled = true;
+      setTimeout(() => {
+        scheduled = false;
+        channel.postMessage({ type });
+      }, 800);
+    };
+  }
+
   // src/flow/workerName.js
   function parseWorkerTitle(title) {
     if (typeof title !== "string") return { role: "", label: "" };
@@ -314,7 +357,7 @@
     }
     return { groups, links };
   }
-  function createOverview({ completionConflict, partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+  function createOverview({ completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
     let cached, updating, busy = false;
     const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
     const must = async (tool, args) => {
@@ -502,8 +545,18 @@
           }
         }
       }
-      if (display) for (const [id, n] of nodes) {
-        if (n.kind === "partner" && (id === foreground() || isOpen(id) || index.get(id).isCurrent || n.lastActivityAt > 0 && n.lastActivityAt >= now() - 864e5)) active.add(id);
+      if (display) for (const id of active) {
+        const n = nodes.get(id);
+        if (n.kind === "partner") continue;
+        const parent = index.get(id).parentSessionId;
+        if (!parent || parent === id || !nodes.has(parent)) continue;
+        const p = nodes.get(parent);
+        if (!active.has(parent)) {
+          active.add(parent);
+          p.phase = n.phase === "queued" ? "queued" : "running";
+          p.isCoordinating = true;
+        }
+        edges.push([p.id, n.id]);
       }
       const visible = [...active].map((id) => nodes.get(id));
       for (const refs of shared.values()) {
@@ -616,7 +669,7 @@
         if (!updating) updating = collect(false, true).then(async ({ view, index }) => {
           const prior = cached?.view.nodes.find((n) => n.id === id);
           const finished = index.get(prior?.sessionId);
-          if (prior && finished && phase(finished.phase) === "done" && !finished.errored && !view.nodes.some((n) => n.id === id)) {
+          if (prior && prior.kind !== "partner" && finished && phase(finished.phase) === "done" && !finished.errored && !view.nodes.some((n) => n.id === id)) {
             view.nodes.push({
               ...prior,
               phase: "done",
@@ -6184,7 +6237,6 @@ ${String(tasks[i] || "")}`.trim() : brief;
         if (!isCompanionRoot(t) && !(t.kind === "companion" && !t.parentSessionId)) return "";
         return resolveCompanionDisplayName({ ...t, taskKind: "companion" }) || t.title || t.id;
       },
-      visible: (id) => !!deps.isVisible?.(id),
       async firstDispatch(id, force = false) {
         const first = await openingMessage(id, force);
         if (!isDispatchTurn(first) || !["session", "ticket"].includes(first.agentMeta?.origin?.kind)) return "";
@@ -6237,6 +6289,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
     isVisible: (id) => activeConsumerSessions.has(id),
     visibleRevision: () => titlebarConsumerRevision
   });
+  var notifyChancery = typeof BroadcastChannel === "function" ? serveChancery(flowEngine, new BroadcastChannel("sidecar.chancery.v1")) : null;
   function replyOk(callId, structuredContent, textSummary = "OK", extra = {}) {
     return cindy.send({
       type: "tool-result",
@@ -7794,7 +7847,9 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
       syncTitlebarVisibility(msg.consumers);
       return;
     }
+    if (msg?.type === "host-context-changed") notifyChancery?.("locale");
     if (msg?.type === "companions-changed") {
+      notifyChancery?.();
       flowEngine.handleCompanionsChanged(msg);
       return;
     }
@@ -7810,6 +7865,7 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         if (dirtyCorpus.size > 128) dirtyCorpus.delete(dirtyCorpus.values().next().value);
       }
       flowEngine.handleHostEvent(msg);
+      notifyChancery?.();
     }
   });
   if (typeof cindy.ping === "function") {

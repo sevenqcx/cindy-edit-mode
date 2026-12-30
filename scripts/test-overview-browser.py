@@ -23,6 +23,8 @@ host=r"""()=>{
   ].map(([id,title,phase,action])=>({id,title,phase,action,kind:'task',source:'desktop',
     status:'active',lastActivityAt:'2026-12-30T03:00:00Z',queuedCount:0}));
   const byId=id=>meta.find(t=>t.id===id);
+  meta.push({id:'quiet',kind:'companion',companion:{id:'quiet',role:'canonical'},title:'闲置伙伴',
+    phase:'idle',isCurrent:true,status:'active',source:'desktop',lastActivityAt:new Date(Date.now()-3600000).toISOString()});
   window.meta=meta;
   Object.assign(byId('film'),{kind:'companion',companion:{id:'comp-film',role:'canonical',name:'知微'}});
   Object.assign(byId('approve'),{waiting:true,companion:{id:'comp-1',role:'clone'}});
@@ -179,19 +181,26 @@ def run(browser,width,theme):
     assert not f.locator('.wf-card[draggable=true]').count()
     lock.click()
     assert f.locator('.wf-card[draggable=true]').count()==4
+    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-film'
+    assert not f.locator('[data-node-id=global-quiet]').count()
+    # Adjacent targets are reachable together even in the narrow sidebar.
     a=f.locator('[data-node-id=global-main]')
-    b=f.locator('[data-node-id=global-second]')
+    b=partner
     a.locator('.wf-role-name').drag_to(b.locator('.wf-role-name'))
-    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-second'
+    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-main'
     assert not f.locator('.flow-drawer').count()
     lock.click()
     f.locator('#wf-scope button').first.click()
     assert coords()==before
     f.locator('#wf-scope button').last.click()
     assert coords()==before
-    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-second'
+    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-main'
     for id in ['main','second','third','film','job']:toggle(id)
-    assert f.locator('.wf-line').count()==2
+    # The independent film branch now lies between the shared job's roots.
+    # The canvas combines overlapping ranges without moving the partner.
+    assert f.locator('.wf-line').count()==1
+    assert f.locator('.wf-layer').first.locator('.wf-card').evaluate_all(
+        'cards=>cards.map(c=>c.dataset.nodeId)')==['global-main','global-film','global-second','global-third']
     assert f.locator('.wf-global .wf-card').count()==7
     assert f.locator('.wf-global .wf-wires-svg > *').count()==5
     assert f.evaluate("""()=>{const boxes=[...document.querySelectorAll('.wf-card')].map(e=>e.getBoundingClientRect());return boxes.every((a,i)=>boxes.slice(i+1).every(b=>a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top))}""")
@@ -570,36 +579,37 @@ def worker_names(browser,width,theme):
     print('L2 names, old error reopen and single completion PASS',width,theme)
     page.close()
 
-with sync_playwright() as pw:
-    browser=pw.chromium.launch()
-    run_rounds(browser)
-    for tail in ('receipt','worker','human'):
-        run_rounds(browser,420 if tail=='human' else 1040,tail)
-    for width,theme in [(1040,'light'),(420,'dark'),(1040,'dark'),(420,'light'),(540,'light'),(480,'light')]:
-        if width in (420,1040):worker_names(browser,width,theme)
-        run(browser,width,theme)
-    if '--preview' in argv:
-        # Self-contained local file. The SDK and all task data are synthetic.
-        sdk_url='data:text/javascript;base64,'+b64encode(shared['sdk'].encode()).decode()
-        html=shared['html'].replace('/sdk.js',sdk_url).replace('<link rel="stylesheet" href="./studio.css">','<style>'+(ui/'studio.css').read_text()+'</style>')
-        setup='('+host+')();'+(ui.parent/'main.js').read_text()
-        html=html.replace('</head>', '<script>'+setup.replace('</script','<\\/script')+'</script></head>')
-        dest=ui.parent.parent/'tests'/'overview-preview.html'
-        dest.write_text(html)
-        page=browser.new_page()
-        page.goto(dest.as_uri())
-        page.locator('.wf-merge-label').first.wait_for(timeout=4000)
-        page.locator('#wf-scope button').last.click()
-        page.locator('[data-toggle-node-id=global-main]').click()
-        page.locator('[data-toggle-node-id=global-film]').click()
-        page.locator('.wf-forest .wf-approve-seal').wait_for(timeout=4000)
-        page.locator('[data-node-id=global-job] [data-flow-action=merge-open]').click()
-        assert page.locator('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').count()==3
-        assert page.locator('[data-merge-queue] .wf-restore-btn').all_inner_texts()==['撤回','撤回']
-        page.locator('[data-flow-action=merge-cancel]').last.click()
-        assert page.evaluate('writes.length===0')
-        page.locator('[data-flow-action=merge-confirm]').click()
-        page.wait_for_function("queue.length===1 && document.querySelectorAll('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').length===2")
-        assert page.evaluate("writes.length===1 && writes[0][0]==='cancel_session_queued_message' && queue[0].source_label==='second'")
-        print('Offline preview PASS',dest)
-    browser.close()
+if __name__ == '__main__':
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch()
+        run_rounds(browser)
+        for tail in ('receipt','worker','human'):
+            run_rounds(browser,420 if tail=='human' else 1040,tail)
+        for width,theme in [(1040,'light'),(420,'dark'),(1040,'dark'),(420,'light'),(540,'light'),(480,'light')]:
+            if width in (420,1040):worker_names(browser,width,theme)
+            run(browser,width,theme)
+        if '--preview' in argv:
+            # Self-contained local file. The SDK and all task data are synthetic.
+            sdk_url='data:text/javascript;base64,'+b64encode(shared['sdk'].encode()).decode()
+            html=shared['html'].replace('/sdk.js',sdk_url).replace('<link rel="stylesheet" href="./studio.css">','<style>'+(ui/'studio.css').read_text()+'</style>')
+            setup='('+host+')();'+(ui.parent/'main.js').read_text()
+            html=html.replace('</head>', '<script>'+setup.replace('</script','<\\/script')+'</script></head>')
+            dest=ui.parent.parent/'tests'/'overview-preview.html'
+            dest.write_text(html)
+            page=browser.new_page()
+            page.goto(dest.as_uri())
+            page.locator('.wf-merge-label').first.wait_for(timeout=4000)
+            page.locator('#wf-scope button').last.click()
+            page.locator('[data-toggle-node-id=global-main]').click()
+            page.locator('[data-toggle-node-id=global-film]').click()
+            page.locator('.wf-forest .wf-approve-seal').wait_for(timeout=4000)
+            page.locator('[data-node-id=global-job] [data-flow-action=merge-open]').click()
+            assert page.locator('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').count()==3
+            assert page.locator('[data-merge-queue] .wf-restore-btn').all_inner_texts()==['撤回','撤回']
+            page.locator('[data-flow-action=merge-cancel]').last.click()
+            assert page.evaluate('writes.length===0')
+            page.locator('[data-flow-action=merge-confirm]').click()
+            page.wait_for_function("queue.length===1 && document.querySelectorAll('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').length===2")
+            assert page.evaluate("writes.length===1 && writes[0][0]==='cancel_session_queued_message' && queue[0].source_label==='second'")
+            print('Offline preview PASS',dest)
+        browser.close()

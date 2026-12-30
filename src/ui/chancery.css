@@ -1,0 +1,46 @@
+:root {
+  --color-background-secondary: var(--panel-bg, light-dark(#f7f7f5, #111317));
+  --color-background-primary: var(--surface, light-dark(#fff, #181b21));
+  --color-text-primary: var(--text-primary, light-dark(#17191e, #eef1f6));
+  --color-text-secondary: var(--text-secondary, light-dark(#636b78, #adb5c3));
+  --color-border-primary: var(--border-default, light-dark(#10182814, #ffffff20));
+  --color-accent-primary: light-dark(#2563eb, #80afff);
+}
+body.editor-shell { height: 100%; }
+body .topbar { padding: 0 18px; gap: 6px; height: 46px; white-space: nowrap; }
+h1 { display:flex; align-items:center; gap:7px; font-size:15px; font-weight:650; margin:0 6px 0 0; }
+#active, #waiting {
+  font-size: 12px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 8px;
+  border-radius: 99px;
+  color: var(--text-1);
+  background: var(--surface-1);
+}
+#active.live { color: var(--flow-ok); background: var(--flow-ok-soft); }
+#waiting.live { color: var(--flow-rev); background: var(--flow-rev-soft); }
+.topbar .flow-top-icon-btn { width:32px; height:32px; }
+@media (width < 440px) {
+  body .topbar { padding:0 6px; }
+  .topbar-left, .topbar-right { gap:3px; }
+  h1 { font-size:14px; margin:0; }
+  h1 img { display:none; }
+  #active, #waiting { padding:1px 4px; font-size:11px; }
+}
+/* insertCSS can change the effective scheme without a DOM mutation.
+   A non-painted outline signals it on the first frame, even with a fixed OS theme. */
+:root {
+  outline-color: light-dark(black, white);
+  transition: outline-color 1ms;
+  --color-background-tertiary: var(--surface-chip, light-dark(#e8eaee, #292e39));
+}
+:root[data-scheme] {
+  --surface-1: var(--surface-chip, light-dark(#f2f3f5, #20242c));
+  --paper-bg: var(--surface-elevated, light-dark(#fff, #181b21));
+}
+.wf-global .wf-approve-seal {
+  background: light-dark(#c91d38, #ba203a);
+  box-shadow: 0 2px 8px var(--flow-rev-soft);
+  animation: none;
+}

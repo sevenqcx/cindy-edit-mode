@@ -1,10 +1,12 @@
 # 协同编辑台
 
+Open **Chancery** in the left navigation to view all active workflows and pending decisions. The right sidebar retains session switching and document editing.
+
 **协同编辑台** (formerly 「编辑模式」) is a persistent global right-sidebar studio for Cindy combining a **live multi-agent workflow canvas** with a **minimalist editorial multi-format document editor**—supporting Word (`.docx`), Markdown (`.md`), TXT scripts (`.txt`), SRT subtitles (`.srt`), HTML reports (`.html`/`.htm`), and read-only PDF review (`.pdf`) without leaving your conversation.
 
 ## Key Features
 
-All starts with one card per root. Expand each level in place. Unlock to reorder roots and lock to keep that order. Violet cards identify active, open or recently active (24 hours) partners. Hide a card from its details and restore it from Completed. Partners and workers are hidden locally. Eligible completed tickets and chats can also be archived or marked handled.
+All starts with one card per root. Expand each level in place. Unlock to reorder roots and lock to keep that order. Violet partner cards appear only for work or pending issues on the partner or its descendants. Partners come first unless you set a custom order. Hide a card from its details and restore it from Completed. Partners and workers are hidden locally. Eligible completed tickets and chats can also be archived or marked handled.
 
 Click the shared chat chip to see the queue in execution order. Double-click a source row for its activity. Only eligible queued messages can be withdrawn. Review the list before closing completed source chats. Double-click a ticket for a locally generated summary and round count starting at one.
 
@@ -48,4 +50,4 @@ Click the shared chat chip to see the queue in execution order. Double-click a s
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send notice and an independent opt-in checkbox for recent chat context directly above the submit button; nothing is sent until you explicitly submit.
   - Version 3.12 adds task control (`control`). Hiding a finished independent ticket also marks it complete in the inbox. Pinned, worktree, IM-linked and active automation tasks stay unarchived. Workers and unfinished branches are hidden on the canvas only. Restore returns the card to the canvas without reopening the task.
-  - Version 3.14.0 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.
+  - Version 3.15.0 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.

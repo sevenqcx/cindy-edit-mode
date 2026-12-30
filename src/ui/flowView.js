@@ -620,6 +620,8 @@ function measureRelativeBox(el, ancestor) {
 
 export function createFlowViewController({
   stageEl,
+  globalOnly = false,
+  onOverview,
   taskBtnEl,
   taskLabelEl,
   taskDotEl,
@@ -648,6 +650,8 @@ export function createFlowViewController({
   let lastOverlayHtml = '';
   let wirePaintCount = 0;
   const state = {
+    globalOnly,
+    global: globalOnly,
     globalExpanded: new Set(),
     active: false,
     sessionId: '',
@@ -1791,7 +1795,7 @@ export function createFlowViewController({
               ${workerHere(node) ? '' : uiIcon('arrow', 12)}
             </button>
           ` : ''}
-          ${relatedDoc ? `
+          ${!globalOnly && relatedDoc ? `
             <button type="button" class="flow-act-btn" data-flow-action="open-doc" data-doc-path="${esc(relatedDoc)}">
               ${uiIcon('doc', 12)}<span>${esc(txt.btnOpenDoc)}</span>
             </button>
@@ -1854,7 +1858,7 @@ export function createFlowViewController({
                   ` : ''}
                   <span class="wf-meta-pill">${esc(txt.roundBadge(wRounds))}</span>
                   ${rel ? `<span class="wf-wrapped-time">${esc(rel)}</span>` : ''}
-                  ${w.relatedDocPath ? `
+                  ${!globalOnly && w.relatedDocPath ? `
                     <button type="button" class="wf-wrapped-act" data-flow-action="open-doc" data-doc-path="${esc(w.relatedDocPath)}" title="${esc(w.relatedDocPath)}">${uiIcon('doc', 11)}</button>
                   ` : ''}
                   ${w.sessionUrl ? `
@@ -2013,7 +2017,7 @@ export function createFlowViewController({
           ${renderApprovalBlock(feedNode, { inModal: true, extraSource: data, sessionUrl })}
           <div class="wf-feed-foot">
             <div class="wf-feed-foot-left">
-              ${primaryDoc ? `
+              ${!globalOnly && primaryDoc ? `
                 <button type="button" class="wf-doc-link-btn wf-feed-doc-btn" data-flow-action="feed-open-doc" data-doc-path="${esc(primaryDoc)}" title="${esc(primaryDoc)}">
                   ${uiIcon('doc', 12)}<span>${esc(formatShortDocName(primaryDoc, 18))}</span>
                 </button>
@@ -2325,6 +2329,7 @@ export function createFlowViewController({
 
   function renderGlobal(width) {
     const raw=state.overview;
+    onOverview?.(raw);
     const {snapshot,wokenIds}=dismissStore.applyToSnapshot(GLOBAL_KEY,{workers:raw?.nodes || [],wrappedWorkers:[]});
     for (const id of wokenIds) revealAncestors(id,raw.links,state.globalExpanded);
     const view=raw && globalCanvas(raw,snapshot.workers,state.globalExpanded,readSavedOrder(GLOBAL_KEY));
@@ -3021,6 +3026,25 @@ export function createFlowViewController({
   }
 
   function refreshSnapshot(force = false, { isPollTick = false } = {}) {
+    if (globalOnly) {
+      // No foreground context, document polling or session snapshots in Chancery.
+      if (state.inFlightPromise) {
+        if (force) state.pendingForce = true;
+        return state.inFlightPromise;
+      }
+      if (force) setRefreshSpinning(true);
+      state.inFlightPromise = overview.read(force).finally(() => {
+        state.inFlightPromise = null;
+        setRefreshSpinning(false);
+        if (!state.active) return;
+        if (state.pendingForce) {
+          state.pendingForce = false;
+          return refreshSnapshot(true);
+        }
+        scheduleNextPoll(5100);
+      });
+      return state.inFlightPromise;
+    }
     const sid = effectiveSessionId();
     // In-flight dedupe: merge concurrent flow_snapshot queries for the same session!
     if (state.inFlight && state.inFlightPromise && state.inFlightSid === sid) {
@@ -4072,6 +4096,7 @@ export function createFlowViewController({
       resetPollBackoff({ immediate: true, force: false });
     },
     setContext(sessionId, workingDir) {
+      if (globalOnly) return;
       const nextSid = typeof sessionId === 'string' ? sessionId.trim() : '';
       const nextDir = typeof workingDir === 'string' ? workingDir.trim() : '';
       const changed = nextSid && nextSid !== state.sessionId;
@@ -4101,6 +4126,7 @@ export function createFlowViewController({
       updateHeaderIndicators();
     },
     followForegroundSession(sessionId, workingDir = '') {
+      if (globalOnly) return;
       const nextSid = typeof sessionId === 'string' ? sessionId.trim() : '';
       const nextDir = typeof workingDir === 'string' ? workingDir.trim() : '';
       if (!nextSid) return;

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>中书省</title>
+  <link rel="stylesheet" href="./chancery.css">
+  <script defer src="./chancery.js"></script>
+</head>
+<body class="editor-shell">
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1><img src="../assets/nav.svg" alt="" width="18" height="18"><span id="title">中书省</span></h1>
+      <span id="active"></span><span id="waiting"></span>
+    </div>
+    <div class="topbar-right">
+      <button id="flow-lock-btn" class="flow-top-icon-btn" type="button"></button>
+      <button id="flow-refresh-btn" class="flow-top-icon-btn" type="button" title="刷新工作流">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13 7a5 5 0 1 0-1.1 4.2M13 3.5V7H9.5"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <main id="flow-stage-container" class="flow-stage-container"></main>
+</body>
+</html>

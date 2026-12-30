@@ -5697,7 +5697,6 @@ export function createFlowEngine(deps = {}) {
       if (!isCompanionRoot(t) && !(t.kind==='companion' && !t.parentSessionId)) return '';
       return resolveCompanionDisplayName({...t,taskKind:'companion'}) || t.title || t.id;
     },
-    visible: id=>!!deps.isVisible?.(id),
     async firstDispatch(id, force=false) {
       const first = await openingMessage(id,force);
       if (!isDispatchTurn(first) || !['session','ticket'].includes(first.agentMeta?.origin?.kind)) return '';
