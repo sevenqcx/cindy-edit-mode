@@ -3422,6 +3422,35 @@ function markStaleStashEntriesForActiveDoc(file) {
   }
 }
 
+function deductConfirmedStashIds(appliedIds, reasonMap = null) {
+  const appliedSet = new Set(Array.isArray(appliedIds) ? appliedIds.map(String) : []);
+  const reasons = reasonMap instanceof Map ? reasonMap : new Map();
+  if (appliedSet.size === 0 && reasons.size === 0) return;
+  const prevLen = state.stash.length;
+  let changed = false;
+  state.stash = state.stash
+    .filter((item) => {
+      const drop = appliedSet.has(String(item.id));
+      if (drop) changed = true;
+      return !drop;
+    })
+    .map((item) => {
+      const errMsg = reasons.get(String(item.id));
+      if (errMsg) {
+        changed = true;
+        return { ...item, lastError: errMsg };
+      }
+      return item;
+    });
+  if (!changed) return;
+  if (prevLen > 0 && state.stash.length === 0) {
+    stashGlobalNote.value = '';
+    autoGrowNoteTextarea(stashGlobalNote, 120);
+  }
+  renderStash();
+  schedulePersistSessionState(true);
+}
+
 // Inline AI surgical edit (BOTH modes run 100% silently in-place, NEVER posting to the main chat!)
 // Returns structured { ok, appliedIds, unmatchedIds, failedIds, conflict, reasonMap }
 async function runInlineAiEdits(entries, globalInstruction = '') {
@@ -3544,7 +3573,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     const byId = new Map(validEntries.map((e) => [e.id, e]));
     const savedScroll = docScroll.scrollTop;
 
-    const handleWriteConflict = (res, suggestedLocalContent = null, onConfirmOverwrite = null) => {
+    const handleWriteConflict = (res, suggestedLocalContent = null, onConfirmOverwrite = null, pendingStashIds = []) => {
       state.pendingConflict = {
         docPath: targetPath,
         kind: targetKind,
@@ -3554,6 +3583,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         diskReadToken: res?.diskReadToken ?? null,
         diskContent: typeof res?.diskContent === 'string' ? res.diskContent : '',
         localContent: typeof suggestedLocalContent === 'string' ? suggestedLocalContent : '',
+        pendingStashIds: Array.isArray(pendingStashIds) ? pendingStashIds.map(String) : [],
         message: 'AI 改稿期间磁盘上的文档已被外部更新，已阻止静默覆盖；请对比外部新稿与 AI 建议稿后决定如何处理。',
         onConfirmOverwrite,
       };
@@ -3575,7 +3605,8 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       ...(ver?.readToken !== null && ver?.readToken !== undefined ? { readToken: ver.readToken } : {}),
     });
 
-    const makeTextConflictRetry = (proposedText, fallbackSubmit, successMsg, failMsg) => {
+    const makeTextConflictRetry = (proposedText, fallbackSubmit, successMsg, failMsg, pendingStashIds = []) => {
+      const pendingIds = Array.isArray(pendingStashIds) ? pendingStashIds.map(String) : [];
       const retry = async (confirmed) => {
         const retried = fallbackSubmit
           ? await fallbackSubmit(confirmed)
@@ -3587,11 +3618,12 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
             });
         if (isStale()) return;
         if (retried?.conflict) {
-          handleWriteConflict(retried, proposedText, retry);
+          handleWriteConflict(retried, proposedText, retry, pendingIds);
           return;
         }
         if (retried?.ok) {
           const finalText = typeof retried.content === 'string' ? retried.content : proposedText;
+          const confirmedIds = Array.isArray(retried.appliedIds) ? retried.appliedIds : pendingIds;
           state.pendingConflict = null;
           state.mdDraft = finalText;
           state.activeDoc.content = finalText;
@@ -3599,6 +3631,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
           applySavedVersionToActiveDoc(retried, targetPath);
           syncListedDocMeta(targetPath, retried.mtimeMs, retried.bytes);
           state.canUndoDisk = Boolean(retried.canUndo);
+          deductConfirmedStashIds(confirmedIds);
           renderActiveDocument();
           toast(successMsg, 3200);
         } else {
@@ -3699,24 +3732,27 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
+        const pendingDocxIds = patches.map((p) => String(p.id));
         const retryDocxWithConfirmed = async (confirmed) => {
           const retried = await submitDocxPatches(confirmed);
           if (isStale()) return;
           if (retried?.conflict) {
-            handleWriteConflict(retried, docxSuggestedPreview, retryDocxWithConfirmed);
+            handleWriteConflict(retried, docxSuggestedPreview, retryDocxWithConfirmed, pendingDocxIds);
             return;
           }
           if (retried?.ok && retried.appliedCount) {
+            const confirmedIds = Array.isArray(retried.appliedIds) ? retried.appliedIds : pendingDocxIds;
             state.pendingConflict = null;
             state.canUndoDisk = Boolean(retried.canUndo);
             applySavedVersionToActiveDoc(retried, targetPath);
+            deductConfirmedStashIds(confirmedIds);
             await openDocument(targetPath, 'word', savedScroll, null, { isReloadAfterMutation: true });
             toast(`已覆盖应用 ${retried.appliedCount} 处 Word 修改`, 3200);
           } else {
             toast(retried?.message || '应用 Word 修改失败', 3600);
           }
         };
-        return handleWriteConflict(patchRes, docxSuggestedPreview, retryDocxWithConfirmed);
+        return handleWriteConflict(patchRes, docxSuggestedPreview, retryDocxWithConfirmed, pendingDocxIds);
       }
 
       const summary = collectPatchResults(patchRes);
@@ -3797,10 +3833,12 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       if (patchRes?.conflict) {
         const hasProposedHtml = typeof patchRes.proposedContent === 'string' && patchRes.proposedContent.length > 0;
         const proposedHtml = hasProposedHtml ? patchRes.proposedContent : buildPatchFallbackDiffPreview(patches);
+        const pendingHtmlIds = hasProposedHtml ? patches.map((p) => String(p.id)) : [];
         return handleWriteConflict(
           patchRes,
           proposedHtml,
-          makeTextConflictRetry(proposedHtml, hasProposedHtml ? null : submitHtmlPatches, '已按确认版本覆盖写入 HTML 建议稿', '应用 HTML 修改失败')
+          makeTextConflictRetry(proposedHtml, hasProposedHtml ? null : submitHtmlPatches, '已按确认版本覆盖写入 HTML 建议稿', '应用 HTML 修改失败', pendingHtmlIds),
+          pendingHtmlIds
         );
       }
 
@@ -3892,10 +3930,14 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
 
       if (patchRes?.conflict) {
         const hasProposedSrt = Boolean(srtPreviewRes?.ok && typeof srtPreviewRes.content === 'string');
+        const pendingSrtIds = hasProposedSrt && Array.isArray(srtPreviewRes.appliedIds)
+          ? srtPreviewRes.appliedIds.map(String)
+          : [];
         return handleWriteConflict(
           patchRes,
           suggestedSrtContent,
-          makeTextConflictRetry(suggestedSrtContent, hasProposedSrt ? null : submitSrtPatches, '已按确认版本覆盖写入字幕建议稿', '应用字幕修改失败')
+          makeTextConflictRetry(suggestedSrtContent, hasProposedSrt ? null : submitSrtPatches, '已按确认版本覆盖写入字幕建议稿', '应用字幕修改失败', pendingSrtIds),
+          pendingSrtIds
         );
       }
 
@@ -3976,7 +4018,8 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       return handleWriteConflict(
         saveRes,
         nextDraft,
-        makeTextConflictRetry(nextDraft, null, '已按确认版本覆盖写入 AI 建议稿', '覆盖写入失败')
+        makeTextConflictRetry(nextDraft, null, '已按确认版本覆盖写入 AI 建议稿', '覆盖写入失败', localAppliedIds),
+        localAppliedIds
       );
     }
 
@@ -5065,24 +5108,7 @@ btnStashSendAll.onclick = async () => {
 
   // P1-9: ONLY deduct entries confirmed written to disk (appliedIds);
   // keep unmatched, failed, and any newly stashed items added while AI was running!
-  const appliedSet = new Set(Array.isArray(res?.appliedIds) ? res.appliedIds.map(String) : []);
-  const reasonMap = res?.reasonMap instanceof Map ? res.reasonMap : new Map();
-
-  if (appliedSet.size > 0 || reasonMap.size > 0) {
-    state.stash = state.stash
-      .filter((item) => !appliedSet.has(String(item.id)))
-      .map((item) => {
-        const errMsg = reasonMap.get(String(item.id));
-        if (errMsg) return { ...item, lastError: errMsg };
-        return item;
-      });
-    if (state.stash.length === 0) {
-      stashGlobalNote.value = '';
-      autoGrowNoteTextarea(stashGlobalNote, 120);
-    }
-    renderStash();
-    schedulePersistSessionState(true);
-  }
+  deductConfirmedStashIds(res?.appliedIds, res?.reasonMap);
 };
 
 // Save & real-time local auto-sync handlers

@@ -1588,7 +1588,176 @@ try {
     console.log('[PASS] 27. QA-R2-3 (P2): open_studio returns version/hash & patch_document contract aligns with runtime');
   }
 
-  console.log('\nALL 27 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (27/27)');
+  // =========================================================================
+  // 28. QA-R3-1 (P2): Conflict-confirmed overwrite deducts ONLY confirmed pendingStashIds
+  //     (survives consecutive external1->external2 conflicts & preserves mid-conflict new stash)
+  // =========================================================================
+  {
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    const fnStart = appSrc.indexOf('function deductConfirmedStashIds');
+    const fnEnd = appSrc.indexOf('// Undo handler (P1-8:');
+    assert.ok(fnStart > 0 && fnEnd > fnStart, 'deductConfirmedStashIds and runInlineAiEdits must exist in app.js');
+
+    const createRunnerSandbox = ({ activeDoc, mdDraft, mdSub = 'preview', stash, aiEdits, writeHandler }) => {
+      let renderStashCalls = 0;
+      let persistCalls = 0;
+      const stashGlobalNote = { value: '精简一点' };
+      const sandbox = {
+        state: {
+          activeDoc: { ...activeDoc },
+          workingDir: '/tmp/ws',
+          viewMode: 'md',
+          mdSub,
+          mdDraft,
+          mdDirty: false,
+          stash: stash.map((s) => ({ ...s })),
+          aiEngine: 'fast',
+          pendingConflict: null,
+          canUndoDisk: false,
+          docxParagraphEdits: new Map(),
+          docxTableEdits: new Map(),
+        },
+        loadGeneration: 1,
+        docScroll: { scrollTop: 0 },
+        stashGlobalNote,
+        isActiveDocReadOnly: () => false,
+        isAiBusyForDoc: () => false,
+        beginBusyRequest: () => 'req-1',
+        endBusyRequest: () => {},
+        toast: () => {},
+        autoGrowNoteTextarea: () => {},
+        renderStash: () => { renderStashCalls++; },
+        renderActiveDocument: () => {},
+        schedulePersistSessionState: () => { persistCalls++; },
+        applySavedVersionToActiveDoc: (res) => {
+          if (res?.version) sandbox.state.activeDoc.version = res.version;
+          if (res?.hash) sandbox.state.activeDoc.hash = res.hash;
+          if (res?.readToken !== undefined) sandbox.state.activeDoc.readToken = res.readToken;
+        },
+        syncListedDocMeta: () => {},
+        markManualEdited: () => {},
+        pushMdUndoEntry: () => {},
+        buildPatchFallbackDiffPreview: () => 'diff-fallback',
+        replaceSurgicalInMarkdown: (draft, oldText, replacement) => {
+          const idx = draft.indexOf(oldText);
+          if (idx < 0) return { matched: false, reason: 'not-found', next: draft };
+          return { matched: true, next: draft.slice(0, idx) + replacement + draft.slice(idx + oldText.length) };
+        },
+        callAiEdit: async () => ({ edits: aiEdits, missingIds: [], model: 'test-model' }),
+        callStudio: async (_tool, op, payload) => writeHandler(op, payload),
+        Map,
+        Set,
+        Boolean,
+        Array,
+        Number,
+        String,
+        Object,
+      };
+      vm.runInNewContext(appSrc.slice(fnStart, fnEnd), sandbox);
+      return {
+        sandbox,
+        getRenderStashCalls: () => renderStashCalls,
+        getPersistCalls: () => persistCalls,
+      };
+    };
+
+    // 28a. MD single stash -> Conflict #1 (external1) -> Conflict #2 (external2) -> Final confirm ok:true -> stash 1 -> 0
+    let mdWriteStep = 0;
+    const mdRun = createRunnerSandbox({
+      activeDoc: { path: 'note.md', kind: 'markdown', version: 'v0', hash: 'h0', readToken: 'tok0', content: 'old body' },
+      mdDraft: 'old body',
+      stash: [{ id: 'st-md-1', text: 'old', docPath: 'note.md', docHash: 'h0' }],
+      aiEdits: [{ id: 'st-md-1', replacement: 'NEW' }],
+      writeHandler: async (op, payload) => {
+        assert.equal(op, 'saveText');
+        mdWriteStep++;
+        if (mdWriteStep === 1) {
+          return { ok: false, conflict: true, code: 'VERSION_CONFLICT', diskVersion: 'v1', diskHash: 'h1', diskReadToken: 'tok1', diskContent: 'external1' };
+        }
+        if (mdWriteStep === 2) {
+          assert.equal(payload.expectedHash, 'h1');
+          return { ok: false, conflict: true, code: 'VERSION_CONFLICT', diskVersion: 'v2', diskHash: 'h2', diskReadToken: 'tok2', diskContent: 'external2' };
+        }
+        assert.equal(payload.expectedHash, 'h2');
+        assert.equal(payload.readToken, 'tok2');
+        return { ok: true, version: 'v3', hash: 'h3', readToken: 'tok3', mtimeMs: Date.now(), bytes: 8, canUndo: true };
+      },
+    });
+
+    const mdInit = await mdRun.sandbox.runInlineAiEdits(mdRun.sandbox.state.stash, '精简一点');
+    assert.equal(mdInit.conflict, true);
+    assert.deepEqual([...mdInit.appliedIds], []);
+    assert.equal(mdRun.sandbox.state.stash.length, 1, 'Stash must stay at 1 after first conflict');
+    assert.deepEqual([...mdRun.sandbox.state.pendingConflict.pendingStashIds], ['st-md-1']);
+
+    // First confirm triggers external2 conflict -> stash MUST still remain 1 & pendingStashIds preserved
+    await mdRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'v1', hash: 'h1', readToken: 'tok1' });
+    assert.equal(mdRun.sandbox.state.stash.length, 1, 'Stash must stay at 1 after second (external2) conflict');
+    assert.equal(mdRun.sandbox.state.pendingConflict.diskHash, 'h2');
+    assert.deepEqual([...mdRun.sandbox.state.pendingConflict.pendingStashIds], ['st-md-1']);
+
+    // Second confirm succeeds -> stash MUST drop to 0, note cleared, renderStash called
+    await mdRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'v2', hash: 'h2', readToken: 'tok2' });
+    assert.equal(mdRun.sandbox.state.pendingConflict, null);
+    assert.equal(mdRun.sandbox.state.stash.length, 0, 'Confirmed overwrite success must deduct st-md-1 to 0');
+    assert.equal(mdRun.sandbox.stashGlobalNote.value, '', 'Global stash note clears once stash reaches 0');
+    assert.ok(mdRun.getRenderStashCalls() >= 1, 'renderStash must refresh UI after deduction');
+
+    // 28b. HTML stash -> Conflict #1 -> user adds NEW stash item st-html-new -> failed confirm keeps both -> success deducts ONLY st-html-1
+    let htmlWriteStep = 0;
+    const htmlRun = createRunnerSandbox({
+      activeDoc: { path: 'page.html', kind: 'html', version: 'hv0', hash: 'hh0', readToken: 'htok0', content: '<p title="target">target</p>' },
+      mdDraft: '<p title="target">target</p>',
+      mdSub: 'preview',
+      stash: [{ id: 'st-html-1', text: 'target', docPath: 'page.html', docHash: 'hh0' }],
+      aiEdits: [{ id: 'st-html-1', replacement: 'EDIT' }],
+      writeHandler: async (op, payload) => {
+        htmlWriteStep++;
+        if (htmlWriteStep === 1) {
+          assert.equal(op, 'patchHtml');
+          return {
+            ok: false,
+            conflict: true,
+            code: 'VERSION_CONFLICT',
+            diskVersion: 'hv1',
+            diskHash: 'hh1',
+            diskReadToken: 'htok1',
+            diskContent: '<p title="target">external_v1</p>',
+            proposedContent: '<p title="target">EDIT</p>',
+          };
+        }
+        if (htmlWriteStep === 2) {
+          assert.equal(op, 'saveText');
+          return { ok: false, message: '模拟写入失败' };
+        }
+        assert.equal(op, 'saveText');
+        assert.equal(payload.content, '<p title="target">EDIT</p>');
+        assert.equal(payload.expectedHash, 'hh1');
+        return { ok: true, version: 'hv2', hash: 'hh2', readToken: 'htok2', mtimeMs: Date.now(), bytes: 26, canUndo: true };
+      },
+    });
+
+    const htmlInit = await htmlRun.sandbox.runInlineAiEdits(htmlRun.sandbox.state.stash, '');
+    assert.equal(htmlInit.conflict, true);
+    assert.equal(htmlRun.sandbox.state.stash.length, 1);
+
+    // User adds a brand-new stash item while conflict banner is open
+    htmlRun.sandbox.state.stash.push({ id: 'st-html-new', text: 'later', docPath: 'page.html', docHash: 'hh1' });
+    assert.equal(htmlRun.sandbox.state.stash.length, 2);
+
+    // Failed confirm must NOT deduct anything
+    await htmlRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'hv1', hash: 'hh1', readToken: 'htok1' });
+    assert.deepEqual(htmlRun.sandbox.state.stash.map((s) => s.id), ['st-html-1', 'st-html-new']);
+
+    // Successful confirm deducts ONLY st-html-1 and preserves st-html-new intact!
+    await htmlRun.sandbox.state.pendingConflict.onConfirmOverwrite({ version: 'hv1', hash: 'hh1', readToken: 'htok1' });
+    assert.equal(htmlRun.sandbox.state.pendingConflict, null);
+    assert.deepEqual(htmlRun.sandbox.state.stash.map((s) => s.id), ['st-html-new'], 'Mid-conflict newly added stash item MUST be preserved');
+    assert.ok(htmlRun.getRenderStashCalls() >= 1);
+    console.log('[PASS] 28. QA-R3-1 (P2): Conflict-confirmed overwrite deducts exact pendingStashIds & preserves new/unmatched stash');
+  }
+
+  console.log('\nALL 28 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (28/28)');
 } finally {
   worker.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
