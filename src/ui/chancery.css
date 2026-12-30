@@ -7,26 +7,86 @@
   --color-accent-primary: light-dark(#2563eb, #80afff);
 }
 body.editor-shell { height: 100%; }
-body .topbar { padding: 0 18px; gap: 6px; height: 46px; white-space: nowrap; }
-h1 { display:flex; align-items:center; gap:7px; font-size:15px; font-weight:650; margin:0 6px 0 0; }
+body .topbar {
+  padding: 0 18px;
+  gap: 6px;
+  height: 46px;
+  white-space: nowrap;
+  background: transparent;
+  border-bottom-color: transparent;
+}
+.flow-stage-container,
+.flow-canvas-shell,
+.wf-viewport,
+.wf-world {
+  background-color: transparent;
+  background-image: none;
+}
+h1 {
+  display:flex; align-items:center; gap:7px; font-size:15px; font-weight:650; margin:0 6px 0 0;
+  text-shadow: 0 1px 2px light-dark(rgba(255, 255, 255, 0.55), rgba(0, 0, 0, 0.45));
+}
 #active, #waiting {
   font-size: 12px;
   font-weight: 550;
   font-variant-numeric: tabular-nums;
-  padding: 1px 8px;
+  padding: 2px 9px;
   border-radius: 99px;
-  color: var(--text-1);
-  background: var(--surface-1);
+  color: var(--text-0);
+  background: light-dark(rgba(255, 255, 255, 0.78), rgba(24, 27, 33, 0.76));
+  border: 1px solid light-dark(rgba(15, 23, 42, 0.12), rgba(255, 255, 255, 0.14));
+  backdrop-filter: blur(10px);
 }
-#active.live { color: var(--flow-ok); background: var(--flow-ok-soft); }
-#waiting.live { color: var(--flow-rev); background: var(--flow-rev-soft); }
-.topbar .flow-top-icon-btn { width:32px; height:32px; }
+#active.live {
+  color: var(--flow-ok);
+  background: light-dark(rgba(236, 253, 245, 0.88), rgba(16, 48, 38, 0.82));
+  border-color: light-dark(rgba(16, 185, 129, 0.28), rgba(52, 211, 153, 0.30));
+}
+#waiting.live {
+  color: var(--flow-rev);
+  background: light-dark(rgba(255, 241, 242, 0.90), rgba(58, 20, 30, 0.84));
+  border-color: light-dark(rgba(225, 29, 72, 0.28), rgba(251, 113, 133, 0.32));
+}
+.topbar .flow-top-icon-btn {
+  width: 32px;
+  height: 32px;
+  background: light-dark(rgba(255, 255, 255, 0.74), rgba(24, 27, 33, 0.74));
+  border-color: light-dark(rgba(15, 23, 42, 0.11), rgba(255, 255, 255, 0.14));
+  color: var(--text-0);
+  backdrop-filter: blur(10px);
+}
+.topbar .flow-top-icon-btn:hover {
+  background: var(--paper-bg);
+  border-color: var(--border-strong);
+  color: var(--text-0);
+}
+.topbar .flow-top-icon-btn.is-unlocked {
+  background: light-dark(rgba(239, 246, 255, 0.92), rgba(30, 58, 138, 0.56));
+  border-color: light-dark(rgba(37, 99, 235, 0.36), rgba(96, 165, 250, 0.44));
+  color: var(--accent);
+}
+.toast {
+  background: light-dark(rgba(255, 255, 255, 0.92), rgba(24, 27, 33, 0.92));
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--wf-card-shadow);
+  backdrop-filter: blur(14px);
+}
+.wf-card {
+  border-color: light-dark(rgba(15, 23, 42, 0.12), rgba(255, 255, 255, 0.14));
+}
+.wf-wires-svg {
+  filter: drop-shadow(0 1px 2px light-dark(rgba(255, 255, 255, 0.55), rgba(0, 0, 0, 0.55)));
+}
+.wf-global .wf-fit-reset {
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--wf-card-shadow);
+}
 @media (width < 440px) {
   body .topbar { padding:0 6px; }
   .topbar-left, .topbar-right { gap:3px; }
   h1 { font-size:14px; margin:0; }
   h1 img { display:none; }
-  #active, #waiting { padding:1px 4px; font-size:11px; }
+  #active, #waiting { padding:1px 6px; font-size:11px; }
 }
 /* insertCSS can change the effective scheme without a DOM mutation.
    A non-painted outline signals it on the first frame, even with a fixed OS theme. */
@@ -35,9 +95,16 @@ h1 { display:flex; align-items:center; gap:7px; font-size:15px; font-weight:650;
   transition: outline-color 1ms;
   --color-background-tertiary: var(--surface-chip, light-dark(#e8eaee, #292e39));
 }
-:root[data-scheme] {
+:root, :root[data-scheme] {
   --surface-1: var(--surface-chip, light-dark(#f2f3f5, #20242c));
   --paper-bg: var(--surface-elevated, light-dark(#fff, #181b21));
+  --flow-dock-bg: light-dark(rgba(255, 255, 255, 0.92), rgba(24, 27, 33, 0.90));
+  --wf-wire-calm: light-dark(rgba(51, 65, 85, 0.68), rgba(203, 213, 225, 0.62));
+  --wf-wire-active-soft: light-dark(rgba(37, 99, 235, 0.24), rgba(96, 165, 250, 0.30));
+  --wf-card-shadow: 0 2px 6px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.38)),
+                    0 10px 26px light-dark(rgba(15, 23, 42, 0.09), rgba(0, 0, 0, 0.30));
+  --wf-card-hover-shadow: 0 4px 12px light-dark(rgba(15, 23, 42, 0.12), rgba(0, 0, 0, 0.48)),
+                          0 14px 32px light-dark(rgba(15, 23, 42, 0.13), rgba(0, 0, 0, 0.40));
 }
 .wf-global .wf-approve-seal {
   background: light-dark(#c91d38, #ba203a);

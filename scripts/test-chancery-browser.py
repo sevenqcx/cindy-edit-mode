@@ -48,7 +48,29 @@ def run(browser, theme):
         p.wait_for_function('s=>document.documentElement.dataset.scheme===s',arg=scheme)
         iris='rgb(214, 195, 255)' if scheme=='dark' else 'rgb(96, 66, 162)'
         assert card('film').locator('.wf-kind-chip').evaluate('e=>getComputedStyle(e).color')==iris
-        return p.locator('.wf-global').evaluate('e=>[getComputedStyle(e).backgroundImage,getComputedStyle(e).backgroundColor,getComputedStyle(e.querySelector(".wf-card")).backgroundColor]')
+        styles = p.evaluate('''()=>{
+          const cs = el => getComputedStyle(el);
+          const shell = document.querySelector('.flow-canvas-shell');
+          const stage = document.querySelector('.flow-stage-container');
+          const bar = document.querySelector('.topbar');
+          const c = document.querySelector('.wf-card');
+          return {
+            bodyBg: cs(document.body).backgroundColor,
+            htmlBg: cs(document.documentElement).backgroundColor,
+            topbarBg: cs(bar).backgroundColor,
+            topbarBorder: cs(bar).borderBottomColor,
+            stageBg: cs(stage).backgroundColor,
+            shellBg: cs(shell).backgroundColor,
+            shellImg: cs(shell).backgroundImage,
+            cardBg: cs(c).backgroundColor,
+          };
+        }''')
+        assert styles['topbarBg']=='rgba(0, 0, 0, 0)', styles
+        assert styles['topbarBorder']=='rgba(0, 0, 0, 0)', styles
+        assert styles['stageBg']=='rgba(0, 0, 0, 0)', styles
+        assert styles['shellBg']=='rgba(0, 0, 0, 0)', styles
+        assert styles['shellImg']=='none', styles
+        return [styles['bodyBg'], styles['cardBg']]
     try:
         card('main').wait_for()
         assert p.locator('.wf-card').count()==7
@@ -59,6 +81,36 @@ def run(browser, theme):
         assert card('film').locator('.wf-kind-chip').inner_text()=='伙伴'
         assert card('main').locator('.wf-kind-chip').inner_text()=='总控'
         initial=check_scheme(theme)
+        assert initial[0]!='rgba(0, 0, 0, 0)', initial
+        assert initial[1]!='rgba(0, 0, 0, 0)', initial
+        # Official Cindy mainView wallpaper contract: host injects transparent html/body background.
+        # Verify full transparency through html/body/topbar/stage/shell while cards remain solid readable.
+        p.evaluate('''()=>{
+          const wp=new CSSStyleSheet();
+          wp.replaceSync('html, body { background-color: transparent !important; }');
+          document.adoptedStyleSheets=[wp];
+        }''')
+        wp_styles = p.evaluate('''()=>{
+          const cs = el => getComputedStyle(el);
+          return {
+            htmlBg: cs(document.documentElement).backgroundColor,
+            bodyBg: cs(document.body).backgroundColor,
+            topbarBg: cs(document.querySelector('.topbar')).backgroundColor,
+            stageBg: cs(document.querySelector('.flow-stage-container')).backgroundColor,
+            shellBg: cs(document.querySelector('.flow-canvas-shell')).backgroundColor,
+            shellImg: cs(document.querySelector('.flow-canvas-shell')).backgroundImage,
+            cardBg: cs(document.querySelector('.wf-card')).backgroundColor,
+          };
+        }''')
+        assert wp_styles['htmlBg']=='rgba(0, 0, 0, 0)', wp_styles
+        assert wp_styles['bodyBg']=='rgba(0, 0, 0, 0)', wp_styles
+        assert wp_styles['topbarBg']=='rgba(0, 0, 0, 0)', wp_styles
+        assert wp_styles['stageBg']=='rgba(0, 0, 0, 0)', wp_styles
+        assert wp_styles['shellBg']=='rgba(0, 0, 0, 0)', wp_styles
+        assert wp_styles['shellImg']=='none', wp_styles
+        assert wp_styles['cardBg']==initial[1], wp_styles
+        p.evaluate('document.adoptedStyleSheets=[]')
+        assert check_scheme(theme)==initial
         other='dark' if theme=='light' else 'light'
         # Like Electron insertCSS, a constructed stylesheet does not mutate the DOM.
         p.evaluate('''scheme=>{const s=new CSSStyleSheet();s.replaceSync(':root {color-scheme:'+scheme+'}');

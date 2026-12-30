@@ -11,6 +11,11 @@ const html = file(manifest.mainView.html);
 assert.match(html,/name="color-scheme" content="light dark"/);
 assert.doesNotMatch(html,/wf-scope|flow-task-btn|studio-mode-switch|doc-popover/);
 for (const path of ['ui/chancery.js','ui/chancery.css',manifest.mainView.navIcon]) assert(file(path).length);
+const chanceryCss = file('ui/chancery.css');
+assert.match(chanceryCss,/\.flow-canvas-shell[^{]*\{[^}]*background-color:transparent;background-image:none/);
+assert.match(chanceryCss,/body \.topbar\{[^}]*background:transparent;border-bottom-color:transparent/);
+assert.doesNotMatch(chanceryCss,/html,body\{[^}]*background[^;]*!important/);
+assert.match(file('ui/studio.css'),/radial-gradient\(var\(--flow-canvas-dot\)/);
 for (const token of ['#3B3472','#5655D6','#DDD6FE','#99A1FF','stroke-width="1.7"','stroke-width="2.2"'])
   assert(file(manifest.mainView.navIcon).includes(token));
 assert.match(file(manifest.mainView.navIcon),/prefers-color-scheme: dark/);
