@@ -1,3 +1,4 @@
+import { createOverview } from './overview.js';
 // Real-time Orca & Subagent Workflow Backend Engine for Sidecar Studio v3.0.0.
 // Runs inside Cindy plugin sandbox main.js (and supports dependency injection for Node tests).
 
@@ -5532,7 +5533,20 @@ export function createFlowEngine(deps = {}) {
     }
   }
 
+  const handleFlowOverview = createOverview({
+    read: (tool,args) => hostCall('cindy_helper',tool,args),
+    write: (tool,args) => getCindy().host.call('cindy_helper',tool,args),
+    phase: mapPhaseString, limited: mapLimited, now: getNow,
+    foreground: () => foregroundSession.sessionId,
+    protectedRoot: t => deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
+    refresh: strict => refreshCompanions(strict),
+    pending(t) {
+      const comp = findCompanionMatch(extractCompanionIdsFromMeta(t));
+      return comp ? formatPendingInteractionsForCompanion(comp) : [];
+    },
+  });
   return {
+    handleFlowOverview,
     handleHostEvent,
     handleCompanionsChanged,
     patchKv,

@@ -1,5 +1,8 @@
 (() => {
   // src/flow/completion.js
+  function isFinishedNode(n) {
+    return !(n.phase !== "done" || n.ownPhase && n.ownPhase !== "done" || n.runtimeState && !["idle", "done"].includes(n.runtimeState) || n.outcome && n.outcome !== "succeeded" || n.reviewStatus && !["passed", "approved"].includes(n.reviewStatus) || n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 || n.hasChildren && !n.children?.length);
+  }
   function completionTree(snapshot, target, foreground = "") {
     const root = snapshot?.lead?.sessionId;
     const sid = target?.sessionId;
@@ -18,7 +21,7 @@
       if (!n || seen.has(n)) return null;
       seen.add(n);
       if (!n.archived) {
-        if (!valid(n.sessionId) || device(n.sessionId) !== device(root) || nodes.has(n.sessionId) || n.sessionId === root || n.phase !== "done" || n.ownPhase && n.ownPhase !== "done" || n.runtimeState && !["idle", "done"].includes(n.runtimeState) || n.outcome && n.outcome !== "succeeded" || n.reviewStatus && !["passed", "approved"].includes(n.reviewStatus) || n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 || n.hasChildren && !n.children?.length) return null;
+        if (!valid(n.sessionId) || device(n.sessionId) !== device(root) || nodes.has(n.sessionId) || n.sessionId === root || !isFinishedNode(n)) return null;
         nodes.set(n.sessionId, n);
       }
       for (const child of n.children || []) stack.push(child);
@@ -39,6 +42,349 @@
     const row = result.changed?.[0];
     if (result.count !== 1 || result.changed?.length !== 1 || row?.session_id !== sid || !["handled", "archived"].includes(row.mode)) return { code: "UNKNOWN" };
     return { mode: row.mode };
+  }
+
+  // src/flow/overview.js
+  var local = (id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id);
+  var available = (x) => x && !x.archived && !["deleted", "archived"].includes(x.status);
+  var key = (n) => "global-" + n;
+  var live = (p) => ["running", "queued", "waiting", "error", "needs_fix"].includes(p);
+  function dispatchSource(message) {
+    const meta = message?.agentMeta, o = meta?.origin;
+    if (!["session", "orca", "ticket"].includes(o?.kind) || meta.scheduled || meta.isScheduled || meta.cron || meta.timer || meta.receipt_status || o.receipt_status || message.content?.receipt_status || meta.dispatchReceipt || o.dispatchReceipt || o.reportOutcome || o.reportSummary || o.role === "worker" || o.orcaRole === "worker") return "";
+    return o.senderSessionId || o.leadSessionId || o.sessionId || "";
+  }
+  function queueRows(q, index) {
+    if (!Array.isArray(q?.queue) || q.ok === false || q.queued_count !== q.queue.length) return null;
+    const ids = new Set(q.queue.map((x) => x.queued_message_id));
+    if (ids.size !== q.queue.length || q.queue.some((x) => !x.queued_message_id)) return null;
+    let blocked = !!(q.queue_block || q.queue_paused || q.queue_stall);
+    return [...q.queue].sort((a, b) => a.position - b.position).map((x, i) => {
+      const source = x.source === "session" ? x.source_label : "";
+      const known = local(source) && index.has(source) && source !== q.session_id;
+      const valid = x.position === i && x.consuming === false && !x.protected && !x.held && typeof x.queued_message_id === "string" && !!x.queued_message_id;
+      const canCancel = !!(known && valid && !q.queue_block && !q.queue_paused && !q.queue_stall && x.can_cancel !== false);
+      if (!canCancel || x.can_move === false) blocked = true;
+      return {
+        source: known ? source : "",
+        title: known ? index.get(source).title : "",
+        id: x.queued_message_id,
+        rank: i + 1,
+        canCancel,
+        canMove: !blocked && i > 0
+      };
+    });
+  }
+  function overviewLayout(nodes, edges) {
+    const children = new Map(nodes.map((n) => [n.id, /* @__PURE__ */ new Set()]));
+    const parents = new Map(nodes.map((n) => [n.id, /* @__PURE__ */ new Set()]));
+    const links = [];
+    for (const [a, b] of edges) {
+      if (!children.has(a) || !children.has(b) || children.get(a).has(b)) continue;
+      const seen = /* @__PURE__ */ new Set([b]);
+      for (const id of seen) for (const child of children.get(id)) seen.add(child);
+      if (seen.has(a)) continue;
+      children.get(a).add(b);
+      parents.get(b).add(a);
+      links.push([a, b]);
+    }
+    const groups = [], levels = /* @__PURE__ */ new Map();
+    for (const { id } of nodes) {
+      if (levels.has(id)) continue;
+      const part = /* @__PURE__ */ new Set([id]), rows = [];
+      for (const k of part) for (const other of [...children.get(k), ...parents.get(k)]) part.add(other);
+      while (part.size) {
+        const ready = [...part].filter((k) => [...parents.get(k)].every((p) => levels.has(p)));
+        for (const k of ready) {
+          const depth = Math.max(0, ...[...parents.get(k)].map((p) => levels.get(p) + 1));
+          levels.set(k, depth);
+          (rows[depth] ||= []).push(k);
+          part.delete(k);
+        }
+      }
+      groups.push(rows);
+    }
+    return { groups, links };
+  }
+  function createOverview({ read, write, phase, pending, refresh, limited, foreground, protectedRoot, now }) {
+    let cached, updating, busy = false;
+    const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
+    const must = async (tool, args) => {
+      const r = await read(tool, args);
+      if (!r?.ok || !r.data || r.data.ok === false) throw Error("Unavailable");
+      return r.data;
+    };
+    async function list(tool, field, args) {
+      const rows = [], cursors = /* @__PURE__ */ new Set();
+      let cursor;
+      do {
+        const page = await must(tool, { ...args, ...cursor ? { cursor } : {} });
+        if (!Array.isArray(page[field])) throw Error("Missing index");
+        rows.push(...page[field]);
+        cursor = page.nextCursor;
+        if (page.hasMore && !cursor || cursor && cursors.has(cursor) || !cursor && page.totalMatching > rows.length) throw Error("Incomplete index");
+        cursors.add(cursor);
+      } while (cursor);
+      return rows;
+    }
+    async function collect(strict = false) {
+      await refresh(strict);
+      const tasks = await list("list_tasks", "tasks", { view: "all", limit: 100 });
+      const index = new Map(tasks.filter((t) => local(t.id) && available(t) && ["task", "companion"].includes(t.kind)).map((t) => [t.id, t]));
+      let cursor, partial = false;
+      const missing = new Set(index.keys()), seenCursors = /* @__PURE__ */ new Set();
+      do {
+        const page = await must("list_sessions", { limit: 200, time_field: "activity", order: "desc", include_deleted: false, ...cursor ? { cursor } : {} });
+        if (!Array.isArray(page.sessions)) throw Error("Missing sessions");
+        for (const s of page.sessions) {
+          if (!local(s.id)) continue;
+          missing.delete(s.id);
+          if (!available(s)) {
+            index.delete(s.id);
+            continue;
+          }
+          if (strict || index.has(s.id) || s.queuedCount || s.orcaRole === "worker") {
+            index.set(s.id, { ...s, ...index.get(s.id), verified: true });
+          }
+        }
+        if (!page.hasMore || !strict && ![...missing].some((id) => {
+          const t = index.get(id);
+          return t.waiting || t.errored || live(phase(t.phase)) || t.queuedCount;
+        })) break;
+        if (!page.nextCursor || seenCursors.has(page.nextCursor) || seenCursors.size >= 50) throw Error("Incomplete sessions");
+        cursor = page.nextCursor;
+        seenCursors.add(cursor);
+      } while (cursor);
+      if (strict && missing.size) throw Error("Incomplete sessions");
+      const nodes = /* @__PURE__ */ new Map(), edges = [], merges = [], claims = /* @__PURE__ */ new Set();
+      for (const t of index.values()) {
+        const interactions = pending(t).filter((x) => {
+          const id = JSON.stringify([x.companionId, x.ref]);
+          if (claims.has(id)) return false;
+          claims.add(id);
+          return true;
+        });
+        const p = interactions.length || t.waiting || t.phase === "waiting_interaction" ? "waiting" : t.errored ? "error" : phase(t.phase);
+        const state = !live(p) && t.queuedCount ? "queued" : p;
+        nodes.set(t.id, {
+          id: key(t.id),
+          sessionId: t.id,
+          role: t.title || t.id,
+          sessionUrl: "cindy://session/" + t.id,
+          phase: state,
+          kind: t.orcaRole === "worker" ? "worker" : "ticket",
+          pendingInteractions: interactions,
+          cardSummary: live(state) && typeof t.action === "string" ? t.action : "",
+          lastActivityAt: Date.parse(t.lastActivityAt) || 0
+        });
+      }
+      const active = new Set([...nodes.keys()].filter((id) => live(nodes.get(id).phase)));
+      const candidates = [...index.values()].filter((t) => active.has(t.id) || t.orcaRole === "worker" && !t.phase);
+      const details = await limited(candidates, async (t) => {
+        try {
+          const q = await must("list_session_queue", { session_id: t.id });
+          if (q.session_id !== t.id) throw Error();
+          const rows = queueRows(q, index);
+          if (!rows) throw Error();
+          const n = nodes.get(t.id);
+          if (!t.phase && !n.pendingInteractions.length) n.phase = phase(q.phase) || n.phase;
+          if (!live(n.phase) && !rows.length) return null;
+          active.add(t.id);
+          const history = await must("get_chat_history", {
+            session_ids: [t.id],
+            roles: ["user"],
+            order: "desc",
+            limit: 1,
+            include_rewound: false,
+            include_full_history: false
+          });
+          const latest = history.messages?.[0];
+          const sender = dispatchSource(latest);
+          const src = sender || (t.orcaRole === "worker" ? t.parentSessionId : "");
+          if (index.has(src) && src !== t.id && n.phase !== "queued") {
+            rows.unshift({ source: src, title: index.get(src).title, rank: 0 });
+          }
+          return { target: t.id, rows, anchor: latest?.id || latest?.clientId };
+        } catch {
+          partial = true;
+          return null;
+        }
+      });
+      if (strict && partial) throw Error("Incomplete");
+      for (const item of details.filter(Boolean)) {
+        const { target, rows, anchor } = item;
+        const sources = new Set(rows.map((x) => x.source).filter(Boolean));
+        for (const s of sources) {
+          const parent = nodes.get(s);
+          if (!live(parent.phase)) {
+            parent.phase = rows.find((r) => r.source === s)?.rank ? "queued" : "running";
+            parent.isCoordinating = true;
+          }
+          active.add(s);
+          edges.push([key(s), key(target)]);
+        }
+        if (sources.size >= 2) {
+          merges.push(item);
+          const previous = recent.get(target);
+          if (!strict && rows[0]?.rank === 0 && anchor) {
+            if (previous?.sources.has(rows[0].source)) {
+              for (const sid of sources) previous.sources.add(sid);
+            } else recent.set(target, { sources, anchor, at: now() });
+          }
+        } else if (!strict && (!rows[0]?.source || !recent.get(target)?.sources.has(rows[0].source))) recent.delete(target);
+      }
+      for (const [target, m] of recent) {
+        if (!index.has(target) || now() - m.at > 18e5) {
+          recent.delete(target);
+          continue;
+        }
+        if (active.has(target) || nodes.get(target).phase !== "done") continue;
+        const history = await must("get_chat_history", {
+          session_ids: [target],
+          roles: ["user"],
+          order: "desc",
+          limit: 100,
+          include_rewound: false,
+          include_full_history: false
+        });
+        const end = history.messages?.findIndex((x) => (x.id || x.clientId) === m.anchor);
+        if (!(end >= 0)) continue;
+        const sent = new Set(history.messages.slice(0, end + 1).map(dispatchSource));
+        if ([...sent].some((id) => !m.sources.has(id))) continue;
+        const rows = [...sent].filter((id) => index.has(id)).reverse().map((source) => ({ source, title: index.get(source).title, done: true }));
+        if (rows.length >= 2 || strict && sent.size >= 2) merges.push({ target, rows, done: true });
+      }
+      const visible = [...active].map((id) => nodes.get(id));
+      const children = new Set(edges.map(([, child]) => child));
+      for (const n of visible) if (!children.has(n.id) && n.kind === "ticket") n.kind = "session";
+      return { index, active, view: { nodes: visible, merges, partial, ...overviewLayout(visible, edges) } };
+    }
+    async function safePlan(target) {
+      if (!local(foreground())) throw Error("Missing foreground");
+      const { index, view, active } = await collect(true);
+      const merge = view.merges.find((m) => m.target === target && m.done);
+      if (!merge) throw Error();
+      if (!index.get(target)?.lastActivityAt) throw Error("Missing activity");
+      const checked = /* @__PURE__ */ new Set();
+      const safe = async (id, path = /* @__PURE__ */ new Set()) => {
+        if (path.has(id)) return false;
+        if (checked.has(id)) return true;
+        const t = index.get(id);
+        if (!t || active.has(id) || t.errored || t.waiting || pending(t).length) return false;
+        const d = await must("get_task_digest", { session_id: id });
+        if (![t, d].every((n) => isFinishedNode({
+          ...n,
+          phase: phase(n.phase),
+          queuedCount: n.queuedCount ?? n.queued_count,
+          reviewStatus: n.reviewStatus || n.review_status,
+          pendingQuestion: n.pendingQuestion || n.pending_question,
+          pendingInteractions: n.pendingInteractions || n.pending_interactions
+        }))) return false;
+        const history = await must("get_chat_history", {
+          session_ids: [id],
+          roles: ["user"],
+          order: "desc",
+          limit: 1,
+          include_rewound: false,
+          include_full_history: false
+        });
+        if (!Array.isArray(history.messages)) return false;
+        const msg = history.messages[0], origin = msg?.agentMeta?.origin;
+        const outcome = msg?.agentMeta?.receipt_status || origin?.receipt_status || origin?.dispatchReceipt?.status || msg?.agentMeta?.dispatchReceipt?.status || msg?.content?.receipt_status;
+        if (outcome && !["done", "passed", "succeeded"].includes(outcome)) return false;
+        if (d.session_id !== id || !available(d) || d.error || d.queued_count !== 0 || d.activity?.phase && phase(d.activity.phase) !== "done" || d.queue_paused) return false;
+        const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
+        const descendants = new Set([...index.values()].filter((c) => c.parentSessionId === id).map((c) => c.id));
+        for (const c of children.filter(available)) {
+          if (!index.has(c.id) || phase(c.phase) !== "done" || c.waiting || c.errored) return false;
+          descendants.add(c.id);
+        }
+        for (const child of descendants) if (!await safe(child, /* @__PURE__ */ new Set([...path, id]))) return false;
+        checked.add(id);
+        return true;
+      };
+      if (!await safe(target)) throw Error();
+      const choices = [];
+      for (const { source: id, title } of merge.rows) {
+        const t = index.get(id);
+        if (!t.lastActivityAt || !t.title || id === foreground() || t.isCurrent || t.pinned || t.parentSessionId || t.orcaRole === "worker" || protectedRoot(t) || t.source !== "desktop" || !await safe(id)) continue;
+        choices.push({ id, title, stamp: t.lastActivityAt });
+      }
+      return { target, choices, stamp: index.get(target).lastActivityAt };
+    }
+    async function handle(args = {}) {
+      const { action, target, id } = args;
+      const reply = (payload) => ({ ok: true, payload });
+      const fail = () => reply({ code: "UNVERIFIED" });
+      if (action === "read") {
+        if (busy) return fail();
+        if (!args.force && cached && now() - cached.at < 5e3) return reply(cached.view);
+        if (!updating) updating = collect().then(({ view }) => {
+          cached = { at: now(), view };
+          return view;
+        }).finally(() => {
+          updating = null;
+        });
+        try {
+          return reply(await updating);
+        } catch {
+          cached = null;
+          return fail();
+        }
+      }
+      if (!local(target) || busy) return fail();
+      busy = true;
+      try {
+        if (updating) await updating;
+        if (action === "preview" || action === "complete") {
+          const old2 = approvals.get(target);
+          approvals.delete(target);
+          const plan = await safePlan(target);
+          if (action === "preview") {
+            approvals.set(target, { plan, at: now() });
+            return reply({ choices: plan.choices });
+          }
+          if (!old2 || now() - old2.at > 6e4 || !plan.choices.length || JSON.stringify(plan) !== JSON.stringify(old2.plan) || JSON.stringify(args.choices) !== JSON.stringify(plan.choices) || plan.choices.some((x) => x.id === foreground())) return fail();
+          const done = [];
+          for (const item of plan.choices) {
+            try {
+              const latest = await safePlan(target);
+              if (!latest.choices.some((x) => JSON.stringify(x) === JSON.stringify(item)) || latest.stamp !== plan.stamp || foreground() === item.id) break;
+              const raw2 = await write("complete_sessions", { session_ids: [item.id] });
+              if (!completionReceipt(raw2, item.id).mode) break;
+              done.push(item.id);
+            } catch {
+              break;
+            }
+          }
+          if (done.length === plan.choices.length) recent.delete(target);
+          return reply({ done });
+        }
+        if (!["move", "cancel"].includes(action) || !local(args.source) || !id) return fail();
+        const old = cached?.view.merges.find((m) => m.target === target)?.rows.find((x) => x.id === id);
+        if (!old || old.source !== args.source || old.rank !== args.rank) return fail();
+        const { view, index } = await collect();
+        if (view.partial || !index.get(target)?.verified) return fail();
+        const row = view.merges.find((m) => m.target === target)?.rows.find((x) => x.id === id);
+        if (!row || row.source !== old.source || row.rank !== old.rank || !(action === "move" ? row.canMove : row.canCancel)) return fail();
+        const fresh = await must("list_session_queue", { session_id: target });
+        const control = queueRows(fresh, index)?.find((x) => x.id === id);
+        if (fresh.session_id !== target || !control || control.source !== old.source || control.rank !== old.rank || !(action === "move" ? control.canMove : control.canCancel)) return fail();
+        const raw = await write(action + "_session_queued_message", {
+          session_id: target,
+          queued_message_id: id,
+          ...action === "move" ? { position: 0 } : {}
+        });
+        const result = raw?.structuredContent || JSON.parse(raw?.content?.[0]?.text || "{}");
+        return !raw?.isError && result.ok !== false && (action === "move" ? result.position === 0 : result.cancelled === true) ? reply({ changed: true }) : fail();
+      } catch {
+        return fail();
+      } finally {
+        busy = false;
+        cached = null;
+      }
+    }
+    return handle;
   }
 
   // src/flow/humanizer.js
@@ -108,21 +454,21 @@
   }
   function humanizeToolAction(rawToolName, inputObj = {}, locale = "zh-CN") {
     const isEn = String(locale || "").toLowerCase().startsWith("en");
-    const key = shortToolKey(rawToolName);
+    const key2 = shortToolKey(rawToolName);
     const inp = inputObj && typeof inputObj === "object" ? inputObj : {};
     const targetPath = String(
       inp.path || inp.Path || inp.file_path || inp.TargetFile || inp.AbsolutePath || ""
     ).trim();
     const baseName = targetPath ? targetPath.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "" : "";
     const docTarget = isDocPath(targetPath);
-    if (key === "read" || key === "read_file" || key === "view_file" || key === "view_file_outline" || key === "view_code_item") {
+    if (key2 === "read" || key2 === "read_file" || key2 === "view_file" || key2 === "view_file_outline" || key2 === "view_code_item") {
       return {
         short: isEn ? "Reviewing files" : docTarget ? "\u5BA1\u9605\u6587\u7A3F\u7EC6\u8282" : "\u6838\u5BF9\u6587\u4EF6\u7EC6\u8282",
         detail: isEn ? baseName ? `Reviewing ${baseName} to align details.` : "Reviewing project files and references." : baseName ? `\u6B63\u5728\u67E5\u9605\u300A${baseName}\u300B\uFF0C\u6838\u5BF9\u5173\u952E\u5185\u5BB9\u4E0E\u4E0A\u4E0B\u6587\u3002` : "\u6B63\u5728\u67E5\u9605\u76F8\u5173\u8D44\u6599\u4E0E\u6587\u4EF6\u7EC6\u8282\u3002"
       };
     }
-    if (key === "edit" || key === "edit_file" || key === "write" || key === "write_file" || key === "apply_patch" || key === "replace_file_content" || key === "multi_replace_file_content" || key === "patch_document") {
-      const isWrite = key.includes("write");
+    if (key2 === "edit" || key2 === "edit_file" || key2 === "write" || key2 === "write_file" || key2 === "apply_patch" || key2 === "replace_file_content" || key2 === "multi_replace_file_content" || key2 === "patch_document") {
+      const isWrite = key2.includes("write");
       if (docTarget) {
         return {
           short: isEn ? isWrite ? "Drafting doc" : "Revising doc" : isWrite ? "\u64B0\u5199\u65B0\u6587\u7A3F" : "\u4FEE\u8BA2\u6587\u7A3F\u5185\u5BB9",
@@ -134,7 +480,7 @@
         detail: isEn ? baseName ? `Updating ${baseName}.` : "Updating project deliverables." : baseName ? `\u6B63\u5728\u66F4\u65B0\u300A${baseName}\u300B\u7684\u6539\u52A8\u5185\u5BB9\u3002` : "\u6B63\u5728\u4FEE\u6539\u5E76\u5B8C\u5584\u5F53\u524D\u4EA7\u51FA\u5185\u5BB9\u3002"
       };
     }
-    if (key === "bash" || key === "run_command" || key === "exec_command" || key === "shell" || key === "terminal_start" || key === "terminal_write") {
+    if (key2 === "bash" || key2 === "run_command" || key2 === "exec_command" || key2 === "shell" || key2 === "terminal_start" || key2 === "terminal_write") {
       const cmd = String(inp.command || inp.CommandLine || inp.cmd || "").toLowerCase();
       if (/\b(?:test|pytest|vitest|jest|mocha|check)\b/.test(cmd)) {
         return {
@@ -159,61 +505,61 @@
         detail: isEn ? "Executing verification steps in the workspace." : "\u6B63\u5728\u672C\u5730\u6267\u884C\u6821\u9A8C\u4E0E\u73AF\u5883\u68C0\u67E5\u6B65\u9AA4\u3002"
       };
     }
-    if (key === "grep" || key === "grep_search" || key === "find" || key === "glob" || key === "find_by_name" || key === "ls" || key === "list_dir") {
+    if (key2 === "grep" || key2 === "grep_search" || key2 === "find" || key2 === "glob" || key2 === "find_by_name" || key2 === "ls" || key2 === "list_dir") {
       return {
         short: isEn ? "Searching repo" : "\u68C0\u7D22\u9879\u76EE\u8D44\u6599",
         detail: isEn ? "Searching the workspace for relevant files and clues." : "\u6B63\u5728\u68B3\u7406\u76EE\u5F55\u7ED3\u6784\u5E76\u5B9A\u4F4D\u5173\u8054\u6587\u4EF6\u3002"
       };
     }
-    if (key === "search_web" || key === "browser" || key === "fetch") {
+    if (key2 === "search_web" || key2 === "browser" || key2 === "fetch") {
       return {
         short: isEn ? "Researching web" : "\u68C0\u7D22\u53C2\u8003\u8D44\u6599",
         detail: isEn ? "Gathering external references and live information." : "\u6B63\u5728\u8054\u7F51\u68C0\u7D22\u5916\u90E8\u53C2\u8003\u8D44\u6599\u4E0E\u6700\u65B0\u4FE1\u606F\u3002"
       };
     }
-    if (key === "invoke_subagent" || key === "spawn_agent" || key === "agent" || key === "task" || key === "subtask") {
+    if (key2 === "invoke_subagent" || key2 === "spawn_agent" || key2 === "agent" || key2 === "task" || key2 === "subtask") {
       return {
         short: isEn ? "Splitting subtask" : "\u62C6\u5206\u5E76\u884C\u5B50\u6D3B",
         detail: isEn ? "Delegating parallel helper subtasks to speed up delivery." : "\u6B63\u5728\u62C6\u5206\u72EC\u7ACB\u5B50\u4EFB\u52A1\u5E76\u884C\u52A0\u901F\u63A8\u8FDB\u3002"
       };
     }
-    if (key === "send_to_session") {
+    if (key2 === "send_to_session") {
       return {
         short: isEn ? "Dispatching ticket" : "\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355",
         detail: isEn ? "Handing off work to an independent ticket or collaborator session." : "\u6B63\u5728\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355\u6216\u8DE8\u4F1A\u8BDD\u534F\u540C\u4EFB\u52A1\u3002"
       };
     }
-    if (key === "run_workflow") {
+    if (key2 === "run_workflow") {
       return {
         short: isEn ? "Running workflow" : "\u8FD0\u884C\u7F16\u6392\u6D41\u7A0B",
         detail: isEn ? "Running a multi-step automated workflow script." : "\u6B63\u5728\u8FD0\u884C\u591A\u9636\u6BB5\u7F16\u6392\u5DE5\u4F5C\u6D41\u811A\u672C\u3002"
       };
     }
-    if (key === "swarm") {
+    if (key2 === "swarm") {
       return {
         short: isEn ? "Coordinating swarm" : "\u62C9\u8D77\u5E76\u884C\u8702\u7FA4",
         detail: isEn ? "Spawning parallel swarm workers to divide the workload." : "\u6B63\u5728\u62C9\u8D77\u5E76\u884C\u8702\u7FA4\u6210\u5458\u5206\u7247\u63A8\u8FDB\u3002"
       };
     }
-    if (key === "create_worker" || key === "create_workers" || key === "start_team" || key === "send_to_worker") {
+    if (key2 === "create_worker" || key2 === "create_workers" || key2 === "start_team" || key2 === "send_to_worker") {
       return {
         short: isEn ? "Coordinating team" : "\u62C6\u6D3E\u6210\u5458\u63A8\u8FDB",
         detail: isEn ? "Assigning and coordinating team members across stages." : "\u6B63\u5728\u7EDF\u7B79\u5206\u5DE5\u5E76\u5411\u6210\u5458\u6D3E\u53D1\u6267\u884C\u4EFB\u52A1\u3002"
       };
     }
-    if (key === "send_to_lead") {
+    if (key2 === "send_to_lead") {
       return {
         short: isEn ? "Submitting report" : "\u6C47\u603B\u63D0\u4EA4\u8FDB\u5C55",
         detail: isEn ? "Organizing deliverables and reporting back to Lead." : "\u6B63\u5728\u6C47\u603B\u9636\u6BB5\u4EA7\u51FA\u4E0E\u9A8C\u8BC1\u7ED3\u679C\u5E76\u63D0\u4EA4\u6C47\u62A5\u3002"
       };
     }
-    if (key.includes("sound") || key.includes("audio")) {
+    if (key2.includes("sound") || key2.includes("audio")) {
       return {
         short: isEn ? "Tuning audio" : "\u7B5B\u9009\u8C03\u6821\u97F3\u9891",
         detail: isEn ? "Selecting and balancing audio tracks." : "\u6B63\u5728\u7B5B\u9009\u7D20\u6750\u5E76\u7CBE\u7EC6\u8C03\u6821\u97F3\u9891\u5C42\u6B21\u3002"
       };
     }
-    if (key.includes("image") || key.includes("design")) {
+    if (key2.includes("image") || key2.includes("design")) {
       return {
         short: isEn ? "Crafting visuals" : "\u6253\u78E8\u89C6\u89C9\u65B9\u6848",
         detail: isEn ? "Refining visual layout and design output." : "\u6B63\u5728\u751F\u6210\u4E0E\u6253\u78E8\u89C6\u89C9\u5448\u73B0\u65B9\u6848\u3002"
@@ -1287,9 +1633,9 @@
       super();
       this.limit = limit;
     }
-    set(key, value) {
-      this.delete(key);
-      super.set(key, value);
+    set(key2, value) {
+      this.delete(key2);
+      super.set(key2, value);
       if (this.size > this.limit) this.delete(this.keys().next().value);
       return this;
     }
@@ -1694,14 +2040,14 @@
       if (!c?.host || typeof c.host.call !== "function") {
         throw new Error("Host history capability unavailable.");
       }
-      const key = JSON.stringify([server, toolName, args, toolName === "list_sessions" ? indexGeneration : revisionFor(args.session_id || args.session_ids?.[0])]);
-      if (reads.has(key)) return reads.get(key);
+      const key2 = JSON.stringify([server, toolName, args, toolName === "list_sessions" ? indexGeneration : revisionFor(args.session_id || args.session_ids?.[0])]);
+      if (reads.has(key2)) return reads.get(key2);
       const request = Promise.resolve().then(() => c.host.call(server, toolName, args)).then(unpackHostCall);
-      reads.set(key, request);
+      reads.set(key2, request);
       try {
         return await request;
       } finally {
-        if (reads.get(key) === request) reads.delete(key);
+        if (reads.get(key2) === request) reads.delete(key2);
       }
     }
     async function fetchDigest(scopedSessionId, force = false) {
@@ -2841,9 +3187,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const returnPairs = /* @__PURE__ */ new Map();
       for (const ev of events) {
         if (!ev.stamp || !ev.stamp.ref || ev.stamp.kind !== "return" || !ev.workerId) continue;
-        const key = `${ev.stamp.feature}::${ev.stamp.ref}`;
-        if (!returnPairs.has(key)) returnPairs.set(key, { fromIds: /* @__PURE__ */ new Set(), toIds: /* @__PURE__ */ new Set() });
-        const bucket = returnPairs.get(key);
+        const key2 = `${ev.stamp.feature}::${ev.stamp.ref}`;
+        if (!returnPairs.has(key2)) returnPairs.set(key2, { fromIds: /* @__PURE__ */ new Set(), toIds: /* @__PURE__ */ new Set() });
+        const bucket = returnPairs.get(key2);
         if (ev.kind === "report") bucket.fromIds.add(ev.workerId);
         if (ev.kind === "dispatch") bucket.toIds.add(ev.workerId);
       }
@@ -4773,8 +5119,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         })
       ]);
       if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
-        const local = dRes.data.devices.find((d) => d.local && d.deviceId && d.deviceId !== "local");
-        if (local) localDeviceId = local.deviceId;
+        const local2 = dRes.data.devices.find((d) => d.local && d.deviceId && d.deviceId !== "local");
+        if (local2) localDeviceId = local2.deviceId;
         devices = dRes.data.devices.map((d) => ({
           deviceId: d.deviceId,
           deviceName: d.deviceName || d.deviceId,
@@ -4871,12 +5217,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const recordParentChild = (parentId, childId) => {
         if (!parentId || !childId) return;
         const pParsed = parseScopedSessionId(parentId);
-        for (const key of [pParsed.scopedId]) {
-          if (!key) continue;
-          let set = activeChildrenByParent.get(key);
+        for (const key2 of [pParsed.scopedId]) {
+          if (!key2) continue;
+          let set = activeChildrenByParent.get(key2);
           if (!set) {
             set = /* @__PURE__ */ new Set();
-            activeChildrenByParent.set(key, set);
+            activeChildrenByParent.set(key2, set);
           }
           set.add(childId);
         }
@@ -5441,7 +5787,22 @@ ${String(tasks[i] || "")}`.trim() : brief;
         };
       }
     }
+    const handleFlowOverview = createOverview({
+      read: (tool, args) => hostCall("cindy_helper", tool, args),
+      write: (tool, args) => getCindy().host.call("cindy_helper", tool, args),
+      phase: mapPhaseString,
+      limited: mapLimited,
+      now: getNow,
+      foreground: () => foregroundSession.sessionId,
+      protectedRoot: (t) => deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
+      refresh: (strict) => refreshCompanions(strict),
+      pending(t) {
+        const comp = findCompanionMatch(extractCompanionIdsFromMeta(t));
+        return comp ? formatPendingInteractionsForCompanion(comp) : [];
+      }
+    });
     return {
+      handleFlowOverview,
       handleHostEvent,
       handleCompanionsChanged,
       patchKv,
@@ -5464,7 +5825,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
   }
 
   // src/main/studioMain.js
-  var flowEngine = createFlowEngine({ foregroundSeqBase: Date.now() });
+  var flowEngine = createFlowEngine({ foregroundSeqBase: Date.now(), isVisible: (id) => activeConsumerSessions.has(id) });
   function replyOk(callId, structuredContent, textSummary = "OK", extra = {}) {
     return cindy.send({
       type: "tool-result",
@@ -5871,13 +6232,13 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const kv = await res.json();
         const saved = kv && typeof kv === "object" ? kv.studioSessionStates : null;
         if (saved && typeof saved === "object") {
-          for (const [key, raw] of Object.entries(saved)) {
-            if (!key || typeof key !== "string") continue;
+          for (const [key2, raw] of Object.entries(saved)) {
+            if (!key2 || typeof key2 !== "string") continue;
             const clean = sanitizeSessionSnapshot(raw);
             if (!clean) continue;
-            const existing = sessionStateStore.get(key);
+            const existing = sessionStateStore.get(key2);
             if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
-              sessionStateStore.set(key, clean);
+              sessionStateStore.set(key2, clean);
             }
           }
           pruneSessionStore();
@@ -5901,7 +6262,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
     const ordered = [...sessionStateStore.entries()].sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0)).slice(0, 10);
     const cloneWithLimits = (sessions, opts) => {
       const out = {};
-      for (const [key, snap] of sessions) {
+      for (const [key2, snap] of sessions) {
         const docsOut = {};
         const docEntries = Object.entries(snap.docs || {}).sort((a, b) => {
           if (a[0] === snap.activeDocPath) return -1;
@@ -5929,7 +6290,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             stashGlobalNote: d.stashGlobalNote
           };
         }
-        out[key] = {
+        out[key2] = {
           updatedAt: snap.updatedAt,
           workingDir: snap.workingDir,
           activeDocPath: snap.activeDocPath,
@@ -5957,8 +6318,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
     }
     const minimal = {};
-    for (const [key, snap] of ordered.slice(0, 4)) {
-      minimal[key] = {
+    for (const [key2, snap] of ordered.slice(0, 4)) {
+      minimal[key2] = {
         updatedAt: snap.updatedAt,
         workingDir: snap.workingDir,
         activeDocPath: snap.activeDocPath,
@@ -6385,9 +6746,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         if (op === "getSessionState") {
           await hydrateSessionStoreFromKv();
-          const key = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+          const key2 = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
           const reqDir = normalizeDirPath(p.workingDir);
-          const stored = key ? sessionStateStore.get(key) || null : null;
+          const stored = key2 ? sessionStateStore.get(key2) || null : null;
           if (stored && (!reqDir || !stored.workingDir || stored.workingDir === reqDir)) {
             await replyOk(callId, { found: true, state: stored }, "Loaded saved session state.");
             return;
@@ -6753,8 +7114,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         if (op === "saveSessionState") {
           await hydrateSessionStoreFromKv();
-          const key = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
-          if (!key) {
+          const key2 = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+          if (!key2) {
             await replyOk(callId, { ok: false }, "Missing sessionKey.");
             return;
           }
@@ -6767,9 +7128,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
             await replyOk(callId, { ok: false }, "Invalid session state.");
             return;
           }
-          const prev = sessionStateStore.get(key);
+          const prev = sessionStateStore.get(key2);
           if (!prev || clean.updatedAt >= (prev.updatedAt || 0)) {
-            sessionStateStore.set(key, clean);
+            sessionStateStore.set(key2, clean);
             pruneSessionStore();
             scheduleKvPersist();
           }
@@ -6897,9 +7258,10 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         );
         return;
       }
-      if (tool === "flow_snapshot" || tool === "flow_complete_session" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
+      if (tool === "flow_snapshot" || tool === "flow_overview" || tool === "flow_complete_session" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
         let res;
         if (tool === "flow_snapshot") res = await flowEngine.handleFlowSnapshot(args);
+        else if (tool === "flow_overview") res = await flowEngine.handleFlowOverview(args);
         else if (tool === "flow_complete_session") res = await flowEngine.handleFlowCompleteSession(args);
         else if (tool === "flow_worker_detail") res = await flowEngine.handleFlowWorkerDetail(args);
         else if (tool === "flow_open_session") res = await flowEngine.handleFlowOpenSession(args);
@@ -6937,9 +7299,9 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         });
       }
     }
-    const local = [...activeConsumerSessions];
-    const added = local.filter((sid) => !previous.has(sid));
-    const next = local.length === 1 ? local[0] : added.length === 1 ? added[0] : "";
+    const local2 = [...activeConsumerSessions];
+    const added = local2.filter((sid) => !previous.has(sid));
+    const next = local2.length === 1 ? local2[0] : added.length === 1 ? added[0] : "";
     if (next && next !== flowEngine.getForegroundSession().sessionId) {
       flowEngine.updateForegroundSession(next, "");
     }

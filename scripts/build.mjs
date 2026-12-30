@@ -97,11 +97,11 @@ async function buildUi() {
     .replace(/>\s+</g, '><');
 
   const html = template
-    .replace('/*__STUDIO_CSS__*/', () => cssCode)
     .replace('/*__STUDIO_JS__*/', () => jsCode);
 
   const outPath = path.join(pluginDir, 'ui/studio.html');
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, 'ui/studio.css'), cssCode, 'utf8');
   fs.writeFileSync(outPath, html, 'utf8');
   const sizeKb = (Buffer.byteLength(html, 'utf8') / 1024).toFixed(1);
   console.log(`Built ${path.relative(root, outPath)} (${sizeKb} KB)`);
@@ -141,7 +141,7 @@ function verifyManifestContract() {
     }
   }
   const uiTools = manifest?.mcpApps?.ui?.tools || {};
-  for (const toolName of ['flow_snapshot', 'flow_worker_detail', 'flow_open_session', 'flow_node_feed', 'flow_sessions', 'flow_team_options', 'flow_save_presets', 'flow_launch_team', 'flow_pick_model', 'flow_interaction_detail', 'flow_interaction_answer']) {
+  for (const toolName of ['flow_overview', 'flow_snapshot', 'flow_worker_detail', 'flow_open_session', 'flow_node_feed', 'flow_sessions', 'flow_team_options', 'flow_save_presets', 'flow_launch_team', 'flow_pick_model', 'flow_interaction_detail', 'flow_interaction_answer']) {
     const vis = uiTools[toolName]?.visibility;
     if (!Array.isArray(vis) || vis.length !== 1 || vis[0] !== 'app') {
       throw new Error(`[manifest guard] Workflow tool "${toolName}" must be app-only (visibility: ["app"]).`);

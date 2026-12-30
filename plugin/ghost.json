@@ -177,6 +177,24 @@
       }
     },
     {
+      "name": "flow_overview",
+      "description": "App-only. Local active workflow overview and explicitly confirmed queue actions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["read", "move", "cancel", "preview", "complete"] },
+          "force": { "type": "boolean" },
+          "target": { "type": "string" },
+          "source": { "type": "string" },
+          "id": { "type": "string" },
+          "rank": { "type": "integer" },
+          "choices": { "type": "array", "items": { "type": "object" } }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "flow_complete_session",
       "description": "App-only. On explicit dismissal, complete one verified finished hand-off in the Cindy inbox.",
       "parameters": {
@@ -369,6 +387,7 @@
         "studio_read": { "visibility": ["app"] },
         "studio_write": { "visibility": ["app"] },
         "studio_ai_edit": { "visibility": ["app"] },
+        "flow_overview": { "visibility": ["app"] },
         "flow_complete_session": { "visibility": ["app"] },
         "flow_snapshot": { "visibility": ["app"] },
         "flow_worker_detail": { "visibility": ["app"] },

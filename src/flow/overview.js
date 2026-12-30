@@ -1,0 +1,307 @@
+// Only host identity metadata establishes a link. Never parse a title or message body.
+import { completionReceipt, isFinishedNode } from './completion.js';
+
+const local = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
+const available = x => x && !x.archived && !['deleted','archived'].includes(x.status);
+const key = n => 'global-' + n;
+const live = p => ['running','queued','waiting','error','needs_fix'].includes(p);
+
+export function dispatchSource(message) {
+  const meta = message?.agentMeta, o = meta?.origin;
+  if (!['session','orca','ticket'].includes(o?.kind) || meta.scheduled || meta.isScheduled || meta.cron || meta.timer ||
+      meta.receipt_status || o.receipt_status || message.content?.receipt_status || meta.dispatchReceipt || o.dispatchReceipt ||
+      o.reportOutcome || o.reportSummary || o.role === 'worker' || o.orcaRole === 'worker') return '';
+  return o.senderSessionId || o.leadSessionId || o.sessionId || '';
+}
+
+export function queueRows(q, index) {
+  if (!Array.isArray(q?.queue) || q.ok === false || q.queued_count !== q.queue.length) return null;
+  const ids = new Set(q.queue.map(x=>x.queued_message_id));
+  if (ids.size!==q.queue.length || q.queue.some(x=>!x.queued_message_id)) return null;
+  let blocked = !!(q.queue_block || q.queue_paused || q.queue_stall);
+  return [...q.queue].sort((a,b) => a.position - b.position).map((x,i) => {
+    const source = x.source === 'session' ? x.source_label : '';
+    const known = local(source) && index.has(source) && source !== q.session_id;
+    const valid = x.position === i && x.consuming === false && !x.protected && !x.held &&
+      typeof x.queued_message_id === 'string' && !!x.queued_message_id;
+
+    const canCancel = !!(known && valid && !q.queue_block && !q.queue_paused && !q.queue_stall && x.can_cancel !== false);
+    if (!canCancel || x.can_move === false) blocked = true;
+    return { source:known ? source : '', title:known ? index.get(source).title : '',
+      id:x.queued_message_id, rank:i+1, canCancel, canMove:!blocked && i>0 };
+  });
+}
+
+// Split independent components, then layer each DAG. Ignore cyclic reply links.
+export function overviewLayout(nodes, edges) {
+  const children = new Map(nodes.map(n => [n.id, new Set()]));
+  const parents = new Map(nodes.map(n => [n.id, new Set()]));
+  const links = [];
+  for (const [a,b] of edges) {
+    if (!children.has(a) || !children.has(b) || children.get(a).has(b)) continue;
+    const seen = new Set([b]);
+    for (const id of seen) for (const child of children.get(id)) seen.add(child);
+    if (seen.has(a)) continue;
+    children.get(a).add(b);
+    parents.get(b).add(a);
+    links.push([a,b]);
+  }
+  const groups = [], levels = new Map();
+  for (const {id} of nodes) {
+    if (levels.has(id)) continue;
+    const part = new Set([id]), rows = [];
+    for (const k of part) for (const other of [...children.get(k), ...parents.get(k)]) part.add(other);
+    while (part.size) {
+      const ready = [...part].filter(k => [...parents.get(k)].every(p => levels.has(p)));
+      for (const k of ready) {
+        const depth = Math.max(0,...[...parents.get(k)].map(p => levels.get(p)+1));
+        levels.set(k,depth);
+        (rows[depth] ||= []).push(k);
+        part.delete(k);
+      }
+    }
+    groups.push(rows);
+  }
+  return { groups, links };
+}
+
+export function createOverview({ read, write, phase, pending, refresh, limited, foreground, protectedRoot, now }) {
+  let cached, updating, busy = false;
+  // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
+  const recent = new Map(), approvals = new Map();
+  const must = async (tool,args) => {
+    const r = await read(tool,args);
+    if (!r?.ok || !r.data || r.data.ok === false) throw Error('Unavailable');
+    return r.data;
+  };
+  async function list(tool, field, args) {
+    const rows = [], cursors = new Set();
+    let cursor;
+    do {
+      const page = await must(tool,{ ...args, ...(cursor ? {cursor} : {}) });
+      if (!Array.isArray(page[field])) throw Error('Missing index');
+      rows.push(...page[field]);
+      cursor = page.nextCursor;
+
+      if ((page.hasMore && !cursor) || (cursor && cursors.has(cursor)) ||
+          (!cursor && page.totalMatching > rows.length)) throw Error('Incomplete index');
+      cursors.add(cursor);
+    } while (cursor);
+    return rows;
+  }
+  async function collect(strict = false) {
+    await refresh(strict);
+    const tasks = await list('list_tasks','tasks',{view:'all',limit:100});
+    const index = new Map(tasks.filter(t => local(t.id) && available(t) && ['task','companion'].includes(t.kind)).map(t => [t.id,t]));
+    // list_tasks provides live state. Session metadata supplies queued-only tasks and Orca lineage.
+    let cursor, partial = false;
+    const missing = new Set(index.keys()), seenCursors = new Set();
+    do {
+      const page = await must('list_sessions',{limit:200,time_field:'activity',order:'desc',include_deleted:false,...(cursor ? {cursor} : {})});
+      if (!Array.isArray(page.sessions)) throw Error('Missing sessions');
+      for (const s of page.sessions) {
+        if (!local(s.id)) continue;
+        missing.delete(s.id);
+        if (!available(s)) { index.delete(s.id); continue; }
+        if (strict || index.has(s.id) || s.queuedCount || s.orcaRole === 'worker') {
+          index.set(s.id,{...s,...index.get(s.id),verified:true});
+        }
+      }
+      if (!page.hasMore || (!strict && ![...missing].some(id=>{
+        const t=index.get(id);
+        return t.waiting || t.errored || live(phase(t.phase)) || t.queuedCount;
+      }))) break;
+      if (!page.nextCursor || seenCursors.has(page.nextCursor) || seenCursors.size>=50) throw Error('Incomplete sessions');
+      cursor = page.nextCursor;
+      seenCursors.add(cursor);
+    } while (cursor);
+    if (strict && missing.size) throw Error('Incomplete sessions');
+    const nodes = new Map(), edges = [], merges = [], claims = new Set();
+    for (const t of index.values()) {
+      const interactions = pending(t).filter(x => {
+        const id = JSON.stringify([x.companionId,x.ref]);
+        if (claims.has(id)) return false;
+        claims.add(id);
+        return true;
+      });
+      const p = interactions.length || t.waiting || t.phase==='waiting_interaction' ? 'waiting' : t.errored ? 'error' : phase(t.phase);
+      const state = !live(p) && t.queuedCount ? 'queued' : p;
+      nodes.set(t.id,{id:key(t.id),sessionId:t.id,role:t.title || t.id,sessionUrl:'cindy://session/'+t.id,
+        phase:state, kind:t.orcaRole === 'worker' ? 'worker' : 'ticket', pendingInteractions:interactions,
+        cardSummary:live(state) && typeof t.action === 'string' ? t.action : '',
+        lastActivityAt:Date.parse(t.lastActivityAt) || 0});
+    }
+    const active = new Set([...nodes.keys()].filter(id => live(nodes.get(id).phase)));
+    const candidates = [...index.values()].filter(t => active.has(t.id) || (t.orcaRole==='worker' && !t.phase));
+    const details = await limited(candidates,async t => {
+      try {
+        const q = await must('list_session_queue',{session_id:t.id});
+        if (q.session_id !== t.id) throw Error();
+        const rows = queueRows(q,index);
+        if (!rows) throw Error();
+        const n = nodes.get(t.id);
+        if (!t.phase && !n.pendingInteractions.length) n.phase = phase(q.phase) || n.phase;
+        if (!live(n.phase) && !rows.length) return null;
+        active.add(t.id);
+        const history = await must('get_chat_history',{session_ids:[t.id],roles:['user'],order:'desc',limit:1,
+          include_rewound:false,include_full_history:false});
+        const latest = history.messages?.[0];
+        const sender = dispatchSource(latest);
+        const src = sender || (t.orcaRole==='worker' ? t.parentSessionId : '');
+        if (index.has(src) && src !== t.id && n.phase !== 'queued') {
+          rows.unshift({source:src,title:index.get(src).title,rank:0});
+        }
+        return {target:t.id,rows,anchor:latest?.id || latest?.clientId};
+      } catch { partial = true; return null; }
+    });
+    if (strict && partial) throw Error('Incomplete');
+    for (const item of details.filter(Boolean)) {
+      const {target,rows,anchor} = item;
+      const sources = new Set(rows.map(x=>x.source).filter(Boolean));
+      for (const s of sources) {
+        const parent=nodes.get(s);
+        if (!live(parent.phase)) {
+          parent.phase=rows.find(r=>r.source===s)?.rank ? 'queued' : 'running';
+          parent.isCoordinating=true;
+        }
+        active.add(s);
+        edges.push([key(s),key(target)]);
+      }
+      if (sources.size >= 2) {
+        merges.push(item);
+        const previous = recent.get(target);
+        if (!strict && rows[0]?.rank===0 && anchor) {
+          if (previous?.sources.has(rows[0].source)) {
+            for (const sid of sources) previous.sources.add(sid);
+          } else recent.set(target,{sources,anchor,at:now()});
+        }
+      } else if (!strict && (!rows[0]?.source || !recent.get(target)?.sources.has(rows[0].source))) recent.delete(target);
+    }
+    for (const [target,m] of recent) {
+      if (!index.has(target) || now()-m.at>1800000) { recent.delete(target); continue; }
+      if (active.has(target) || nodes.get(target).phase !== 'done') continue;
+      // Only delivered messages count for completion. A cancelled queue item is never a source.
+      const history=await must('get_chat_history',{session_ids:[target],roles:['user'],order:'desc',limit:100,
+        include_rewound:false,include_full_history:false});
+      const end=history.messages?.findIndex(x=>(x.id || x.clientId)===m.anchor);
+      if (!(end>=0)) continue;
+      const sent=new Set(history.messages.slice(0,end+1).map(dispatchSource));
+      if ([...sent].some(id=>!m.sources.has(id))) continue;
+      const rows = [...sent].filter(id=>index.has(id)).reverse().map(source=>({source,title:index.get(source).title,done:true}));
+      if (rows.length>=2 || (strict && sent.size>=2)) merges.push({target,rows,done:true});
+    }
+    const visible = [...active].map(id=>nodes.get(id));
+    const children = new Set(edges.map(([,child])=>child));
+    for (const n of visible) if (!children.has(n.id) && n.kind==='ticket') n.kind='session';
+    return {index,active,view:{nodes:visible,merges,partial,...overviewLayout(visible,edges)}};
+  }
+
+  async function safePlan(target) {
+    if (!local(foreground())) throw Error('Missing foreground');
+    const {index,view,active} = await collect(true);
+    const merge = view.merges.find(m => m.target === target && m.done);
+    if (!merge) throw Error();
+    if (!index.get(target)?.lastActivityAt) throw Error('Missing activity');
+    const checked = new Set();
+    const safe = async (id,path=new Set()) => {
+      if (path.has(id)) return false;
+      if (checked.has(id)) return true;
+      const t = index.get(id);
+      if (!t || active.has(id) || t.errored || t.waiting || pending(t).length) return false;
+      const d = await must('get_task_digest',{session_id:id});
+      if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
+          reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
+          pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
+      const history=await must('get_chat_history',{session_ids:[id],roles:['user'],order:'desc',limit:1,
+        include_rewound:false,include_full_history:false});
+      if (!Array.isArray(history.messages)) return false;
+      const msg=history.messages[0], origin=msg?.agentMeta?.origin;
+      const outcome=msg?.agentMeta?.receipt_status || origin?.receipt_status || origin?.dispatchReceipt?.status ||
+        msg?.agentMeta?.dispatchReceipt?.status || msg?.content?.receipt_status;
+      if (outcome && !['done','passed','succeeded'].includes(outcome)) return false;
+      if (d.session_id !== id || !available(d) || d.error || d.queued_count !== 0 ||
+          (d.activity?.phase && phase(d.activity.phase)!=='done') || d.queue_paused) return false;
+      const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
+      // A child outside the verified group must be checked, even when it was hidden on the canvas.
+      const descendants = new Set([...index.values()].filter(c=>c.parentSessionId===id).map(c=>c.id));
+      for (const c of children.filter(available)) {
+        if (!index.has(c.id) || phase(c.phase)!=='done' || c.waiting || c.errored) return false;
+        descendants.add(c.id);
+      }
+      for (const child of descendants) if (!await safe(child,new Set([...path,id]))) return false;
+      checked.add(id);
+      return true;
+    };
+    if (!await safe(target)) throw Error();
+    const choices = [];
+    for (const {source:id,title} of merge.rows) {
+      const t = index.get(id);
+      if (!t.lastActivityAt || !t.title || id===foreground() || t.isCurrent || t.pinned || t.parentSessionId || t.orcaRole==='worker' ||
+          protectedRoot(t) || t.source !== 'desktop' || !await safe(id)) continue;
+      choices.push({id,title,stamp:t.lastActivityAt});
+    }
+    return {target,choices,stamp:index.get(target).lastActivityAt};
+  }
+
+  async function handle(args = {}) {
+    const {action,target,id} = args;
+    const reply = payload => ({ok:true,payload});
+    const fail = () => reply({code:'UNVERIFIED'});
+    if (action === 'read') {
+      if (busy) return fail();
+      if (!args.force && cached && now()-cached.at<5000) return reply(cached.view);
+      if (!updating) updating = collect().then(({view}) => {
+        cached = {at:now(),view};
+        return view;
+      }).finally(()=>{updating=null;});
+      try { return reply(await updating); } catch { cached=null; return fail(); }
+    }
+    if (!local(target) || busy) return fail();
+    busy = true;
+    try {
+      if (updating) await updating;
+      if (action === 'preview' || action === 'complete') {
+        const old = approvals.get(target);
+        approvals.delete(target);
+        const plan = await safePlan(target);
+        if (action === 'preview') {
+          approvals.set(target,{plan,at:now()});
+          return reply({choices:plan.choices});
+        }
+        if (!old || now()-old.at>60000 || !plan.choices.length || JSON.stringify(plan)!==JSON.stringify(old.plan) ||
+            JSON.stringify(args.choices)!==JSON.stringify(plan.choices) || plan.choices.some(x=>x.id===foreground())) return fail();
+        const done = [];
+        for (const item of plan.choices) {
+          try {
+            const latest=await safePlan(target);
+            if (!latest.choices.some(x=>JSON.stringify(x)===JSON.stringify(item)) ||
+              latest.stamp!==plan.stamp || foreground()===item.id) break;
+            const raw = await write('complete_sessions',{session_ids:[item.id]});
+            if (!completionReceipt(raw,item.id).mode) break;
+            done.push(item.id);
+          } catch { break; }
+        }
+        if (done.length===plan.choices.length) recent.delete(target);
+        return reply({done});
+      }
+      if (!['move','cancel'].includes(action) || !local(args.source) || !id) return fail();
+      const old = cached?.view.merges.find(m=>m.target===target)?.rows.find(x=>x.id===id);
+      if (!old || old.source!==args.source || old.rank!==args.rank) return fail();
+      const {view,index} = await collect();
+      if (view.partial || !index.get(target)?.verified) return fail();
+      const row = view.merges.find(m=>m.target===target)?.rows.find(x=>x.id===id);
+      if (!row || row.source!==old.source || row.rank!==old.rank || !(action==='move'?row.canMove:row.canCancel)) return fail();
+      const fresh=await must('list_session_queue',{session_id:target});
+      const control=queueRows(fresh,index)?.find(x=>x.id===id);
+      if (fresh.session_id!==target || !control || control.source!==old.source || control.rank!==old.rank ||
+          !(action==='move'?control.canMove:control.canCancel)) return fail();
+      const raw = await write(action+'_session_queued_message',{session_id:target,queued_message_id:id,
+        ...(action==='move'?{position:0}:{})});
+      const result = raw?.structuredContent || JSON.parse(raw?.content?.[0]?.text || '{}');
+      return !raw?.isError && result.ok!==false && (action==='move'?result.position===0:result.cancelled===true)
+        ? reply({changed:true}) : fail();
+    } catch { return fail(); }
+    finally { busy=false; cached=null; }
+  }
+  return handle;
+}

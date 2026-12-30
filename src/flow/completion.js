@@ -1,3 +1,13 @@
+// Shared fail-closed check for individual hand-offs and the reviewed source list.
+export function isFinishedNode(n) {
+  return !(n.phase !== 'done' || (n.ownPhase && n.ownPhase !== 'done') ||
+          (n.runtimeState && !['idle', 'done'].includes(n.runtimeState)) ||
+          (n.outcome && n.outcome !== 'succeeded') ||
+          (n.reviewStatus && !['passed', 'approved'].includes(n.reviewStatus)) ||
+          n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 ||
+          (n.hasChildren && !n.children?.length));
+}
+
 // Both the panel and the resident process check the full, unfiltered tree.
 // A quiet or stopped task is not evidence of successful completion.
 export function completionTree(snapshot, target, foreground = '') {
@@ -20,12 +30,7 @@ export function completionTree(snapshot, target, foreground = '') {
     if (!n.archived) {
       if (!valid(n.sessionId) || device(n.sessionId) !== device(root) ||
           nodes.has(n.sessionId) || n.sessionId === root ||
-          n.phase !== 'done' || (n.ownPhase && n.ownPhase !== 'done') ||
-          (n.runtimeState && !['idle', 'done'].includes(n.runtimeState)) ||
-          (n.outcome && n.outcome !== 'succeeded') ||
-          (n.reviewStatus && !['passed', 'approved'].includes(n.reviewStatus)) ||
-          n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 ||
-          (n.hasChildren && !n.children?.length)) return null;
+          !isFinishedNode(n)) return null;
       nodes.set(n.sessionId, n);
     }
     for (const child of n.children || []) stack.push(child);

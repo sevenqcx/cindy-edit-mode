@@ -72,6 +72,8 @@ def route(r):
     url = r.request.url.split('/')[-1]
     if url == 'studio.html':
         r.fulfill(body=html, content_type='text/html; charset=utf-8')
+    elif url == 'studio.css':
+        r.fulfill(body=(ui / url).read_text(), content_type='text/css')
     elif url in ('sdk.js', 'md-engine.mjs', 'pdf-engine.mjs'):
         r.fulfill(body=sdk if url == 'sdk.js' else (ui / url).read_text(), content_type='text/javascript; charset=utf-8')
     else:
@@ -140,7 +142,8 @@ def toast_paths(browser, width, theme):
     print('Toast PASS',width,theme,'restore, hide, center, lock, save, wrapped warning',height)
     page.close()
 
-with sync_playwright() as pw:
+if __name__ == '__main__':
+    pw = sync_playwright().start()
     browser = pw.chromium.launch()
     for width,theme in [(420,'light'),(520,'dark')]:
         toast_paths(browser,width,theme)
@@ -965,3 +968,4 @@ with sync_playwright() as pw:
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()
+    pw.stop()

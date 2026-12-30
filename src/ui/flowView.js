@@ -1,3 +1,4 @@
+import { createOverviewView, overviewWires } from './overviewView.js';
 // Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
 // Crisp HTML/CSS node cards + live-measured orthogonal rounded SVG bus wires.
 // Zero wire-through-card intersections, zero red spiderweb loops, zero code jargon.
@@ -702,6 +703,7 @@ export function createFlowViewController({
   const listeners = new AbortController();
   const listen = (target, type, fn, options) =>
     target.addEventListener(type, fn, { ...options, signal: listeners.signal });
+  const overview = createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail});
   function clearDetail() {
     clearTimeout(detailTimer);
     detailGeneration++;
@@ -751,7 +753,7 @@ export function createFlowViewController({
   function syncLockButtonUi() {
     if (!lockBtnEl) return;
     const txt = tr();
-    const unlocked = !state.orderLocked;
+    const unlocked = !state.global && !state.orderLocked;
     lockBtnEl.classList.toggle('is-unlocked', unlocked);
     lockBtnEl.setAttribute('aria-pressed', unlocked ? 'true' : 'false');
     lockBtnEl.title = unlocked ? txt.lockTipUnlocked : txt.lockTipLocked;
@@ -772,7 +774,14 @@ export function createFlowViewController({
   function getProjectedSnapshot() {
     if (!state.snapshot) return null;
     const key = dismissRootKey();
-    const res = dismissStore.applyToSnapshot(key, state.snapshot, { manualCollapsedMap });
+    let snap = state.snapshot;
+    if (!snap.isRemote && state.overview?.merges.length && snap.lead) {
+      const known = new Set([...allTreeWorkers(snap.workers),...(snap.wrappedWorkers||[])].map(n=>n.sessionId));
+      const extra = state.overview.nodes.filter(n=>!known.has(n.sessionId) && n.sessionId!==snap.lead.sessionId &&
+        overview.mergeFor(n.sessionId)?.rows.some(r=>r.source===snap.lead.sessionId));
+      if (extra.length) snap={...snap,workers:[...snap.workers,...extra]};
+    }
+    const res = dismissStore.applyToSnapshot(key, snap, { manualCollapsedMap });
     return res.snapshot;
   }
 
@@ -922,6 +931,7 @@ export function createFlowViewController({
     state.interactionDetails.delete(key);
     state.interactionDrafts.delete(key);
     const pruneArr = (arr) => (Array.isArray(arr) ? arr.filter((x) => !(x.companionId === companionId && x.ref === interactionRef)) : arr);
+    for (const n of state.overview?.nodes || []) n.pendingInteractions=pruneArr(n.pendingInteractions);
     if (state.snapshot) {
       if (state.snapshot.lead) {
         const nextLeadInts = pruneArr(state.snapshot.lead.pendingInteractions);
@@ -1262,7 +1272,7 @@ export function createFlowViewController({
     const kindTag = kindBadgeLabel(node.kind, txt);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
-    const unlocked = !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
+    const unlocked = !state.global && !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
     const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
     const depthNum = Number(node.depth || 1);
     const subToggle = computeSubtreeToggleProps(node, txt);
@@ -1506,7 +1516,7 @@ export function createFlowViewController({
     const kindTag = kindBadgeLabel(node.kind, txt);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
-    const unlocked = !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
+    const unlocked = !state.global && !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
     const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
     const depthNum = Number(node.depth || 1);
     const subToggle = computeSubtreeToggleProps(node, txt);
@@ -1717,7 +1727,8 @@ export function createFlowViewController({
     const txt = tr();
     if (!state.selectedNodeId) return '';
     const allNodes = [tiers.lead, ...(tiers.isDeepTree ? allTreeWorkers(tiers.primaryWorkers) : [...tiers.primaryWorkers, ...tiers.reviewWorkers])].filter(Boolean);
-    const node = allNodes.find((n) => n.id === state.selectedNodeId);
+    const node = allNodes.find((n) => n.id === state.selectedNodeId) ||
+      state.snapshot?.wrappedWorkers?.find(n=>n.id===state.selectedNodeId && overview.mergeFor(n.sessionId)?.done);
     if (!node) return '';
 
     const detail = state.selectedDetail && state.selectedDetail.sessionId === node.sessionId ? state.selectedDetail : null;
@@ -1746,6 +1757,7 @@ export function createFlowViewController({
           </div>
           <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
         </div>
+        ${overview.drawer(node)}
         ${renderApprovalBlock(node, { inModal: false, extraSource: detail, sessionUrl })}
         <div class="flow-drawer-desc">${esc(summary)}</div>
         ${reworkNote ? `<div class="flow-drawer-note"><strong>${esc(txt.reworkPrefix)}</strong>${esc(reworkNote)}</div>` : ''}
@@ -1766,7 +1778,7 @@ export function createFlowViewController({
               ${uiIcon('doc', 12)}<span>${esc(txt.btnOpenDoc)}</span>
             </button>
           ` : ''}
-          ${node.kind !== 'lead' ? `
+          ${!state.global && node.kind !== 'lead' ? `
             <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(txt.btnDismissTip)}">
               <span>${esc(txt.btnDismiss)}</span>
             </button>
@@ -1816,6 +1828,7 @@ export function createFlowViewController({
                   ${subHint}
                 </div>
                 <div class="wf-wrapped-right">
+                  ${overview.mergeFor(w.sessionId)?.done ? `<button class="wf-restore-btn" data-flow-action="select-node" data-node-id="${esc(w.id)}">${overview.t('合流队列','Shared queue')}</button>` : ''}
                   ${w.manuallyDismissed ? `
                     <button type="button" class="wf-restore-btn" data-flow-action="restore-node" data-restore-node-id="${esc(w.id)}" data-flow-stop="1">${esc(w.archived ? txt.restoreArchived : txt.btnRestore)}</button>
                   ` : ''}
@@ -2104,7 +2117,7 @@ export function createFlowViewController({
     svg.setAttribute('height', String(h));
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
 
-    const wires = tiers.isDeepTree
+    const wires = tiers.overview ? overviewWires(tiers.overview,boxesById) : tiers.isDeepTree
       ? computeRecursiveTreeWires(tiers.lead, tiers.primaryWorkers, boxesById, manualCollapsedMap)
       : computeOrthogonalWires(tiers, boxesById);
     svg.innerHTML = wires.map((wire, idx) => {
@@ -2277,6 +2290,47 @@ export function createFlowViewController({
     }
   }
 
+  function renderGlobal(width) {
+    const view=state.overview;
+    const nodes=view?.nodes || [];
+    let shell=stageEl.querySelector('.wf-global');
+    if (!shell) {
+      resetCanvasDomRefs();
+      stageEl.innerHTML='<div class="flow-canvas-shell wf-global" data-flow-canvas="1"><div class="wf-viewport"><div class="wf-world"><svg class="wf-wires-svg" aria-hidden="true"></svg><div class="wf-forest"></div></div></div><div class="wf-overlays-host"></div></div>';
+      shell=stageEl.querySelector('.wf-global');
+    }
+    shell.classList.toggle('is-narrow',width<540);
+    shell.classList.toggle('is-wide',width>=540);
+    const tiers={overview:view,primaryWorkers:nodes,reviewWorkers:[],empty:!nodes.length};
+    currentTiers=tiers;
+    if (view?.partial) {
+      const warning=overview.t('部分对话未同步，请刷新','Some chats unavailable. Refresh to retry.');
+      shell.title=warning;
+    } else shell.removeAttribute('title');
+    const forest=shell.querySelector('.wf-forest');
+    const byId=new Map(nodes.map(n=>[n.id,n]));
+    const parents=new Set(view?.links.map(([from])=>from));
+    const markup=view?.groups.map(rows=>'<div class="wf-line">'+rows.map(layer=>
+      '<div class="wf-layer">'+layer.map(id=>renderMemberCard(byId.get(id),parents.has(id),width<540)).join('')+'</div>').join('')+'</div>').join('');
+    const empty=state.overviewError || view?.partial ? overview.t('未能读取全部任务，请刷新','Some tasks unavailable. Refresh to retry.') :
+      view ? overview.t('暂无活跃对话','No active conversations') : tr().loadingFlow;
+    const html=markup || '<div class="flow-empty-desc">'+esc(empty)+'</div>';
+    if (forest._rendered!==html) { forest.innerHTML=html; forest._rendered=html; }
+    for (const el of forest.querySelectorAll('[data-node-id]')) overview.decorate(el,byId.get(el.dataset.nodeId).sessionId);
+    if (!nodes.length) shell.querySelector('svg').innerHTML='';
+    currentTopologyKey=JSON.stringify([view?.links,view?.merges]);
+    paintWires(tiers,{topologyKey:currentTopologyKey});
+    const host=shell.querySelector('.wf-overlays-host');
+    const overlay=renderSelectedDrawer(tiers)+renderFeedModal();
+    if (overlay!==lastOverlayHtml) {
+      const saved=captureOverlayFocus(host);
+      lastOverlayHtml=overlay;
+      host.innerHTML=overlay;
+      restoreOverlayFocus(host,saved);
+    }
+    syncElapsedTicker(tiers);
+  }
+
   function render() {
     if (!stageEl) return;
     const projectedSnap = getProjectedSnapshot();
@@ -2294,6 +2348,14 @@ export function createFlowViewController({
     const txt = tr();
     const measuredW = stageEl.clientWidth || state.containerWidth || 400;
     state.containerWidth = measuredW;
+    overview.header(new Set([projectedSnap?.lead,...allTreeWorkers(projectedSnap?.workers)].map(n=>n?.sessionId)));
+    if (lockBtnEl) lockBtnEl.hidden=!!state.global;
+    if (taskBtnEl) taskBtnEl.hidden=!!state.global;
+    if (state.global) {
+      renderGlobal(measuredW);
+      restoreFeedScroll(hadFeedBody,prevFeedNearBottom,prevFeedScrollTop);
+      return;
+    }
 
     if (state.loading && !state.snapshot) {
       resetCanvasDomRefs();
@@ -2561,6 +2623,7 @@ export function createFlowViewController({
       ].join('|');
     }
 
+    for (const [id,el] of cardElById) overview.decorate(el,el.getAttribute('data-feed-session'));
     // Reconcile Dock in place
     const dockEl = shell.querySelector(':scope > .flow-dock');
     if (dockEl) {
@@ -2918,6 +2981,7 @@ export function createFlowViewController({
       return state.pendingRefreshPromise;
     }
 
+    void overview.read(force);
     const reqGen = ++snapshotReqGen;
     state.inFlight = true;
     state.inFlightForce = Boolean(force);
@@ -3183,6 +3247,7 @@ export function createFlowViewController({
   let lastNodeClick = { id: '', ts: 0 };
 
   function findNodeMetaById(nid) {
+    if (state.global) return state.overview?.nodes.find(n=>n.id===nid);
     const all = [state.snapshot?.lead, ...allTreeWorkers(getProjectedSnapshot()?.workers)].filter(Boolean);
     return all.find((n) => n.id === nid) || null;
   }
@@ -3195,6 +3260,8 @@ export function createFlowViewController({
     if (act !== 'select-node') {
       lastNodeClick = { id: '', ts: 0 };
     }
+    if (act?.startsWith('merge-')) return overview.action(el,act.slice(6));
+    if (['select-node','close-drawer','open-approval'].includes(act)) overview.clear();
     if (act === 'retry-index') {
       resetPollBackoff({ immediate: true, force: true });
       return;
@@ -3451,7 +3518,7 @@ export function createFlowViewController({
     }
 
     if (act === 'select-node') {
-      if (!state.orderLocked) return;
+      if (!state.orderLocked && !state.global) return;
       const nid = el.getAttribute('data-node-id');
       const feedSid = el.getAttribute('data-feed-session') || '';
       const now = Date.now();
@@ -3907,6 +3974,8 @@ export function createFlowViewController({
       state.sessionId = nextSid;
       if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
       if (changed) {
+        state.global=false;
+        overview.clear();
         state.selectedSessionId = '';
         state.activeRootSessionId = '';
         state.taskMenuOpen = false;
@@ -3938,6 +4007,8 @@ export function createFlowViewController({
       state.activeRootSessionId = '';
       if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
       if (changed) {
+        state.global=false;
+        overview.clear();
         state.selectedNodeId = null;
         state.selectedDetail = null;
         state.addDrawerOpen = false;
