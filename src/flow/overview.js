@@ -2,7 +2,12 @@ import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
 import { safeOrphanIdentity, safeOrphanRuntime, completionReceipt, isFinishedNode } from './completion.js';
 
-const incomplete = data => ['partial','cloud_incomplete','cloud_failed','truncated'].some(k=>
+// Cindy bounds list_tasks by bytes. Only a nonempty, resumable task
+// page can be truncated without losing evidence; list() follows its cursor.
+const incomplete = (data,tool) => (data?.truncated &&
+  !(tool==='list_tasks' && data.hasMore===true && typeof data.nextCursor==='string' &&
+    data.nextCursor.trim() && Array.isArray(data.tasks) && data.tasks.length)) ||
+  ['partial','cloud_incomplete','cloud_failed'].some(k=>
   Array.isArray(data?.[k]) ? data[k].length>0 : !!data?.[k]);
 const local = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
 const available = x => x && !x.archived && !['deleted','archived'].includes(x.status);
@@ -74,19 +79,21 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
   const recent = new Map(), approvals = new Map();
   const must = async (tool,args) => {
     const r = await read(tool,args);
-    if (!r?.ok || !r.data || r.data.ok === false || incomplete(r.data)) throw Error('Unavailable');
+    if (!r?.ok || !r.data || r.data.ok === false || incomplete(r.data,tool)) throw Error('Unavailable');
     return r.data;
   };
   async function list(tool, field, args) {
     const rows = [], cursors = new Set();
+    let expected=0;
     let cursor;
     do {
       const page = await must(tool,{ ...args, ...(cursor ? {cursor} : {}) });
       if (!Array.isArray(page[field])) throw Error('Missing index');
       rows.push(...page[field]);
+      if (Number.isSafeInteger(page.totalMatching)) expected=Math.max(expected,page.totalMatching);
       cursor = page.nextCursor || page.next_cursor;
       if (cursors.size>=50 || ((page.hasMore || page.has_more) && !cursor) || (cursor && cursors.has(cursor)) ||
-          (!cursor && page.totalMatching > rows.length)) throw Error('Incomplete index');
+          (!cursor && expected > rows.length)) throw Error('Incomplete index');
       cursors.add(cursor);
     } while (cursor);
     return rows;

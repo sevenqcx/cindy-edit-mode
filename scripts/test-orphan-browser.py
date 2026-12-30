@@ -57,6 +57,12 @@ with sync_playwright() as pw:
           writes.push(id);t.status='archived';
           return reply({count:1,changed:[{session_id:id,mode:'archived'}]});
         }
+        if(name==='list_tasks' && !args.origin_session_id){
+          if(!args.cursor)return reply({tasks:[{id:'former',kind:'task',phase:'idle',status:'archived'}],
+            truncated:true,hasMore:true,nextCursor:'next',totalMatching:2});
+          if(args.cursor!=='next')throw Error('bad cursor');
+          window.pages=(window.pages||0)+1;
+        }
         return orig(_,name,args);
       };
     }""")
@@ -116,6 +122,7 @@ with sync_playwright() as pw:
     ordered(main)
     for sid in ['gone','arch','active','queued','ask','children','denied']:
         assert card(main,sid).count()==0,sid
+    assert host.evaluate('window.pages>=2')
     assert not errors,errors
     print('Chromium PASS',browser.version,'two origins, drag, restore, reload, six zero-write guards, exact archives',host.evaluate('writes'))
     browser.close()

@@ -7,6 +7,7 @@ async function scenario(risk) {
   const worker={id:'w',title:'Worker',status:'active',source:'desktop',orcaRole:'worker',
     lastActivityAt:1000,queuedCount:0};
   const sessions=[worker];
+  if(risk.startsWith('page'))sessions.push({id:'quiet',status:'active',source:'desktop'});
   const parent={id:'p',status:'archived',source:'desktop',lastActivityAt:800};
   if (['archived','parentBusy','parentUnknown','live'].includes(risk)) sessions.push({...parent,status:risk==='live'?'active':'archived'});
   if (risk==='child') sessions.push({...worker,id:'kid',parentSessionId:'w'});
@@ -27,6 +28,12 @@ async function scenario(risk) {
     const ok=data=>({structuredContent:{ok:true,...data}});
     const fail=errorCode=>({isError:true,content:[{type:'text',text:JSON.stringify({ok:false,errorCode})}]});
     if(name==='list_sessions')return ok({sessions,partial:risk==='partial'});
+    if(name==='list_tasks' && risk.startsWith('page') && !args.origin_session_id) {
+      if(args.cursor && risk!=='pageRepeat')return ok({tasks:[]});
+      return ok({tasks:[{id:'quiet',kind:'task',phase:'idle'}],truncated:true,hasMore:true,
+        totalMatching:risk==='pageShort'?2:1,partial:risk==='pagePartial',
+        nextCursor:risk==='pageMissing'?undefined:'second'});
+    }
     if(name==='list_tasks')return ok({tasks:args.origin_session_id ?
       ((risk==='hiddenChild'||late)?[{id:'nested',phase:'running'}]:[]) : risk==='ticket'?[worker]:[]});
     if(name==='get_chat_history')return ok({cloud_incomplete:risk==='cloud',cloud_failed:risk==='failedCloud',messages:risk==='unknown'||id==='other'?[]:[{id:'m',role:'user',
@@ -56,17 +63,17 @@ async function scenario(risk) {
   engine.updateForegroundSession(risk==='current'?'w':'fg','');
   const run=async args=>(await engine.handleFlowOverview(args)).payload;
   const view=await run({action:'read'});
-  if(!['partial','cloud','failedCloud'].includes(risk))assert(view.nodes.some(x=>x.sessionId==='w'),risk);
+  if(!risk.startsWith('page') && !['partial','cloud','failedCloud'].includes(risk))assert(view.nodes.some(x=>x.sessionId==='w'),risk);
   assert.deepEqual(writes,[]);
   const receipt=await run({action:'dismiss',target:'w',id:risk==='stale'?'999':'1000'});
-  const allowed=['gone','archived','ticket','stopped','handled','reject'].includes(risk);
+  const allowed=['gone','archived','ticket','stopped','handled','reject','pageValid'].includes(risk);
   assert.deepEqual(writes,allowed?['w']:[],risk);
   assert.equal(receipt.mode,!allowed || risk==='reject'?undefined:risk==='handled'?'handled':'archived',risk);
 }
 for(const risk of ['gone','archived','ticket','stopped','handled','reject','live','liveDigest','child','hiddenChild',
   'conflict','canonical','pending','approvalUnavailable','unknown','running','queue','denied','digestQueue','digestRun',
   'ask','tool','visible','current','stale','noSource','remoteSource','remoteDigest','missingCompanion',
-  'unknownChild','lateChild','lateTask','partial','cloud','failedCloud','parentBusy','parentUnknown'])await scenario(risk);
+  'unknownChild','lateChild','lateTask','partial','cloud','failedCloud','parentBusy','parentUnknown','pageValid','pageShort','pageRepeat','pageMissing','pagePartial'])await scenario(risk);
 
 let kv={other:'keep',globalCanvasV1:'corrupt'};
 const engine=()=>createFlowEngine({fetch:async(url,opts)=>{
@@ -87,4 +94,4 @@ assert.equal(state.dismissed['global-a'].restored,true);
 assert.equal(state.dismissed['global-b'].id,'global-b');
 assert.deepEqual(state.order,['global-b','global-a']);
 assert.equal(kv.other,'keep');
-console.log('Orphan dismissal (37 scenarios), migration, concurrent edits, corruption and cold read PASS');
+console.log('Orphan dismissal (42 scenarios), migration, concurrent edits, corruption and cold read PASS');
