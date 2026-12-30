@@ -402,6 +402,177 @@ with sync_playwright() as pw:
     assert inc_res['degradedGone'], f"Degraded banner must clear upon recovery: {inc_res}"
     assert inc_res['addedReusedCard1'] and inc_res['wiresUpdatedOnAdd'], f"Adding node must reuse existing cards and repaint SVG wires: {inc_res}"
     print('v3.11.0 Browser Regression PASS: new state capsules, roundCountAtLeast, degraded banner, archived cleanup & incremental DOM (node refs/scroll/focus/selection/SVG)')
+    # v3.11.0 Item 25 Browser Regression: 5-level deep nested + multi-branch parallel tree, strict zero card overlap, full L4/L5 interaction parity, subtree toggle & incremental DOM preservation
+    b.evaluate("""() => {
+      const mk=(id,role,phase,depth,parentId,cardSummary,extra={})=>({
+        id,role,sessionId:id,sessionUrl:'cindy://session/'+id,kind:'ticket',stage:1,
+        depth,parentId,roundCount:1,phase,cardSummary,startedAt:Date.now()-45000,lastActivityAt:Date.now()-5000,
+        children:[],hasChildren:false,...extra
+      });
+      const l5a = mk('l5-1','L5端到端压测','running',5,'l4-1','正在执行五层端到端并发压测。');
+      const l5b = mk('l5-2','L5发布前审批','waiting',5,'l4-1','等待你拍板确认发布参数。',{
+        pendingInteractions:[{companionId:'comp-5',ref:'ref-q1',kind:'question',title:'确认开场版本'}]
+      });
+      const l4 = mk('l4-1','L4联调统筹','idle',4,'l3-1','统筹中 · 下属 1 推进中 / 1 待确认',{
+        isCoordinating:true,hasChildren:true,children:[l5a,l5b],
+        descendantCounts:{running:1,waiting:1,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:2,total:2}
+      });
+      const l3a = mk('l3-1','L3引擎组','idle',3,'l2-1','统筹中 · 下属 1 推进中 / 1 待确认',{
+        isCoordinating:true,hasChildren:true,children:[l4],
+        descendantCounts:{running:1,waiting:1,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:2,total:3}
+      });
+      const l3b = mk('l3-2','L3样式组','done',3,'l2-1','样式回归全部通过。');
+      const l2a = mk('l2-1','L2核心团队','idle',2,'l1-1','统筹中 · 下属 1 推进中 / 1 待确认 / 1 已完成',{
+        isCoordinating:true,hasChildren:true,children:[l3a,l3b],
+        descendantCounts:{running:1,waiting:1,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:1,active:2,total:5}
+      });
+      const l2b = mk('l2-2','L2失败分支','error',2,'l1-1','构建校验失败需排查。',{outcome:'failed'});
+      const l1a = mk('l1-1','L1研发统筹','idle',1,'l0','统筹中 · 下属 1 推进中 / 1 待确认 / 1 失败',{
+        isCoordinating:true,hasChildren:true,children:[l2a,l2b],
+        descendantCounts:{running:1,waiting:1,queued:0,failed:1,needsFix:0,interrupted:0,stopped:0,done:1,active:2,total:7}
+      });
+      const l2q1 = mk('l2-q1','L2已完工甲','done',2,'l1-2','已完成全部验收交付。');
+      const l2q2 = mk('l2-q2','L2已完工乙','done',2,'l1-2','文档归档完成。');
+      const l1b = mk('l1-2','L1完工支线','done',1,'l0','下属 2 项全部已交付',{
+        hasChildren:true,children:[l2q1,l2q2],
+        descendantCounts:{running:0,waiting:0,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:2,active:0,total:2}
+      });
+      window.nTreeSnap = {
+        sessionId:'l0',revision:20,
+        lead:{id:'l0',sessionId:'l0',sessionUrl:'cindy://session/l0',kind:'lead',depth:0,parentId:null,role:'主控',title:'五层并行协同总控',phase:'running',roundCount:4,maxDepth:5,hasChildren:true,
+          descendantCounts:{running:1,waiting:1,queued:0,failed:1,needsFix:0,interrupted:0,stopped:0,done:4,active:2,total:11}},
+        workers:[l1a,l1b],wrappedWorkers:[],
+        stats:{workerCount:2,wrappedCount:0,maxDepth:5,treeTotalNodes:11,treeActiveNodes:2,treeRunningNodes:1,treeWaitingNodes:1,treeFailedNodes:1,treeDoneNodes:4}
+      };
+      window.answeredList = [];
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.nTreeSnap);
+    }""")
+    # 1) All 5 active levels auto-expanded simultaneously; quiet L1-2 collapsed by default
+    assert b.locator('[data-node-id="l1-1"]').is_visible()
+    assert b.locator('[data-node-id="l2-1"]').is_visible() and b.locator('[data-node-id="l2-2"]').is_visible()
+    assert b.locator('[data-node-id="l3-1"]').is_visible() and b.locator('[data-node-id="l3-2"]').is_visible()
+    assert b.locator('[data-node-id="l4-1"]').is_visible()
+    assert b.locator('[data-node-id="l5-1"][data-depth="5"]').is_visible()
+    assert b.locator('[data-node-id="l5-2"][data-depth="5"]').is_visible()
+    assert b.locator('[data-node-id="l2-q1"]').count() == 0, 'Quiet all-done subtree must default to collapsed'
+    assert '5 层' in b.locator('.wf-lead-card .wf-lead-sub').inner_text()
+    # 2) Toggle expand quiet L1-2 subtree -> children appear; assert STRICT zero overlap across ALL 12 visible cards!
+    b.locator('[data-node-id="l1-2"] .wf-subtree-toggle').click()
+    assert b.locator('[data-node-id="l2-q1"]').is_visible() and b.locator('[data-node-id="l2-q2"]').is_visible()
+    geom = b.evaluate("""() => {
+      const cards = [...document.querySelectorAll('.wf-lead-card, .wf-card')];
+      const rects = cards.map(el => ({ id: el.getAttribute('data-node-id'), r: el.getBoundingClientRect() }));
+      const overlaps = [];
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i].r, c = rects[j].r;
+          if (a.right > c.left + 1 && a.left < c.right - 1 && a.bottom > c.top + 1 && a.top < c.bottom - 1) {
+            overlaps.push([rects[i].id, rects[j].id]);
+          }
+        }
+      }
+      const pathCount = document.querySelectorAll('.wf-wires-svg path').length;
+      return { cardCount: cards.length, overlaps, pathCount };
+    }""")
+    assert geom['cardCount'] == 12, f"Expected all 12 cards (L0 + 11 descendants) visible: {geom}"
+    assert geom['overlaps'] == [], f"Zero card overlap violated across 5-level parallel tree: {geom['overlaps']}"
+    assert geom['pathCount'] >= 11, f"Expected orthogonal tree wires for all 11 edges: {geom}"
+    # Collapse L1-2 back and verify children unmount cleanly
+    b.locator('[data-node-id="l1-2"] .wf-subtree-toggle').click()
+    assert b.locator('[data-node-id="l2-q1"]').count() == 0
+    # 3) Deep L4 click -> detail drawer; L5-1 dblclick -> live feed + jump; L5-2 corner seal -> in-place Q&A approval!
+    b.locator('[data-node-id="l4-1"] .wf-card-head').click()
+    assert 'L4联调统筹' in b.locator('.flow-drawer .flow-drawer-role').inner_text()
+    b.locator('.flow-drawer [data-flow-action="close-drawer"]').click()
+    b.locator('[data-node-id="l5-1"] .wf-card-head').dblclick()
+    b.wait_for_selector('.wf-feed-modal .wf-feed-assistant')
+    assert 'L5端到端压测' in b.locator('.wf-feed-modal .wf-feed-title').inner_text()
+    b.locator('.wf-feed-modal .wf-feed-jump-btn').click()
+    assert b.evaluate('opened.at(-1)') == {'sessionId': 'l5-1'}
+    b.locator('[data-node-id="l5-2"] .wf-approve-seal').click()
+    b.wait_for_selector('.flow-drawer .wf-approval-card .wf-approval-opt')
+    b.locator('.flow-drawer .wf-approval-opt').first.click()
+    b.locator('.flow-drawer [data-flow-action="interaction-submit-question"]').click()
+    b.wait_for_function("window.answeredList && window.answeredList.length === 1")
+    assert b.locator('[data-node-id="l5-2"] .wf-approve-seal').count() == 0
+    b.locator('.flow-drawer [data-flow-action="close-drawer"]').click()
+    # 4) Deep L5 real-time update preserves card DOM refs across all 5 levels & viewport scroll position!
+    deep_inc = b.evaluate("""() => {
+      const vp = document.querySelector('.wf-viewport');
+      vp.scrollTop = 120;
+      vp.scrollLeft = 80;
+      const refL1 = document.querySelector('[data-node-id="l1-1"]');
+      const refL4 = document.querySelector('[data-node-id="l4-1"]');
+      const refL5 = document.querySelector('[data-node-id="l5-1"]');
+      const next = structuredClone(window.nTreeSnap);
+      next.revision = 21;
+      const l5Node = next.workers[0].children[0].children[0].children[0].children[0];
+      l5Node.cardSummary = '五层压测已完成 90% 指标核验。';
+      l5Node.roundCount = 3;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(next);
+      return {
+        sameL1: document.querySelector('[data-node-id="l1-1"]') === refL1,
+        sameL4: document.querySelector('[data-node-id="l4-1"]') === refL4,
+        sameL5: document.querySelector('[data-node-id="l5-1"]') === refL5,
+        scrollTop: vp.scrollTop,
+        scrollLeft: vp.scrollLeft,
+        l5Text: document.querySelector('[data-node-id="l5-1"] .wf-card-summary').textContent,
+        l5Round: document.querySelector('[data-node-id="l5-1"] .wf-meta-pill').textContent,
+      };
+    }""")
+    assert deep_inc['sameL1'] and deep_inc['sameL4'] and deep_inc['sameL5'], f"Deep N-tree incremental DOM must reuse card refs: {deep_inc}"
+    assert deep_inc['scrollTop'] == 120 and deep_inc['scrollLeft'] == 80, f"Deep N-tree must preserve scrollTop & scrollLeft: {deep_inc}"
+    assert deep_inc['l5Text'] == '五层压测已完成 90% 指标核验。' and deep_inc['l5Round'] == '第 3 轮'
+    print('v3.11.0 Item 25 Browser Regression PASS: 5-level parallel tree, 0 card overlap across 12 nodes, L4/L5 full interactions & incremental DOM')
+    # Hard Rule Browser Verification: finished L1/L2 coordinator with active L3 descendant NEVER renders green 已交付/待收尾; elevates by priority & recovers done only when all children finish
+    b.evaluate("""() => {
+      const mk=(id,role,phase,depth,parentId,cardSummary,extra={})=>({
+        id,role,sessionId:id,sessionUrl:'cindy://session/'+id,kind:'ticket',stage:1,
+        depth,parentId,roundCount:1,phase,cardSummary,startedAt:Date.now()-30000,lastActivityAt:Date.now()-4000,
+        children:[],hasChildren:false,...extra
+      });
+      const l3Run = mk('hr-l3-run','三级执行','running',3,'hr-l2','正在执行核心任务。');
+      const l3Wait = mk('hr-l3-wait','三级审批','waiting',3,'hr-l2','等你拍板确认。',{
+        pendingInteractions:[{companionId:'comp-hr',ref:'ref-q1',kind:'question',title:'确认参数'}]
+      });
+      const l2 = mk('hr-l2','二级子统筹','waiting',2,'hr-l1','统筹中 · 下属 1 推进中 / 1 待确认',{
+        ownPhase:'done',isCoordinating:true,needsWrapUp:false,hasChildren:true,children:[l3Run,l3Wait],
+        descendantCounts:{running:1,waiting:1,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:2,total:2}
+      });
+      const l1 = mk('hr-l1','一级统筹','waiting',1,'hr-l0','统筹中 · 下属 1 推进中 / 1 待确认',{
+        ownPhase:'done',isCoordinating:true,needsWrapUp:false,hasChildren:true,children:[l2],
+        descendantCounts:{running:1,waiting:1,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:2,total:3}
+      });
+      window.hrSnap = {
+        sessionId:'hr-l0',revision:30,
+        lead:{id:'hr-l0',sessionId:'hr-l0',sessionUrl:'cindy://session/hr-l0',kind:'lead',depth:0,parentId:null,role:'主控',title:'统筹状态聚合回归',phase:'waiting',roundCount:2,maxDepth:3,hasChildren:true,
+          descendantCounts:{running:1,waiting:1,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:2,total:4}},
+        workers:[l1],wrappedWorkers:[],stats:{workerCount:1,doneWorkers:0,needsWrapCount:0,maxDepth:3,treeWaitingNodes:1,treeRunningNodes:1}
+      };
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.hrSnap);
+    }""")
+    # L1 & L2 have ownPhase='done' but active waiting L3 -> MUST render amber state-waiting + 统筹待确认 (NOT green done / 待收尾 / duplicate seal)
+    assert 'state-waiting' in (b.locator('[data-node-id="hr-l1"]').get_attribute('class') or '')
+    assert 'state-done' not in (b.locator('[data-node-id="hr-l1"]').get_attribute('class') or '')
+    assert b.locator('[data-node-id="hr-l1"] .wf-state-pill').inner_text() == '统筹待确认'
+    assert b.locator('[data-node-id="hr-l1"] .wf-approve-seal').count() == 0, 'Promoted parent should not duplicate child approval seal'
+    assert b.locator('[data-node-id="hr-l3-wait"] .wf-approve-seal').count() == 1, 'Actual waiting L3 leaf keeps corner approval seal'
+    assert '已交付' not in b.locator('.wf-lead-card .wf-lead-sub').inner_text()
+    # Once all L3 finish -> L1 immediately recovers state-done & 已交付
+    b.evaluate("""() => {
+      const doneSnap = structuredClone(window.hrSnap);
+      doneSnap.revision = 31;
+      const l1 = doneSnap.workers[0];
+      const l2 = l1.children[0];
+      l2.children.forEach(c => { c.phase = 'done'; c.pendingInteractions = []; c.cardSummary = '已交工。'; });
+      l2.phase = 'done'; l2.isCoordinating = false; l2.descendantCounts = {running:0,waiting:0,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:2,active:0,total:2};
+      l1.phase = 'done'; l1.isCoordinating = false; l1.cardSummary = '全部下属交工。'; l1.descendantCounts = {running:0,waiting:0,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:3,active:0,total:3};
+      doneSnap.lead.phase = 'done';
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(doneSnap);
+    }""")
+    assert 'state-done' in (b.locator('[data-node-id="hr-l1"]').get_attribute('class') or '')
+    assert b.locator('[data-node-id="hr-l1"] .wf-state-pill').inner_text() == '已交付'
+    print('v3.11.0 Item 25 Hard Rule Browser PASS: finished coordinator never shows done while L3 active, recovers done once all finish')
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()

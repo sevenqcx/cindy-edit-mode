@@ -15,6 +15,8 @@ import {
   buildOrthogonalBusPath,
   buildWorkflowTiers,
   computeOrthogonalWires,
+  computeRecursiveTreeWires,
+  isSubtreeExpanded,
   resolveColumnCount,
 } from '../src/flow/layout.js';
 import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
@@ -2385,7 +2387,389 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
   }
 }
 
-console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (27/27)');
+// 28. Item 25: 5-Level Deep Nesting (L0->L1->L2->L3->L4->L5) + Multi-Branch Parallelism, Coordinator Summary, Archived Pruning & Smart Expand/Collapse
+{
+  const l0 = 'aa000000-0000-4000-8000-000000000000';
+  const l1a = 'aa000000-0000-4000-8000-000000000011';
+  const l1b = 'aa000000-0000-4000-8000-000000000012';
+  const l1cArch = 'aa000000-0000-4000-8000-000000000013';
+  const l2a1 = 'aa000000-0000-4000-8000-000000000021';
+  const l2a2 = 'aa000000-0000-4000-8000-000000000022';
+  const l2b1 = 'aa000000-0000-4000-8000-000000000023';
+  const l2b2 = 'aa000000-0000-4000-8000-000000000024';
+  const l2cArchChild = 'aa000000-0000-4000-8000-000000000025';
+  const l3a1a = 'aa000000-0000-4000-8000-000000000031';
+  const l3a1b = 'aa000000-0000-4000-8000-000000000032';
+  const l4a = 'aa000000-0000-4000-8000-000000000041';
+  const l5a = 'aa000000-0000-4000-8000-000000000051';
+  const l5b = 'aa000000-0000-4000-8000-000000000052';
+
+  const fixedNow = Date.parse('2026-12-30T09:01:00Z');
+  const archivedBranchRpcs = [];
+
+  const sessions = [
+    { id: l0, title: '五层协同总控', orcaRole: 'lead', status: 'active', lastActivityAt: '2026-12-30T09:00:55Z' },
+    { id: l1a, title: 'L1研发统筹', parentSessionId: l0, status: 'active', phase: 'idle', lastActivityAt: '2026-12-30T09:00:50Z' },
+    { id: l1b, title: 'L1已完工支线', parentSessionId: l0, status: 'active', phase: 'done', lastActivityAt: '2026-12-30T09:00:40Z' },
+    { id: l1cArch, title: 'L1已归档支线', parentSessionId: l0, status: 'archived', archived: true, phase: 'done', lastActivityAt: '2026-12-30T09:00:30Z' },
+    // L2 under L1-A (L2-A1 is a nested Orca Lead with parentSessionId = L1-A!)
+    { id: l2a1, title: 'L2核心模块团队', orcaRole: 'lead', parentSessionId: l1a, status: 'active', phase: 'idle', lastActivityAt: '2026-12-30T09:00:50Z' },
+    { id: l2a2, title: 'L2并行失败分支', parentSessionId: l1a, status: 'active', phase: 'error', lastActivityAt: '2026-12-30T09:00:45Z' },
+    // L2 under L1-B (all done -> quiet subtree!)
+    { id: l2b1, title: 'L2素材整理', parentSessionId: l1b, status: 'active', phase: 'done', lastActivityAt: '2026-12-30T09:00:35Z' },
+    { id: l2b2, title: 'L2文案校审', parentSessionId: l1b, status: 'active', phase: 'done', lastActivityAt: '2026-12-30T09:00:36Z' },
+    // L2 under archived L1-C -> MUST BE PRUNED (never queried!)
+    { id: l2cArchChild, title: 'L2归档后代', parentSessionId: l1cArch, status: 'active', phase: 'running', lastActivityAt: '2026-12-30T09:00:10Z' },
+    // L3 under L2-A1
+    { id: l3a1a, title: 'Worker · L3引擎组 · eng', orcaRole: 'worker', parentSessionId: l2a1, status: 'active', phase: 'idle', lastActivityAt: '2026-12-30T09:00:50Z' },
+    { id: l3a1b, title: 'Worker · L3样式组 · css', orcaRole: 'worker', parentSessionId: l2a1, status: 'active', phase: 'done', lastActivityAt: '2026-12-30T09:00:48Z' },
+    // L4 under L3-A1a
+    { id: l4a, title: 'L4深度联调统筹', parentSessionId: l3a1a, status: 'active', phase: 'idle', lastActivityAt: '2026-12-30T09:00:52Z' },
+    // L5 under L4-A (2 parallel leaf branches: 1 running + 1 waiting!)
+    { id: l5a, title: 'L5端到端压测', parentSessionId: l4a, status: 'active', phase: 'running', lastActivityAt: '2026-12-30T09:00:58Z' },
+    { id: l5b, title: 'L5发布前审批', parentSessionId: l4a, status: 'active', phase: 'waiting-permission', lastActivityAt: '2026-12-30T09:00:57Z' },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions } };
+          if (tool === 'get_task_digest') {
+            const sid = args.session_id;
+            if (sid === l1cArch || sid === l2cArchChild) archivedBranchRpcs.push(`digest:${sid}`);
+            const s = sessions.find((x) => x.id === sid);
+            if (sid === l5b) return { structuredContent: { phase: 'waiting-permission', pendingQuestion: '请批准 L5 发布脚本执行', title: s.title } };
+            return { structuredContent: { phase: s?.phase || 'idle', status: s?.status || 'active', title: s?.title || '' } };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === l1cArch || sid === l2cArchChild) archivedBranchRpcs.push(`hist:${sid}`);
+            if (sid === l0) {
+              return {
+                structuredContent: {
+                  messages: [
+                    { id: 'u0', role: 'user', createdAt: '2026-12-30T09:00:00Z', content: '启动五层并行协同' },
+                    { id: 't1', role: 'tool_use', toolUseId: 'tu-arch', createdAt: '2026-12-30T09:00:05Z', content: { name: 'send_to_session', input: { title: 'L1已归档支线', message: '旧支线' } } },
+                    { id: 'tr1', role: 'tool_result', toolUseId: 'tu-arch', createdAt: '2026-12-30T09:00:06Z', content: JSON.stringify({ target_session_id: l1cArch, target_title: 'L1已归档支线', wake_kind: 'created' }) },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { messages: [{ id: `a-${sid}`, role: 'assistant', createdAt: '2026-12-30T09:00:50Z', content: `节点 ${sid.slice(-2)} 正在推进专项交付。` }], hasMore: false } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: l0, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.stats.maxDepth, 5, 'Must recursively discover all 5 levels without truncating at L2 or L3');
+  assert.equal(snap.lead.depth, 0);
+  assert.equal(snap.lead.maxDepth, 5);
+  assert.equal(snap.stats.treeRunningNodes, 1, 'L5-A running must be aggregated to root');
+  assert.equal(snap.stats.treeWaitingNodes, 1, 'L5-B waiting must be aggregated to root');
+  assert.equal(snap.stats.treeFailedNodes, 1, 'L2-A2 error must be aggregated to root');
+  assert.equal(snap.stats.treeTotalNodes, 12, 'All 12 active/recent nodes across L1..L5 must be accounted for');
+
+  const n1a = snap.workers.find((w) => w.sessionId === l1a);
+  const n1b = snap.workers.find((w) => w.sessionId === l1b);
+  const n1c = snap.workers.find((w) => w.sessionId === l1cArch);
+  assert.ok(n1a && n1b && n1c);
+  assert.equal(n1a.depth, 1);
+  assert.equal(n1a.isCoordinating, true, 'Intermediate coordinator L1-A waiting on active descendants must show coordinating state');
+  assert.equal(n1a.needsWrapUp, false, 'Coordinating node must never show 待收尾');
+  assert.ok(n1a.cardSummary.includes('统筹中'), `Expected coordinator summary on L1-A, got: ${n1a.cardSummary}`);
+
+  const n2a1 = n1a.children.find((c) => c.sessionId === l2a1);
+  const n2a2 = n1a.children.find((c) => c.sessionId === l2a2);
+  assert.ok(n2a1 && n2a2, 'Both parallel L2 branches under L1-A (including nested Orca Lead) must be discovered');
+  assert.equal(n2a1.depth, 2);
+  assert.equal(n2a1.parentId, n1a.id);
+  assert.equal(n2a1.isCoordinating, true);
+
+  const n3a1a = n2a1.children.find((c) => c.sessionId === l3a1a);
+  const n3a1b = n2a1.children.find((c) => c.sessionId === l3a1b);
+  assert.ok(n3a1a && n3a1b && n3a1a.depth === 3 && n3a1b.depth === 3);
+
+  const n4a = n3a1a.children.find((c) => c.sessionId === l4a);
+  assert.ok(n4a && n4a.depth === 4 && n4a.parentId === n3a1a.id && n4a.isCoordinating === true);
+  assert.equal(n4a.descendantCounts.running, 1);
+  assert.equal(n4a.descendantCounts.waiting, 1);
+
+  const n5a = n4a.children.find((c) => c.sessionId === l5a);
+  const n5b = n4a.children.find((c) => c.sessionId === l5b);
+  assert.ok(n5a && n5b && n5a.depth === 5 && n5b.depth === 5 && n5a.parentId === n4a.id);
+  assert.equal(n5a.phase, 'running');
+  assert.equal(n5b.phase, 'waiting');
+  assert.ok(n5b.pendingQuestion.includes('L5 发布脚本'));
+
+  // Archived branch L1-C must be pruned (ZERO deep-dive RPCs on L1-C or L2-C!)
+  assert.equal(n1c.children.length, 0, 'Archived branch must NOT expand descendants');
+  assert.deepEqual(archivedBranchRpcs, [], `Archived branch must incur 0 RPCs, got: ${archivedBranchRpcs.join(', ')}`);
+
+  // Smart auto-expand vs quiet subtree collapse checks
+  assert.equal(isSubtreeExpanded(n1a), true, 'Active 5-level subtree L1-A must auto-expand');
+  assert.equal(isSubtreeExpanded(n2a1), true, 'L2-A1 with active descendants must auto-expand');
+  assert.equal(isSubtreeExpanded(n3a1a), true, 'L3-A1a with active descendants must auto-expand');
+  assert.equal(isSubtreeExpanded(n4a), true, 'L4-A with running/waiting L5 children must auto-expand');
+  assert.equal(isSubtreeExpanded(n1b), false, 'Fully delivered quiet subtree L1-B must default to collapsed');
+  const manualMap = new Map([[n1b.id, false], [n1a.id, true]]);
+  assert.equal(isSubtreeExpanded(n1b, manualMap), true, 'User manual expand overrides quiet default collapse');
+  assert.equal(isSubtreeExpanded(n1a, manualMap), false, 'User manual collapse overrides active auto-expand');
+
+  // Verify recursive wire solver connects all visible parent->child links across all 5 depths
+  const flatBoxes = {};
+  let y = 0;
+  for (const id of [snap.lead.id, n1a.id, n1b.id, n1c.id, n2a1.id, n2a2.id, n3a1a.id, n3a1b.id, n4a.id, n5a.id, n5b.id]) {
+    flatBoxes[id] = { x: 100, y, w: 200, h: 100 };
+    y += 140;
+  }
+  const treeWires = computeRecursiveTreeWires(snap.lead, snap.workers, flatBoxes);
+  assert.ok(treeWires.some((w) => w.fromId === n4a.id && w.toId === n5a.id && w.tone === 'active'), 'Must generate active wire L4 -> L5-A');
+  assert.ok(treeWires.some((w) => w.fromId === n4a.id && w.toId === n5b.id && w.tone === 'warn'), 'Must generate warning wire L4 -> L5-B');
+  assert.equal(treeWires.some((w) => w.fromId === n1b.id), false, 'Collapsed quiet subtree L1-B must emit 0 child wires');
+
+  // 29. Item 25: Deep L4/L5 real-time host events immediately bump root snapshot revision & propagate live state
+  const revBeforeL5Event = snap.revision;
+  engine.handleHostEvent({
+    name: 'did-tool-execution',
+    data: { sessionId: l5a, eventType: 'tool_use', payload: { name: 'run_command', input: { CommandLine: 'npm test' } } },
+  });
+  const snapAfterL5Tool = (await engine.handleFlowSnapshot({ sessionId: l0, knownRevision: revBeforeL5Event, locale: 'zh-CN' })).payload;
+  assert.equal(snapAfterL5Tool.changed, true, 'L5 tool event MUST bump root snapshot revision and return changed:true');
+  assert.ok(snapAfterL5Tool.revision > revBeforeL5Event);
+
+  const revBeforeL5Wait = snapAfterL5Tool.revision;
+  engine.handleHostEvent({
+    name: 'did-task-state-changed',
+    data: { sessionId: l5a, state: { phase: 'waiting-permission', pendingQuestion: 'L5压测需授权' } },
+  });
+  const snapAfterL5Wait = (await engine.handleFlowSnapshot({ sessionId: l0, knownRevision: revBeforeL5Wait, locale: 'zh-CN' })).payload;
+  assert.equal(snapAfterL5Wait.changed, true, 'L5 state change MUST propagate to root snapshot immediately');
+  assert.equal(snapAfterL5Wait.stats.treeWaitingNodes, 2, 'Both L5-A and L5-B waiting must now aggregate to root');
+  const updatedN1a = snapAfterL5Wait.workers.find((w) => w.sessionId === l1a);
+  const updatedN2a1 = updatedN1a.children.find((c) => c.sessionId === l2a1);
+  const updatedN3a1a = updatedN2a1.children.find((c) => c.sessionId === l3a1a);
+  const updatedN4a = updatedN3a1a.children.find((c) => c.sessionId === l4a);
+  assert.equal(updatedN4a.descendantCounts.waiting, 2);
+  assert.equal(updatedN4a.children.find((c) => c.sessionId === l5a).phase, 'waiting');
+}
+
+// 30. Item 25: Cycle protection (A -> B -> C -> A and self-reference S -> S) terminates safely without infinite recursion
+{
+  const rootSid = 'cc000000-0000-4000-8000-000000000000';
+  const cycA = 'cc000000-0000-4000-8000-000000000001';
+  const cycB = 'cc000000-0000-4000-8000-000000000002';
+  const cycC = 'cc000000-0000-4000-8000-000000000003';
+  const selfS = 'cc000000-0000-4000-8000-000000000004';
+
+  const engine = createFlowEngine({
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: rootSid, title: '防环主控', orcaRole: 'lead', status: 'active' },
+                  { id: cycA, title: '环节点A', parentSessionId: rootSid, status: 'active', phase: 'running' },
+                  { id: cycB, title: '环节点B', parentSessionId: cycA, status: 'active', phase: 'running' },
+                  { id: cycC, title: '环节点C', parentSessionId: cycB, status: 'active', phase: 'running' },
+                  { id: selfS, title: '自引用节点S', parentSessionId: rootSid, status: 'active', phase: 'running' },
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === cycC) {
+              // Cycle back to cycA AND rootSid!
+              return {
+                structuredContent: {
+                  messages: [
+                    { id: 'cy1', role: 'tool_use', toolUseId: 'tcy1', createdAt: '2026-12-30T10:00:00Z', content: { name: 'send_to_session', input: { target_session_id: cycA, message: '回环到A' } } },
+                    { id: 'cy2', role: 'tool_result', toolUseId: 'tcy1', createdAt: '2026-12-30T10:00:01Z', content: JSON.stringify({ target_session_id: cycA }) },
+                    { id: 'cy3', role: 'tool_use', toolUseId: 'tcy2', createdAt: '2026-12-30T10:00:02Z', content: { name: 'send_to_session', input: { target_session_id: rootSid, message: '回环到根' } } },
+                    { id: 'cy4', role: 'tool_result', toolUseId: 'tcy2', createdAt: '2026-12-30T10:00:03Z', content: JSON.stringify({ target_session_id: rootSid }) },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            if (sid === selfS) {
+              return {
+                structuredContent: {
+                  messages: [
+                    { id: 'sf1', role: 'tool_use', toolUseId: 'tsf1', createdAt: '2026-12-30T10:00:00Z', content: { name: 'send_to_session', input: { target_session_id: selfS, message: '自调用' } } },
+                    { id: 'sf2', role: 'tool_result', toolUseId: 'tsf1', createdAt: '2026-12-30T10:00:01Z', content: JSON.stringify({ target_session_id: selfS }) },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          }
+          return { structuredContent: { phase: 'running' } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true })).payload;
+  assert.equal(snap.stats.maxDepth, 3, 'Cycle A->B->C->A must stop cleanly at depth 3 without infinite loop');
+  assert.equal(snap.stats.treeTotalNodes, 4, 'Each unique node (A, B, C, S) must appear at most once');
+  const nodeA = snap.workers.find((w) => w.sessionId === cycA);
+  const nodeB = nodeA.children.find((w) => w.sessionId === cycB);
+  const nodeC = nodeB.children.find((w) => w.sessionId === cycC);
+  const nodeS = snap.workers.find((w) => w.sessionId === selfS);
+  assert.equal(nodeC.children.length, 0, 'Back-edge C->A and C->root must be blocked by visited guard');
+  assert.equal(nodeS.children.length, 0, 'Self-reference S->S must be blocked by visited guard');
+}
+
+// 31. Item 25 Hard Rules: Coordinator with own phase=finished/done MUST NEVER show done/needsWrapUp or wrap up while ANY L3/L4 descendant is unfinished; strict priority (error > waiting > running > needs_fix); recovers done only when all descendants finish
+{
+  const rootSid = 'dd000000-0000-4000-8000-000000000000';
+  const l1CoordSid = 'dd000000-0000-4000-8000-000000000001';
+  const l2CoordSid = 'dd000000-0000-4000-8000-000000000002';
+  const l3RunSid = 'dd000000-0000-4000-8000-000000000003';
+  const l3WaitSid = 'dd000000-0000-4000-8000-000000000004';
+  const l3ErrSid = 'dd000000-0000-4000-8000-000000000005';
+
+  // Fixed now is 30 minutes after L1's own report AND after a newer real user turn ->
+  // without Hard Rule 2, L1 would be wrapped up!
+  const fixedNow = Date.parse('2026-12-30T11:30:00Z');
+  let l3Phases = { [l3RunSid]: 'running', [l3WaitSid]: 'done', [l3ErrSid]: 'done' };
+  let l3ReportsNeedsFix = false;
+
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: rootSid, title: '主对话总控', source: 'bot', companion: { role: 'canonical' }, status: 'active', lastActivityAt: '2026-12-30T11:25:00Z' },
+                  // L1 coordinator itself finished its turn 30 min ago (phase: finished) and waits silently for L2/L3!
+                  { id: l1CoordSid, title: '二级统筹工单', parentSessionId: rootSid, status: 'active', phase: 'finished', lastActivityAt: '2026-12-30T11:00:00Z' },
+                  // L2 sub-coordinator also finished its own turn (phase: done)
+                  { id: l2CoordSid, title: '三级中层团队', orcaRole: 'lead', parentSessionId: l1CoordSid, status: 'active', phase: 'done', lastActivityAt: '2026-12-30T11:01:00Z' },
+                  { id: l3RunSid, title: 'Worker · 执行A', orcaRole: 'worker', parentSessionId: l2CoordSid, status: 'active', phase: l3Phases[l3RunSid], lastActivityAt: '2026-12-30T11:29:00Z' },
+                  { id: l3WaitSid, title: 'Worker · 审批B', orcaRole: 'worker', parentSessionId: l2CoordSid, status: 'active', phase: l3Phases[l3WaitSid], lastActivityAt: '2026-12-30T11:29:00Z' },
+                  { id: l3ErrSid, title: 'Worker · 核查C', orcaRole: 'worker', parentSessionId: l2CoordSid, status: 'active', phase: l3Phases[l3ErrSid], lastActivityAt: '2026-12-30T11:29:00Z' },
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === rootSid) {
+              return {
+                structuredContent: {
+                  messages: [
+                    // Newer user message 25 min AFTER L1's own report
+                    { id: 'u-later', role: 'user', createdAt: '2026-12-30T11:25:00Z', content: '大家继续推进，我先看看进度' },
+                    { id: 'l1-rep', role: 'user', createdAt: '2026-12-30T11:00:00Z', agentMeta: { origin: { kind: 'session', senderSessionId: l1CoordSid, senderSessionTitle: '二级统筹工单' }, dispatchReceipt: { status: 'done' } }, content: '已拆派下级团队推进，静默等待三级交工。' },
+                    { id: 'l1-tr', role: 'tool_result', toolUseId: 'tu-l1', createdAt: '2026-12-30T10:55:01Z', content: JSON.stringify({ target_session_id: l1CoordSid, target_title: '二级统筹工单', wake_kind: 'created' }) },
+                    { id: 'l1-tu', role: 'tool_use', toolUseId: 'tu-l1', createdAt: '2026-12-30T10:55:00Z', content: { name: 'send_to_session', input: { title: '二级统筹工单', message: '拆派三级团队并行落地' } } },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            if (sid === l2CoordSid && l3ReportsNeedsFix) {
+              return {
+                structuredContent: {
+                  messages: [
+                    { id: 'nf-rep', role: 'user', createdAt: '2026-12-30T11:29:30Z', agentMeta: { origin: { kind: 'orca', senderSessionId: l3ErrSid, senderLabel: '核查C' } }, content: '审查结论：需修复\n发现一处状态聚合边界漏判，需返修。' },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          }
+          if (tool === 'get_task_digest') {
+            const sid = args.session_id;
+            if (sid === rootSid) return { structuredContent: { phase: 'idle', title: '主对话总控' } };
+            if (sid === l1CoordSid) return { structuredContent: { phase: 'finished', title: '二级统筹工单' } };
+            if (sid === l2CoordSid) return { structuredContent: { phase: 'done', title: '三级中层团队' } };
+            return { structuredContent: { phase: l3Phases[sid] || 'done', title: 'Worker' } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  // Case A: L1 (finished) -> L2 (done) -> L3 running => L1 & L2 MUST stay on canvas, show running + isCoordinating, NEVER done/needsWrapUp!
+  const sRun = (await engine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(sRun.wrappedWorkers.some((w) => w.sessionId === l1CoordSid), false, 'Coordinator with active L3 descendant MUST NOT wrap up');
+  const l1Run = sRun.workers.find((w) => w.sessionId === l1CoordSid);
+  const l2Run = l1Run?.children?.find((c) => c.sessionId === l2CoordSid);
+  assert.ok(l1Run && l2Run, 'Entire chain L1->L2->L3 must stay visible on main canvas');
+  assert.equal(l1Run.ownPhase, 'done');
+  assert.equal(l1Run.phase, 'running', 'Finished L1 coordinator with running L3 must elevate to running (never green done)');
+  assert.equal(l1Run.isCoordinating, true);
+  assert.equal(l1Run.needsWrapUp, false, 'Coordinator with active descendant must NEVER show 待收尾');
+  assert.equal(l2Run.phase, 'running');
+  assert.equal(l2Run.needsWrapUp, false);
+  assert.equal(sRun.stats.doneWorkers, 0, 'Coordinating L1 must NOT count as 已交付');
+  assert.equal(sRun.stats.needsWrapCount, 0);
+  assert.ok(l1Run.cardSummary.includes('统筹中') && l1Run.cardSummary.includes('1 推进中'), `Got: ${l1Run.cardSummary}`);
+  assert.equal(isSubtreeExpanded(l1Run), true);
+  assert.equal(isSubtreeExpanded(l2Run), true);
+
+  // Case B: Priority waiting > running (L3-Wait becomes waiting-permission while L3-Run is still running)
+  l3Phases = { [l3RunSid]: 'running', [l3WaitSid]: 'waiting-permission', [l3ErrSid]: 'done' };
+  const sWait = (await engine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const l1Wait = sWait.workers.find((w) => w.sessionId === l1CoordSid);
+  const l2Wait = l1Wait.children.find((c) => c.sessionId === l2CoordSid);
+  assert.equal(l2Wait.phase, 'waiting', 'waiting must outrank running on L2');
+  assert.equal(l1Wait.phase, 'waiting', 'waiting must propagate up to L1');
+  assert.equal(sWait.lead.phase, 'waiting', 'waiting must propagate up to Lead');
+  assert.equal(l1Wait.needsWrapUp, false);
+
+  // Case C: Priority error > waiting > running (L3-Err fails while L3-Wait is waiting & L3-Run is running)
+  l3Phases = { [l3RunSid]: 'running', [l3WaitSid]: 'waiting-permission', [l3ErrSid]: 'error' };
+  const sErr = (await engine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const l1Err = sErr.workers.find((w) => w.sessionId === l1CoordSid);
+  const l2Err = l1Err.children.find((c) => c.sessionId === l2CoordSid);
+  assert.equal(l2Err.phase, 'error', 'error must outrank waiting & running on L2');
+  assert.equal(l1Err.phase, 'error', 'error must propagate up to L1');
+  assert.equal(sErr.lead.phase, 'error', 'error must propagate up to Lead');
+  assert.equal(l1Err.needsWrapUp, false);
+
+  // Case D: Only needs_fix unfinished at L3 -> L1 & L2 show needs_fix, NOT done/needsWrapUp!
+  l3Phases = { [l3RunSid]: 'done', [l3WaitSid]: 'done', [l3ErrSid]: 'idle' };
+  l3ReportsNeedsFix = true;
+  const sFix = (await engine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const l1Fix = sFix.workers.find((w) => w.sessionId === l1CoordSid);
+  const l2Fix = l1Fix.children.find((c) => c.sessionId === l2CoordSid);
+  assert.equal(l2Fix.phase, 'needs_fix', 'L3 needs_fix must elevate L2 to needs_fix');
+  assert.equal(l1Fix.phase, 'needs_fix', 'L3 needs_fix must elevate L1 to needs_fix');
+  assert.equal(l1Fix.needsWrapUp, false);
+  assert.equal(sFix.stats.doneWorkers, 0);
+
+  // Case E: Hard Rule 3 — Once ALL L3 descendants finish (done), L1 & L2 recover to done / normal wrap-up!
+  l3Phases = { [l3RunSid]: 'done', [l3WaitSid]: 'done', [l3ErrSid]: 'done' };
+  l3ReportsNeedsFix = false;
+  const sDone = (await engine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const l1Done = sDone.workers.find((w) => w.sessionId === l1CoordSid);
+  const l2Done = l1Done.children.find((c) => c.sessionId === l2CoordSid);
+  assert.equal(l2Done.isCoordinating, false);
+  assert.equal(l2Done.phase, 'done', 'L2 recovers to done once all L3 descendants finish');
+  assert.equal(l1Done.isCoordinating, false);
+  assert.equal(l1Done.phase, 'done', 'L1 recovers to done once all descendants finish');
+  assert.equal(sDone.stats.doneWorkers, 1, 'L1 now cleanly counts as delivered');
+}
+
+console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (31/31)');
 
 await import('../tests/companion-follow.mjs');
 

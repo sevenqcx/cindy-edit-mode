@@ -270,6 +270,38 @@ export function humanizeToolAction(rawToolName, inputObj = {}, locale = 'zh-CN')
 /**
  * Derive a concise <=10-char short status tag (used in compact indicators/tests).
  */
+function formatDescendantOverview(dc, locale = 'zh-CN', prefix = true) {
+  if (!dc || Number(dc.total || 0) <= 0) return '';
+  const isEn = String(locale || '').toLowerCase().startsWith('en');
+  const running = Number(dc.running || 0);
+  const queued = Number(dc.queued || 0);
+  const waiting = Number(dc.waiting || 0);
+  const needsFix = Number(dc.needsFix || 0);
+  const failed = Number(dc.failed || 0);
+  const interrupted = Number(dc.interrupted || 0) + Number(dc.stopped || 0);
+  const done = Number(dc.done || 0);
+  const total = Number(dc.total || 0);
+
+  const parts = [];
+  if (running > 0) parts.push(isEn ? `${running} running` : `${running} 推进中`);
+  if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} 排队中`);
+  if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} 待确认`);
+  if (needsFix > 0) parts.push(isEn ? `${needsFix} needs fix` : `${needsFix} 待返修`);
+  if (failed > 0) parts.push(isEn ? `${failed} failed` : `${failed} 失败`);
+  if (interrupted > 0) parts.push(isEn ? `${interrupted} stopped` : `${interrupted} 已中断`);
+  if (done > 0) parts.push(isEn ? `${done} done` : `${done} 已完成`);
+  const body = parts.join(' / ') || (isEn ? `${total} subtasks` : `${total} 项下属`);
+  if (!prefix) return body;
+  const hasActive = running + queued + waiting + needsFix + failed > 0;
+  if (hasActive) {
+    return isEn ? `Coordinating · ${body}` : `统筹中 · 下属 ${body}`;
+  }
+  if (done === total && total > 0) {
+    return isEn ? `Subtree delivered (${total})` : `下属 ${total} 项全部已交付`;
+  }
+  return isEn ? `Subtree · ${body}` : `下属 ${body}`;
+}
+
 export function buildNodeShortStatus(node, locale = 'zh-CN') {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const phase = String(node?.phase || 'idle').toLowerCase();
@@ -279,19 +311,24 @@ export function buildNodeShortStatus(node, locale = 'zh-CN') {
   const archived = Boolean(node?.archived);
 
   if (node?.kind === 'lead') {
-    const total = Number(node?.workerCount || 0);
-    const active = Number(node?.runningWorkerCount || 0);
-    const queued = Number(node?.queuedWorkerCount || 0);
-    const waiting = Number(node?.waitingWorkerCount || 0);
-    const needsFix = Number(node?.needsFixWorkerCount || 0);
-    const failed = Number(node?.failedWorkerCount || 0);
-    const interrupted = Number(node?.interruptedWorkerCount || 0);
-    const done = Number(node?.doneWorkerCount || 0);
+    const dc = node?.descendantCounts;
+    const isMultiLevel = Number(node?.maxDepth || 0) > 1 && dc && Number(dc.total || 0) > 0;
+    const total = isMultiLevel ? Number(dc.total || 0) : Number(node?.workerCount || 0);
+    const active = isMultiLevel ? Number(dc.running || 0) : Number(node?.runningWorkerCount || 0);
+    const queued = isMultiLevel ? Number(dc.queued || 0) : Number(node?.queuedWorkerCount || 0);
+    const waiting = isMultiLevel ? Number(dc.waiting || 0) : Number(node?.waitingWorkerCount || 0);
+    const needsFix = isMultiLevel ? Number(dc.needsFix || 0) : Number(node?.needsFixWorkerCount || 0);
+    const failed = isMultiLevel ? Number(dc.failed || 0) : Number(node?.failedWorkerCount || 0);
+    const interrupted = isMultiLevel
+      ? (Number(dc.interrupted || 0) + Number(dc.stopped || 0))
+      : Number(node?.interruptedWorkerCount || 0);
+    const done = isMultiLevel ? Number(dc.done || 0) : Number(node?.doneWorkerCount || 0);
     if (total === 0) return isEn ? 'Ready to coordinate' : '等待发起协同';
     if (active === 0 && queued === 0 && waiting === 0 && needsFix === 0 && failed === 0 && interrupted === 0 && done === total) {
       return isEn ? `${total} members · All delivered` : `${total} 位成员 · 全部已交付`;
     }
     const parts = [];
+    if (isMultiLevel) parts.push(isEn ? `${node.maxDepth} levels` : `${node.maxDepth} 层协同`);
     if (active > 0) parts.push(isEn ? `${active} active` : `${active} 进行中`);
     if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} 排队中`);
     if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} 待确认`);
@@ -302,8 +339,19 @@ export function buildNodeShortStatus(node, locale = 'zh-CN') {
     return parts.join(' · ') || (isEn ? `${total} members` : `共 ${total} 位成员`);
   }
 
+  if (!archived && node?.isCoordinating && (!node?.ownPhase || ['done', 'idle'].includes(String(node.ownPhase).toLowerCase()))) {
+    if (phase === 'error') return isEn ? 'Subtree error' : '统筹异常待看';
+    if (phase === 'waiting') return isEn ? 'Subtree review' : '统筹待确认';
+    if (phase === 'needs_fix') return isEn ? 'Subtree fix' : '下属待返修';
+    if (phase === 'interrupted') return isEn ? 'Subtree stopped' : '下属已中断';
+    if (phase === 'queued') return isEn ? 'Subtree queued' : '下属排队中';
+    return isEn ? 'Coordinating' : '统筹推进中';
+  }
   if (!archived && (phase === 'waiting' || runtimeState === 'waiting')) {
     return isEn ? 'Needs sign-off' : '等你确认拍板';
+  }
+  if (!archived && node?.isCoordinating && phase !== 'error' && phase !== 'interrupted' && phase !== 'stopped' && phase !== 'needs_fix') {
+    return isEn ? 'Coordinating' : '统筹推进中';
   }
   if (!archived && (phase === 'running' || runtimeState === 'running')) {
     if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
@@ -348,6 +396,15 @@ export function buildNodeCardSummary(node, locale = 'zh-CN') {
 
   if (node?.kind === 'lead') {
     return buildNodeShortStatus(node, locale);
+  }
+
+  if (!archived && node?.isCoordinating && node?.descendantCounts?.total > 0) {
+    const ownP = String(node?.ownPhase || '').toLowerCase();
+    const isSelfHigherAlert = ownP && ['waiting', 'error', 'interrupted', 'stopped', 'needs_fix'].includes(ownP);
+    if (!isSelfHigherAlert) {
+      const coord = formatDescendantOverview(node.descendantCounts, locale, true);
+      if (coord) return clipChars(coord, 56);
+    }
   }
 
   if (!archived && (phase === 'running' || runtimeState === 'running')) {
@@ -428,15 +485,29 @@ export function buildNodeHumanSummary(node, locale = 'zh-CN') {
   const archived = Boolean(node?.archived);
 
   if (node?.kind === 'lead') {
-    const total = Number(node?.workerCount || 0);
+    const total = Number(node?.descendantCounts?.total || node?.workerCount || 0);
     if (total === 0) {
       return isEn
         ? 'No collaboration members yet. Add roles or launch a team template below.'
         : '当前会话尚未拆派协同成员，可在底部快捷添加角色或套用团队模板。';
     }
+    const maxDepth = Number(node?.maxDepth || 1);
+    if (maxDepth > 1) {
+      const overview = formatDescendantOverview(node.descendantCounts, locale, false);
+      return isEn
+        ? `Coordinating ${total} node(s) across ${maxDepth} level(s) (${overview}). Click any node to inspect or jump.`
+        : `当前统筹 ${maxDepth} 层共 ${total} 个协同节点（${overview}），点击任意层卡片均可查看产出或直达会话。`;
+    }
     return isEn
       ? `Coordinating ${total} team member(s). Select any card to inspect deliverables or jump to its chat.`
       : `当前统筹 ${total} 位协同成员，点击任意卡片可查看具体产出、文档或直达对应会话。`;
+  }
+
+  if (!archived && node?.isCoordinating && node?.descendantCounts?.total > 0) {
+    const coord = formatDescendantOverview(node.descendantCounts, locale, true);
+    const goal = extractSubstantiveSummary(node?.latestDispatchRaw || '', '', 56, locale);
+    if (coord && goal) return isEn ? `${coord} (Goal: ${goal})` : `${coord}（目标：${goal}）`;
+    if (coord) return coord;
   }
 
   if (!archived && (phase === 'running' || runtimeState === 'running') && node?.liveToolHuman?.detail) {

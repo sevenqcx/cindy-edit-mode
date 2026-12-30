@@ -105,6 +105,145 @@ export function buildGutterDetourPath(x1, y1, x2, y2, topBusY, gutterX, rowBusY,
 }
 
 /**
+ * Check whether any node inside a subtree (at any depth) requires live visibility:
+ * running, waiting/pending approval, queued, failed/error, needs_fix/rejected, or interrupted.
+ */
+export function hasActiveOrAttentionInSubtree(node) {
+  if (!node) return false;
+  const dc = node.descendantCounts;
+  if (dc && typeof dc === 'object') {
+    if (
+      Number(dc.running || 0) > 0
+      || Number(dc.waiting || 0) > 0
+      || Number(dc.queued || 0) > 0
+      || Number(dc.failed || 0) > 0
+      || Number(dc.needsFix || 0) > 0
+      || Number(dc.interrupted || 0) > 0
+    ) {
+      return true;
+    }
+  }
+  const children = Array.isArray(node.children) ? node.children : [];
+  for (const ch of children) {
+    if (!ch) continue;
+    if (!ch.archived && ['running', 'waiting', 'queued'].includes(ch.phase)) return true;
+    if (['error', 'needs_fix', 'interrupted'].includes(ch.phase)) return true;
+    if (ch.outcome === 'failed' || ch.outcome === 'interrupted' || ch.outcome === 'cancelled') return true;
+    if (ch.reviewStatus === 'needs_fix' || ch.reviewStatus === 'rejected') return true;
+    if (!ch.archived && Array.isArray(ch.pendingInteractions) && ch.pendingInteractions.length > 0) return true;
+    if (hasActiveOrAttentionInSubtree(ch)) return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether a node's child subtree should be expanded on canvas.
+ * Iron rule: any subtree with active/waiting/queued/failed/needs_fix/interrupted descendants
+ * auto-expands all the way down unless explicitly collapsed by the user; fully wrapped-up
+ * historical subtrees default to collapsed and can be toggled open manually.
+ */
+export function isSubtreeExpanded(node, manualCollapsedMap = null) {
+  if (!node || !Array.isArray(node.children) || node.children.length === 0) return false;
+  if (manualCollapsedMap && typeof manualCollapsedMap.has === 'function' && manualCollapsedMap.has(node.id)) {
+    return !manualCollapsedMap.get(node.id);
+  }
+  return hasActiveOrAttentionInSubtree(node);
+}
+
+/**
+ * Walk every node in a recursive worker tree (pre-order, cycle-safe).
+ */
+export function walkWorkflowTree(nodes, visitor, seen = new Set()) {
+  if (!Array.isArray(nodes)) return;
+  for (const n of nodes) {
+    if (!n || !n.id || seen.has(n.id)) continue;
+    seen.add(n.id);
+    visitor(n);
+    if (Array.isArray(n.children) && n.children.length > 0) {
+      walkWorkflowTree(n.children, visitor, seen);
+    }
+  }
+}
+
+/**
+ * Check whether a snapshot contains nested multi-level branches (depth >= 2).
+ */
+export function hasNestedChildren(workers) {
+  if (!Array.isArray(workers)) return false;
+  return workers.some((w) => Array.isArray(w?.children) && w.children.length > 0);
+}
+
+function wireToneForNode(node) {
+  const isError = node.phase === 'error' || node.outcome === 'failed';
+  const isWaiting = !node.archived && node.phase === 'waiting';
+  const isRunning = !node.archived && node.phase === 'running';
+  const isQueued = !node.archived && node.phase === 'queued';
+  const isNeedsFix = node.phase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected';
+  const isInterrupted = node.phase === 'interrupted' || node.phase === 'stopped';
+  const tone = isError
+    ? 'error'
+    : (isWaiting ? 'warn' : (isRunning ? 'active' : (isQueued ? 'queued' : (isNeedsFix ? 'error' : (isInterrupted ? 'muted' : 'calm')))));
+  return {
+    tone,
+    flowing: tone === 'active',
+    dashed: isWaiting || isError || isNeedsFix || isInterrupted || isQueued,
+  };
+}
+
+/**
+ * Pure geometry solver for arbitrary-depth N-level recursive trees (.wf-subtree layout).
+ * Every parent connects cleanly through the dedicated horizontal corridor between its
+ * bottom port and its direct children's top ports -> mathematically zero wire-through-card!
+ */
+export function computeRecursiveTreeWires(lead, topLevelWorkers, boxesById, manualCollapsedMap = null) {
+  if (!lead || !Array.isArray(topLevelWorkers) || topLevelWorkers.length === 0) return [];
+  const wires = [];
+  const visited = new Set();
+
+  function connectParentToChildren(parent, children) {
+    if (!parent || !Array.isArray(children) || children.length === 0) return;
+    if (visited.has(parent.id)) return;
+    visited.add(parent.id);
+
+    const parentBox = boxesById[parent.id];
+    if (!parentBox) return;
+
+    const childEntries = children
+      .map((ch) => ({ node: ch, box: boxesById[ch.id] }))
+      .filter((entry) => Boolean(entry.box));
+    if (childEntries.length === 0) return;
+
+    const px = parentBox.x + parentBox.w / 2;
+    const py = parentBox.y + parentBox.h;
+    const minChildTop = Math.min(...childEntries.map((e) => e.box.y));
+    const busY = py + Math.max(14, (minChildTop - py) * 0.5);
+
+    for (const { node, box } of childEntries) {
+      const cx = box.x + box.w / 2;
+      const cy = box.y;
+      const { tone, flowing, dashed } = wireToneForNode(node);
+      const d = buildOrthogonalBusPath(px, py, cx, cy, busY, 10);
+      wires.push({
+        id: `wire_${parent.id}_${node.id}`,
+        fromId: parent.id,
+        toId: node.id,
+        d,
+        tone,
+        flowing,
+        dashed,
+      });
+
+      if (isSubtreeExpanded(node, manualCollapsedMap)) {
+        connectParentToChildren(node, node.children);
+      }
+    }
+  }
+
+  connectParentToChildren(lead, topLevelWorkers);
+  return wires;
+}
+
+/**
  * Split workflow snapshot into clean tree tiers without creating synthetic filler nodes.
  */
 export function buildWorkflowTiers(snapshot) {
@@ -112,10 +251,22 @@ export function buildWorkflowTiers(snapshot) {
   const workers = Array.isArray(snapshot?.workers) ? snapshot.workers : [];
 
   if (!lead && workers.length === 0) {
-    return { empty: true, lead: null, primaryWorkers: [], reviewWorkers: [] };
+    return { empty: true, isDeepTree: false, lead: null, primaryWorkers: [], reviewWorkers: [] };
   }
   if (workers.length === 0) {
-    return { empty: true, leadOnly: true, lead, primaryWorkers: [], reviewWorkers: [] };
+    return { empty: true, isDeepTree: false, leadOnly: true, lead, primaryWorkers: [], reviewWorkers: [] };
+  }
+
+  const deepTree = hasNestedChildren(workers);
+  if (deepTree) {
+    return {
+      empty: false,
+      isDeepTree: true,
+      lead: lead || { id: 'lead', kind: 'lead', role: '主控', title: '当前任务', phase: 'idle', depth: 0 },
+      primaryWorkers: workers,
+      reviewWorkers: [],
+      hasReviewTier: false,
+    };
   }
 
   const primaryWorkers = [];
@@ -133,7 +284,8 @@ export function buildWorkflowTiers(snapshot) {
 
   return {
     empty: false,
-    lead: lead || { id: 'lead', kind: 'lead', role: '主控', title: '当前任务', phase: 'idle' },
+    isDeepTree: false,
+    lead: lead || { id: 'lead', kind: 'lead', role: '主控', title: '当前任务', phase: 'idle', depth: 0 },
     primaryWorkers,
     reviewWorkers,
     hasReviewTier: reviewWorkers.length > 0,
