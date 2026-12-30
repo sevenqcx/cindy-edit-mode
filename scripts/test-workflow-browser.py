@@ -113,14 +113,16 @@ def toast_paths(browser, width, theme):
         return info['height']
     card=f.locator('[data-node-id="d"]')
     card.hover()
-    card.locator('.wf-card-dismiss').click()
+    card.locator('.wf-role-name').click()
+    f.locator('.wf-drawer-dismiss-btn').click()
     f.locator('[data-flow-action="open-wrapped"]').click()
     f.locator('[data-restore-node-id="d"]').click()
     assert f.locator('.flow-wrapped-drawer').is_visible()
     check('已恢复显示')
     f.locator('.flow-wrapped-drawer [data-flow-action="close-drawer"]').click()
     card.hover()
-    card.locator('.wf-card-dismiss').click()
+    card.locator('.wf-role-name').click()
+    f.locator('.wf-drawer-dismiss-btn').click()
     check('已收起')
     f.locator('.flow-dock [data-flow-action="fit-view"]').click()
     check('已适配居中')
@@ -642,7 +644,7 @@ if __name__ == '__main__':
     assert 'state-done' in (b.locator('[data-node-id="hr-l1"]').get_attribute('class') or '')
     assert b.locator('[data-node-id="hr-l1"] .wf-state-pill').inner_text() == '已交付'
     print('v3.11.0 Item 25 Hard Rule Browser PASS: finished coordinator never shows done while L3 active, recovers done once all finish')
-    # v3.11.0 Item 26 Browser Regression: Manual dismiss (hover + drawer), persistence across refresh & reopen, one-click restore, all-dismissed empty fallback & deep-child auto-wake
+    # v3.11.0 Item 26 Browser Regression: Manual dismiss (drawer), persistence across refresh & reopen, one-click restore, all-dismissed empty fallback & deep-child auto-wake
     b.evaluate("""() => {
       localStorage.removeItem('sidecar-studio-dismissed-v1:dm-l0');
       const mk=(id,role,phase,depth,parentId,cardSummary,extra={})=>({
@@ -671,7 +673,8 @@ if __name__ == '__main__':
     assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l1b"]').is_visible()
     # 1) Hover light button dismiss on dm-l1b (must stopPropagation & NOT open detail drawer)
     b.locator('[data-node-id="dm-l1b"]').hover()
-    b.locator('[data-node-id="dm-l1b"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="dm-l1b"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.locator('[data-node-id="dm-l1b"]').count() == 0, 'Dismissed card must disappear from main canvas'
     assert b.locator('.flow-drawer:not(.flow-wrapped-drawer)').count() == 0, 'Card dismiss button must not open detail drawer'
     assert '已收起至已收尾' in (b.locator('#toast').inner_text() or '')
@@ -710,7 +713,8 @@ if __name__ == '__main__':
     b.locator('.flow-wrapped-drawer [data-flow-action="close-drawer"]').click()
     # 5) Dismissing ALL remaining L1 cards keeps empty-canvas「查看已收尾 (2)」entry & allows restoring
     b.locator('[data-node-id="dm-l1b"]').hover()
-    b.locator('[data-node-id="dm-l1b"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="dm-l1b"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert '查看已收尾 (2)' in b.locator('[data-flow-action="open-wrapped"]').inner_text()
     b.locator('[data-flow-action="open-wrapped"]').click()
     b.locator('[data-restore-node-id="dm-l1b"]').click()
@@ -731,7 +735,8 @@ if __name__ == '__main__':
     assert b.locator('[data-node-id="dm-l3"] .wf-approve-seal').count() == 1
     # Re-dismiss dm-l1a while L3 is already waiting, then re-inject identical snapshot -> MUST stay hidden (no false-wake!)
     b.locator('[data-node-id="dm-l1a"]').hover()
-    b.locator('[data-node-id="dm-l1a"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="dm-l1a"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.locator('[data-node-id="dm-l1a"]').count() == 0
     b.evaluate("""() => {
       const same = structuredClone(window.dmSnapWait);
@@ -754,7 +759,8 @@ if __name__ == '__main__':
     assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l3"]').is_visible()
     # Trigger (d): re-dismiss dm-l1a, then deep L3 roundCount increases -> auto-wakes full ancestor chain!
     b.locator('[data-node-id="dm-l1a"]').hover()
-    b.locator('[data-node-id="dm-l1a"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="dm-l1a"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.locator('[data-node-id="dm-l1a"]').count() == 0
     b.evaluate("""() => {
       const s = structuredClone(window.dmSnapErr);
@@ -768,7 +774,7 @@ if __name__ == '__main__':
     }""")
     assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l2"]').is_visible() and b.locator('[data-node-id="dm-l3"]').is_visible()
     assert b.locator('[data-node-id="dm-l3"] .wf-meta-pill').inner_text() == '第 2 轮'
-    print('v3.11.0 Item 26 Browser Regression PASS: hover/drawer dismiss, localStorage persistence across reopen, restore, empty fallback & deep L3 auto-wake (waiting/error/round)')
+    print('v3.11.0 Item 26 Browser Regression PASS: drawer dismiss, localStorage persistence across reopen, restore, empty fallback & deep L3 auto-wake (waiting/error/round)')
     # v3.11.0 QA Regression (Codex 5 defects): 6-level needs_fix chain visibility, running->done->same-round running wake, waiting heartbeat no false-wake & L6 restore unfolding collapsed L3
     b.evaluate("""() => {
       localStorage.removeItem('sidecar-studio-dismissed-v1:qa-l0');
@@ -815,7 +821,8 @@ if __name__ == '__main__':
     b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('running', { rev: 51 }))")
     b.locator('[data-node-id="qa-l1"]').scroll_into_view_if_needed()
     b.locator('[data-node-id="qa-l1"]').hover()
-    b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="qa-l1"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.locator('[data-node-id="qa-l1"]').count() == 0
     b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('done', { rev: 52 }))")
     assert b.locator('[data-node-id="qa-l1"]').count() == 0, 'QA-3: Transition to done while dismissed must stay hidden'
@@ -823,9 +830,10 @@ if __name__ == '__main__':
     assert b.locator('[data-node-id="qa-l1"]').is_visible() and b.locator('[data-node-id="qa-l6"]').is_visible(), 'QA-3: running->done->same-round running must auto-wake L1..L6'
     # QA-4: Same-state waiting with bumped lastActivityAt > dismissedAt MUST NOT false-wake!
     b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('waiting', { leafPending: [{companionId:'c-qa',ref:'ref-stay'}], leafAct: Date.now() - 2000, rev: 54 }))")
-    b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').scroll_into_view_if_needed()
+    b.locator('[data-node-id="qa-l1"]').scroll_into_view_if_needed()
     b.locator('[data-node-id="qa-l1"]').hover()
-    b.locator('[data-node-id="qa-l1"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="qa-l1"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.locator('[data-node-id="qa-l1"]').count() == 0
     b.evaluate("__SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.makeQa6('waiting', { leafPending: [{companionId:'c-qa',ref:'ref-stay'}], leafAct: Date.now() + 60000, rev: 55 }))")
     assert b.locator('[data-node-id="qa-l1"]').count() == 0, 'QA-4: Same-state waiting heartbeat lastActivityAt bump MUST NOT false-wake'
@@ -836,7 +844,8 @@ if __name__ == '__main__':
     # QA-5: Dismiss deep L6, manually collapse ancestor L3, then click「恢复显示」L6 -> MUST auto-unfold L3 so L6 is immediately visible!
     b.locator('[data-node-id="qa-l6"]').scroll_into_view_if_needed()
     b.locator('[data-node-id="qa-l6"]').hover()
-    b.locator('[data-node-id="qa-l6"] .wf-card-dismiss').click()
+    b.locator('[data-node-id="qa-l6"] .wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.locator('[data-node-id="qa-l6"]').count() == 0
     b.locator('[data-node-id="qa-l3"] .wf-subtree-toggle').click()
     assert b.locator('[data-node-id="qa-l4"]').count() == 0, 'L3 should now be manually collapsed'
@@ -898,9 +907,10 @@ if __name__ == '__main__':
     job = b.locator('[data-node-id="job"]')
     b.evaluate("seed('archived')")
     job.hover()
-    job.locator('.wf-card-dismiss').click()
+    job.locator('.wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     b.wait_for_function('!!window.resumeWrite')
-    job.locator('.wf-card-dismiss').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.evaluate('syncCalls===1 && writes.length===1')
     b.evaluate('resumeWrite()')
     b.wait_for_function("document.querySelector('#toast').innerText.includes('左侧栏工单已归档')")
@@ -913,7 +923,8 @@ if __name__ == '__main__':
         b.evaluate('reloadTree()')
         assert job.locator('.wf-archived-chip').is_visible()
     job.hover()
-    job.locator('.wf-card-dismiss').click()
+    job.locator('.wf-role-name').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
     assert b.evaluate('writes.length===1')
     b.evaluate("seed('handled','mac::')")
     job.locator('.wf-card-head').click()
@@ -928,7 +939,8 @@ if __name__ == '__main__':
                        ('offline','未能确认')]:
         b.evaluate('(mode)=>seed(mode)',code)
         job.hover()
-        job.locator('.wf-card-dismiss').click()
+        job.locator('.wf-role-name').click()
+        b.locator('.wf-drawer-dismiss-btn').click()
         b.wait_for_function("hint=>document.querySelector('#toast').innerText.includes(hint)",arg=hint)
         assert job.is_visible()==(code=='PRECONDITION_FAILED')
     before = b.evaluate('syncCalls')
@@ -946,14 +958,16 @@ if __name__ == '__main__':
         unsafe = b.locator('[data-node-id="unsafe"]')
         assert not b.locator('.wf-lead-card .wf-card-dismiss').count()
         unsafe.hover()
-        unsafe.locator('.wf-card-dismiss').click()
+        unsafe.locator('.wf-role-name').click()
+        b.locator('.wf-drawer-dismiss-btn').click()
         assert not unsafe.count()
     assert b.evaluate('syncCalls')==before==7
     print('3.12 inbox PASS: local archive, scoped handled, double click, drawer, prune/restore, failures and unsafe branches')
     for case in ['fork','blocked','paged']:
         b.evaluate('(mode)=>seed(mode)',case)
         job.hover()
-        job.locator('.wf-card-dismiss').click()
+        job.locator('.wf-role-name').click()
+        b.locator('.wf-drawer-dismiss-btn').click()
         b.wait_for_function("!document.querySelector('[data-node-id=job]') || document.querySelector('#toast').textContent.includes('任务状态有变化')")
         assert b.evaluate('writes.length')==7
     # Three compacted launches from two hours ago alongside a real running ticket.

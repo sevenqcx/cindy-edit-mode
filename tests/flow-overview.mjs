@@ -37,7 +37,7 @@ function setup(){
         const queue=id==='job'?f.queue:[];
         return res({session_id:id,queued_count:queue.length,phase:get(id).phase,queue});
       }
-      if(name==='get_chat_history')return res({messages:id==='job'?f.messages:id==='approval'?[message('other')]:[]});
+      if(name==='get_chat_history')return res({messages:id==='fresh'&&f.opening?[f.opening]:id==='job'?f.messages:id==='approval'?[message('other')]:[]});
       if(name==='get_task_digest'){
         f.onDigest?.(id,engine);
         return res({session_id:id,phase:get(id).phase==='completed'?'finished':get(id).phase,queued_count:0,...f.digest?.[id]});
@@ -64,8 +64,11 @@ function setup(){
   const [v]=await Promise.all([f.run('read'),f.run('read')]);
   assert.equal(f.reads,1);
   assert.equal(v.nodes.length,7);
-  assert.equal(v.groups.length,2);
-  assert.equal(v.links.length,5);
+  assert.equal(v.groups.length,3);
+  assert.equal(v.links.length,4);
+  assert.equal(v.nodes.find(n=>n.sessionId==='approval').kind,'partner');
+  assert.equal(v.nodes.find(n=>n.sessionId==='approval').role,'Review');
+  assert(!v.links.some(([,to])=>to==='global-approval'));
   assert.equal(v.nodes.filter(n=>n.phase==='waiting').length,1);
   assert.equal(v.nodes.filter(n=>n.sessionId==='job').length,1);
   assert.deepEqual(v.merges[0].rows.map(x=>[x.source,x.rank]),[['a',0],['b',1],['c',2]]);
@@ -80,7 +83,7 @@ function setup(){
 const args={id:'q1',source:'c',rank:2};
 {
   const actions=manifest.tools.find(t=>t.name==='flow_overview').parameters.properties.action.enum;
-  assert.deepEqual(actions,['read','cancel','preview','complete']);
+  assert.deepEqual(actions,['read','cancel','preview','complete','dismiss']);
   const f=setup();
   await f.run('read');
   assert((await f.run('move',args)).code);
@@ -207,3 +210,79 @@ console.log('Overview PASS: DAG, active-only, shared queue, approvals, protected
   }
 }
 console.log('Independent queue drawer PASS: exclusivity, permissions, explicit confirmation only');
+
+// Active and open partners survive the age cut. Cold/archived partners never leak in.
+{
+  const f=setup(), now=Date.now();
+  for (const [id,phase,hours] of [['recent','idle',23],['cold','idle',25],['open','idle',72],
+    ['hot','running',72],['bad','error',72],['queue','queued',72],['gone','running',1]]) {
+    f.tasks.push({id,phase,kind:'companion',companion:{role:'canonical',id,name:'P'+id},
+      status:id==='gone'?'archived':'active',lastActivityAt:now-3600000*hours});
+  }
+  f.visible='open';
+  const view=await f.run('read');
+  assert.deepEqual(view.nodes.filter(n=>n.kind==='partner').map(n=>n.sessionId).sort(),
+    ['approval','bad','hot','open','queue','recent']);
+  assert(!view.nodes.some(n=>n.kind==='partner' && view.links.some(([,id])=>id===n.id)));
+}
+
+for (const risk of ['none','ticket','worker','pinned','current','liveChild','race','fork','stale','unknownParent']) {
+  const f=setup(), t={...f.get('other'),id:'fresh'};
+  f.tasks.push(t);
+  if (risk==='ticket' || risk==='unknownParent') {
+    t.parentSessionId=risk==='ticket'?'a':'b';
+    // Exercise a verified opening handoff, including a mismatched parent.
+    f.opening=message('a');
+  }
+  await f.run('read');
+  t.phase='completed';
+  const view=await f.run('read',{force:true,id:'global-fresh'});
+  const node=view.nodes.find(n=>n.sessionId===t.id);
+  assert.equal(node.phase,'done');
+  if (risk==='worker') t.orcaRole='worker';
+  if (risk==='pinned') t.pinned=true;
+  if (risk==='current') f.visible=t.id;
+  if (risk==='fork') t.source='fork';
+  if (risk==='liveChild') f.get('child').parentSessionId=t.id;
+  if (risk==='race') f.onDigest=id=>{if(id===t.id)t.lastActivityAt='changed';};
+  const res=await f.run('dismiss',{target:t.id,id:String(node.lastActivityAt+(risk==='stale'?1:0))});
+  if (risk==='none'||risk==='ticket') {
+    assert.equal(res.mode,'handled',risk);
+    assert.deepEqual(f.writes,[['complete_sessions',{session_ids:['fresh']}]]);
+  } else assert.deepEqual(f.writes,[],risk);
+}
+console.log('Global partner recency, single completion, ownership and race guards PASS');
+
+import {globalCanvas,GLOBAL_KEY,revealAncestors} from '../src/flow/globalCanvas.js';
+import {createDismissStore} from '../src/flow/dismissStore.js';
+{
+  const nodes=['a','b','c','job','qa'].map(id=>({id,sessionId:id,phase:id==='qa'?'waiting':'running'}));
+  const links=[['a','job'],['c','job'],['job','qa']];
+  const v={...overviewLayout(nodes,links),nodes,merges:[{target:'job'}]};
+  const expanded=new Set();
+  const project=()=>globalCanvas(v,nodes,expanded,['a','b','c']);
+  assert.deepEqual(project().nodes.map(n=>n.id),['a','b','c']);
+  assert.equal(project().nodes[0].descendantCounts.waiting,1);
+  assert.equal(project().nodes[0].descendantCounts.merges,1);
+  revealAncestors('qa',links,expanded);
+  assert.deepEqual(project().groups,[[['a','b','c'],['job'],['qa']]]);
+  assert.equal(project().links.length,3);
+  expanded.delete('a');
+  assert.equal(project().links.length,2);
+  expanded.delete('c');
+  assert.equal(project().nodes.length,3);
+}
+{
+  const data=new Map(), storage={getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
+  const node={id:'global-old',kind:'worker',phase:'error',latestInputId:'old',lastActivityAt:10};
+  const store=()=>createDismissStore({storage});
+  const project=patch=>store().applyToSnapshot(GLOBAL_KEY,{workers:[{...node,...patch}]}).snapshot;
+  for (const event of [{phase:'running'},{phase:'waiting',pendingInteractions:[{ref:'fresh'}]},
+    {phase:'error',latestInputId:'new'},{roundCount:2}]) {
+    store().dismissNode(GLOBAL_KEY,node,100,null,true);
+    assert.equal(project({lastActivityAt:150}).workers.length,0);
+    assert.equal(project({...event,lastActivityAt:99}).workers.length,0);
+    assert.equal(project({...event,lastActivityAt:101}).workers.length,1);
+  }
+}
+console.log('Global DAG, shared descendants, order, timestamp and heartbeat guards PASS');

@@ -138,7 +138,8 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
     lastRead=Date.now();
     const gen=++generation;
     let data;
-    try { data=await callTool('flow_overview',{action:'read',force}); } catch {}
+    const selected=state.global && state.overview?.nodes.find(n=>n.id===state.selectedNodeId);
+    try { data=await callTool('flow_overview',{action:'read',force,...(selected?.sessionId ? {id:selected.id} : {})}); } catch {}
     if (gen!==generation || !state.active) return;
     state.overview=Array.isArray(data?.nodes)?data:null;
     state.overviewError=!state.overview;
@@ -220,6 +221,8 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
     const next=btn===scope.lastElementChild;
     if (next===!!state.global) return;
     state.global=next;
+    state.globalExpanded.clear();
+    state.orderLocked=true;
     reveal=next;
     state.selectedNodeId=null;
     state.taskMenuOpen=state.addDrawerOpen=state.wrappedDrawerOpen=false;

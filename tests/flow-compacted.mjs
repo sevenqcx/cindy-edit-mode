@@ -62,3 +62,27 @@ console.log('3.12 compacted history PASS: archived, live, receipt, model, ambigu
 
 assert.deepEqual(await run(dispatch(),[job],'running','other'),[]);
 assert.deepEqual((await run(dispatch(),[job],'running','root')).map(n=>n.sessionId),[job.id]);
+
+import {workerName,parseWorkerTitle} from '../src/flow/workerName.js';
+import {classifyNodeStage} from '../src/flow/humanizer.js';
+const labels=['jianying','opendesign','openmotion','rhtv-ai'];
+const specs=labels.map(label=>({role:'developer',label}));
+const names=labels.map(label=>'开发 · '+label);
+const indexed=labels.map((label,i)=>({...job,id:'worker-'+i,parentSessionId:'root',
+  title:'Worker · developer · '+label,orcaRole:'worker'}));
+for (const rows of [await run(dispatch('create_workers',{workers:specs}).slice(0,1)),
+  await run([],indexed,'running'),await run(dispatch('create_workers',{workers:specs}),indexed,'running')]) {
+  assert.deepEqual(rows.map(n=>workerName(n)).sort(),names.slice().sort());
+  assert(rows.every(n=>n.stage===1));
+}
+const single=await run(dispatch('create_worker',specs[0]).slice(0,1));
+assert.equal(workerName(single[0]),names[0]);
+for (const [role,zh,stage] of [['developer','开发',1],['reviewer','验收',2],['独立验收','独立验收',2],
+  ['designer','设计',1],['researcher','调研',1],['tester','测试',2],['writer','文案',1]]) {
+  const node={kind:'worker', ...parseWorkerTitle('Worker · '+role+' · bridge-121')};
+  assert.equal(workerName(node),zh+' · bridge-121');
+  assert.equal(workerName(node,'en'),role+' · bridge-121');
+  assert.equal(classifyNodeStage(node),stage);
+  assert.equal(workerName({...node,label:role}),zh);
+}
+console.log('Worker names PASS: provisional, compacted, index, distinct labels, stage, zh/en');

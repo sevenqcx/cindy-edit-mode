@@ -24,7 +24,8 @@ host=r"""()=>{
     status:'active',lastActivityAt:'2026-12-30T03:00:00Z',queuedCount:0}));
   const byId=id=>meta.find(t=>t.id===id);
   window.meta=meta;
-  Object.assign(byId('approve'),{waiting:true,companion:{id:'comp-1',role:'canonical'}});
+  Object.assign(byId('film'),{kind:'companion',companion:{id:'comp-film',role:'canonical',name:'知微'}});
+  Object.assign(byId('approve'),{waiting:true,companion:{id:'comp-1',role:'clone'}});
   Object.assign(byId('qa'),{orcaRole:'worker',parentSessionId:'job'});
   window.finish=()=>{
     queue.length=0;
@@ -123,7 +124,7 @@ def run(browser,width,theme):
             page.screenshot(path=str(Path(__file__).parent.parent/'tests'/('overview-'+name+'.png')))
     assert f.locator('#wf-scope .studio-tab-dot').count()==1
     assert '3 对话合流' in f.locator('.wf-merge-label').first.inner_text()
-    assert f.evaluate("""()=>{const els=[...document.querySelectorAll('#studio-mode-switch,#wf-scope,#flow-task-btn,#flow-lock-btn,#flow-refresh-btn')].map(e=>e.getBoundingClientRect());return els.every((r,i)=>r.width>0&&r.right<=innerWidth&&(!i||r.left>=els[i-1].right))}""")
+    assert f.evaluate("""()=>{const els=[...document.querySelectorAll('#studio-mode-switch,#flow-task-btn,#wf-scope,#flow-lock-btn,#flow-refresh-btn')].map(e=>e.getBoundingClientRect());return els.every((r,i)=>r.width>0&&r.right<=innerWidth&&(!i||r.left>=els[i-1].right))}""")
     if width==540:shot('current')
     f.locator('[data-node-id=job]').dblclick()
     summary=f.locator('.wf-feed-summary')
@@ -133,13 +134,63 @@ def run(browser,width,theme):
     assert '已执行 2 步 · 修改 城市记忆.srt' in f.locator('.wf-feed-tools-text').last.inner_text()
     assert summary.evaluate('(e)=>e.scrollWidth<=e.clientWidth && e.offsetHeight<=54')
     assert f.locator('.wf-feed-body').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
+    assert summary.evaluate("(e)=>e.getBoundingClientRect().bottom+6<=document.querySelector('.wf-feed-user-tag').getBoundingClientRect().top")
     if width==1040:shot('feed')
     if width==420:shot('feed-narrow')
     f.locator('.wf-feed-tools-chip').last.click()
     assert '搜索「归德府」' in f.locator('.wf-feed-tools-list').inner_text()
     f.locator('[data-flow-action=close-feed]').click()
+    def coords():
+        return f.evaluate("[...document.querySelectorAll('#wf-scope,#wf-scope button,#flow-lock-btn,#flow-refresh-btn')].map(e=>e.getBoundingClientRect().left)")
+    before=coords()
     f.locator('#wf-scope button').last.click()
     f.locator('.wf-global .wf-card').first.wait_for()
+    assert coords()==before, (before,coords())
+    assert f.locator('#flow-task-btn').is_hidden()
+    assert not f.locator('.wf-card-dismiss').count()
+    assert f.locator('.wf-global .wf-card').count()==4
+    assert not f.locator('.wf-wires-svg > *').count()
+    def toggle(id):
+        f.locator('[data-toggle-node-id=global-'+id+']').click()
+    assert '待拍板' in f.locator('[data-toggle-node-id=global-film]').inner_text()
+    assert f.locator('[data-node-id=global-main] .wf-kind-chip').inner_text()=='主对话'
+    partner=f.locator('[data-node-id=global-film]')
+    assert partner.locator('.wf-role-name').inner_text()=='知微'
+    assert partner.locator('.wf-kind-chip').inner_text()=='伙伴'
+    iris='rgb(214, 195, 255)' if theme=='dark' else 'rgb(96, 66, 162)'
+    for sel in ['.wf-kind-chip','.wf-role-icon']:
+        assert partner.locator(sel).evaluate('e=>getComputedStyle(e).color')==iris
+    partner.locator('.wf-role-name').click()
+    assert partner.evaluate("e=>e.classList.contains('is-selected') && getComputedStyle(e).boxShadow.includes('129, 96, 190')")
+    f.locator('.wf-drawer-dismiss-btn').click()
+    assert not partner.count() and f.evaluate('writes.length===0')
+    f.locator('[data-flow-action=open-wrapped]').click()
+    f.locator('[data-restore-node-id=global-film]').click()
+    assert partner.is_visible()
+    assert '合流' in f.locator('[data-toggle-node-id=global-main]').inner_text()
+    toggle('main')
+    assert f.locator('.wf-card').count()==5
+    toggle('job')
+    assert f.locator('.wf-card').count()==6
+    toggle('job')
+    toggle('main')
+    assert f.locator('.wf-card').count()==4
+    lock=f.locator('#flow-lock-btn')
+    assert not f.locator('.wf-card[draggable=true]').count()
+    lock.click()
+    assert f.locator('.wf-card[draggable=true]').count()==4
+    a=f.locator('[data-node-id=global-main]')
+    b=f.locator('[data-node-id=global-second]')
+    a.locator('.wf-role-name').drag_to(b.locator('.wf-role-name'))
+    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-second'
+    assert not f.locator('.flow-drawer').count()
+    lock.click()
+    f.locator('#wf-scope button').first.click()
+    assert coords()==before
+    f.locator('#wf-scope button').last.click()
+    assert coords()==before
+    assert f.locator('.wf-card').first.get_attribute('data-node-id')=='global-second'
+    for id in ['main','second','third','film','job']:toggle(id)
     assert f.locator('.wf-line').count()==2
     assert f.locator('.wf-global .wf-card').count()==7
     assert f.locator('.wf-global .wf-wires-svg > *').count()==5
@@ -177,7 +228,39 @@ def run(browser,width,theme):
         assert '请求网络资源' in summary.inner_text()
         assert '运行测试' not in f.locator('.wf-feed-modal').inner_text()
         close_probe()
+        retry='[UI_ACTION_TRIGGER] The previous turn errored partway through. Please continue.'
+        probe({'phase':'running'},[{'id':'retry', 'role':'user','content':retry}])
+        user=f.locator('.wf-feed-user-text')
+        assert '系统自动续跑重试' in user.inner_text()
+        f.locator('.wf-feed-expand-btn').click()
+        assert user.inner_text()==retry
+        close_probe()
         f.evaluate('window.probe=null')
+    qa=f.locator('[data-node-id=global-qa]')
+    f.evaluate('''()=>{window.old=meta.find(t=>t.id==='qa'); Object.assign(old,{phase:'error',action:'Selected model is at capacity',lastActivityAt:new Date(Date.now()-13*86400000).toISOString()})}''')
+    f.locator('#flow-refresh-btn').click()
+    f.wait_for_function("document.querySelector('[data-node-id=global-qa]')?.classList.contains('state-error')")
+    qa.hover()
+    assert qa.locator('.wf-foot-more').evaluate("e=>getComputedStyle(e).opacity==='1'")
+    def hide_worker():
+        qa.locator('.wf-role-name').click()
+        f.locator('.wf-drawer-dismiss-btn').click()
+        assert not qa.count()
+        assert f.evaluate('writes.length===0')
+    hide_worker()
+    f.locator('#flow-refresh-btn').click()
+    f.locator('#wf-scope button').first.click()
+    f.locator('#wf-scope button').last.click()
+    toggle('main')
+    assert not qa.count() and not f.locator('[data-toggle-node-id=global-job]').count()
+    f.locator('[data-flow-action=open-wrapped]').click()
+    f.locator('[data-restore-node-id=global-qa]').click()
+    assert qa.is_visible()
+    hide_worker()
+    f.evaluate("Object.assign(old,{phase:'running',lastActivityAt:new Date(Date.now()+2000).toISOString()})")
+    f.locator('#flow-refresh-btn').click()
+    qa.wait_for()
+    toggle('film')
     f.locator('.wf-approve-seal').click()
     f.locator('.flow-drawer').wait_for()
     f.locator('.flow-drawer .wf-approval-opt').first.click()
@@ -391,6 +474,7 @@ def run_rounds(browser,width=540,tail=None):
     f.locator('[data-flow-action=close-feed]').click()
     f.locator('#wf-scope button').last.click()
     f.wait_for_function("document.querySelector('[data-node-id=global-main] .wf-meta-pill')?.innerText==='第 8 轮'")
+    f.locator('[data-toggle-node-id=global-main]').click()
     assert f.locator('[data-feed-session^=bbbb] .wf-meta-pill').first.inner_text()==expected
     assert f.locator('.wf-global .wf-wires-svg > *').count()==1
     f.locator('.wf-global [data-feed-session^=bbbb]').dblclick()
@@ -399,12 +483,84 @@ def run_rounds(browser,width=540,tail=None):
     print('Chromium rounds PASS',width,tail,'lead 8, ticket current/global/feed',expected)
     page.close()
 
+def worker_names(browser,width,theme):
+    page=browser.new_page(viewport={'width':width,'height':810},color_scheme=theme)
+    page.set_default_timeout(4500)
+    page.route('**/*',shared['route'])
+    labels=['jianying','opendesign','openmotion','rhtv-ai']
+    names=['开发 · '+label for label in labels]
+    def open_panel():
+        page.set_content('<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe src="https://studio.test/studio.html"></iframe>')
+        f=page.frames[-1]
+        f.wait_for_function('!!window.__SIDECAR_STUDIO_TEST__')
+        f.evaluate(host)
+        f.evaluate("""labels=>{
+          const children=labels.map(label=>({id:label,sessionId:label,role:'developer',label,
+            title:'Worker · developer · '+label,phase:'error',stage:1,depth:2,parentId:'job',
+            kind:'worker',children:[],sessionUrl:'cindy://session/'+label}));
+          meta.push(...children.map(c=>({...c,parentSessionId:'main',orcaRole:'worker',
+            lastActivityAt:'2026-12-17T03:00:00Z',action:'Selected model is at capacity'})));
+          const call=window.bridge;
+          window.bridge=(name,args)=>{
+            const reply=call(name,args);
+            if(name==='flow_snapshot')Object.assign(reply.structuredContent.workers[0],{children,depth:1,hasChildren:true});
+            return reply;
+          };
+        }""",labels)
+        f.add_script_tag(content=(ui.parent/'main.js').read_text())
+        f.evaluate("listeners.forEach(fn=>fn({type:'ui-consumers',consumers:[{id:'titlebar-editor',sessionId:'main'}]}))")
+        f.locator('#flow-refresh-btn').click()
+        f.locator('[data-node-id=jianying]').wait_for()
+        return f
+    f=open_panel()
+    for prefix in ['', 'global-']:
+        if prefix:
+            f.locator('#wf-scope button').last.click()
+            f.locator('[data-toggle-node-id=global-main]').click()
+        for label,name in zip(labels,names):
+            el=f.locator('[data-node-id='+prefix+label+'] .wf-role-name')
+            assert el.inner_text()==name
+            assert el.get_attribute('title')=='Worker · developer · '+label
+            assert el.evaluate("e=>e.closest('article').dataset.depth==='2'")
+        el.click()
+        assert f.locator('.flow-drawer-role').inner_text()==names[-1]
+        f.locator('[data-flow-action=close-drawer]').click()
+        el.dblclick()
+        f.wait_for_function("document.querySelector('.wf-feed-title')?.innerText==='开发 · rhtv-ai'")
+        f.locator('[data-flow-action=close-feed]').click()
+    f.locator('[data-node-id=global-jianying] .wf-role-name').click()
+    f.locator('.wf-drawer-dismiss-btn').click()
+    assert not f.locator('[data-node-id=global-jianying]').count()
+    assert f.evaluate('!writes.length')
+    f=open_panel()
+    f.locator('#wf-scope button').last.click()
+    f.locator('[data-toggle-node-id=global-main]').click()
+    assert not f.locator('[data-node-id=global-jianying]').count()
+    f.locator('[data-flow-action=open-wrapped]').click()
+    assert f.locator('.wf-wrapped-title').inner_text()==names[0]
+    f.locator('[data-restore-node-id=global-jianying]').click()
+    assert f.locator('[data-node-id=global-jianying]').is_visible()
+    assert f.evaluate('!writes.length')
+    f.evaluate("meta.push({id:'single',title:'独立对话',phase:'running',kind:'task',source:'desktop',lastActivityAt:new Date().toISOString()})")
+    f.locator('#flow-refresh-btn').click()
+    chat=f.locator('[data-node-id=global-single]')
+    chat.locator('.wf-role-name').click()
+    f.evaluate("meta.find(t=>t.id==='single').phase='completed'")
+    f.locator('#flow-refresh-btn').click()
+    f.locator('[data-node-id=global-single].state-done').wait_for()
+    f.locator('.wf-drawer-dismiss-btn').click()
+    f.wait_for_function("writes.length===1")
+    assert f.evaluate('writes')==[['complete_sessions','single']]
+    print('L2 names, old error reopen and single completion PASS',width,theme)
+    page.close()
+
 with sync_playwright() as pw:
     browser=pw.chromium.launch()
     run_rounds(browser)
     for tail in ('receipt','worker','human'):
         run_rounds(browser,420 if tail=='human' else 1040,tail)
     for width,theme in [(1040,'light'),(420,'dark'),(1040,'dark'),(420,'light'),(540,'light'),(480,'light')]:
+        if width in (420,1040):worker_names(browser,width,theme)
         run(browser,width,theme)
     if '--preview' in argv:
         # Self-contained local file. The SDK and all task data are synthetic.
@@ -418,6 +574,8 @@ with sync_playwright() as pw:
         page.goto(dest.as_uri())
         page.locator('.wf-merge-label').first.wait_for(timeout=4000)
         page.locator('#wf-scope button').last.click()
+        page.locator('[data-toggle-node-id=global-main]').click()
+        page.locator('[data-toggle-node-id=global-film]').click()
         page.locator('.wf-forest .wf-approve-seal').wait_for(timeout=4000)
         page.locator('[data-node-id=global-job] [data-flow-action=merge-open]').click()
         assert page.locator('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').count()==3

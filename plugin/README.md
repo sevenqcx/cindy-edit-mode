@@ -4,7 +4,9 @@
 
 ## Key Features
 
-Switch between Current and All in the workflow header. Click the shared chat chip to see the queue in execution order. Double-click a source row for its activity. Only eligible queued messages can be withdrawn. Review the list before closing completed source chats. Double-click a ticket for a locally generated summary and round count starting at one.
+All starts with one card per root. Expand each level in place. Unlock to reorder roots and lock to keep that order. Violet cards identify active, open or recently active (24 hours) partners. Hide a card from its details and restore it from Completed. Partners and workers are hidden locally. Eligible completed tickets and chats can also be archived or marked handled.
+
+Click the shared chat chip to see the queue in execution order. Double-click a source row for its activity. Only eligible queued messages can be withdrawn. Review the list before closing completed source chats. Double-click a ticket for a locally generated summary and round count starting at one.
 
 ### 1. Persistent Global Right-Sidebar Studio
 - **One Entry, Always in Sync**: Open from the titlebar icon or press `Cmd/Ctrl + Alt + Shift + E`. Switching tasks or companion chats automatically updates the panel without closing it, with adaptive light/dark themes plus native floating and fullscreen modes.
@@ -46,4 +48,4 @@ Switch between Current and All in the workflow header. Click the shared chat chi
 - **User Consent & Controls**:
   - Both the inline selection popover and the batch stash footer display a clear pre-send notice and an independent opt-in checkbox for recent chat context directly above the submit button; nothing is sent until you explicitly submit.
   - Version 3.12 adds task control (`control`). Hiding a finished independent ticket also marks it complete in the inbox. Pinned, worktree, IM-linked and active automation tasks stay unarchived. Workers and unfinished branches are hidden on the canvas only. Restore returns the card to the canvas without reopening the task.
-  - Version 3.13.0 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.
+  - Version 3.14.0 uses the existing permissions. The first installation prompts for Cindy host approval for workflow observation, task collaboration, viewing/opening related tasks, viewing companions and pending requests (`agent.companions`), and one-shot text channel access. Local file read/write remains strictly scoped to the active workspace and files or folders you explicitly link.

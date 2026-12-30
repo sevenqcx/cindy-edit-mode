@@ -280,7 +280,7 @@ function toDismissedWrappedEntry(node, record) {
     sessionId: node.sessionId || null,
     rawSessionId: node.rawSessionId || null,
     kind: node.kind || 'worker',
-    role: node.role || '成员',
+    role: node.role || '成员', label:node.label, title:node.title,
     phase: node.phase || 'idle',
     runtimeState: node.runtimeState || 'idle',
     outcome: node.outcome ?? null,
@@ -333,7 +333,18 @@ export function applyDismissalsToSnapshot(snapshot, dismissedMap = {}, { manualC
   for (const [nodeId, record] of Object.entries(dismissedMap)) {
     const liveNode = nodeById.get(nodeId);
     if (!liveNode) continue;
+    // The overview contains single sessions, not the current view's nested
+    // tree. Ignore late index backfills, including old error/approval changes.
+    if (record.global && !(liveNode.lastActivityAt > record.dismissedAt &&
+        liveNode.lastActivityAt > record.watermark?.nodes?.[nodeId]?.lastActivityAt)) continue;
     const res = evaluateDismissedSubtree(record, liveNode);
+    if (record.global && !liveNode.isCoordinating) {
+      const old=record.watermark.nodes[nodeId];
+      // A timestamp by itself may be a heartbeat, even on a stale error.
+      if ((liveNode.latestInputId && liveNode.latestInputId!==record.latestInputId) ||
+          (liveNode.messageCount > record.messageCount) ||
+          (liveNode.phase!==old.phase && ['queued','running'].includes(liveNode.phase))) res.wake=true;
+    }
     if (res.wake) {
       delete nextMap[nodeId];
       changed = true;
@@ -460,18 +471,19 @@ export function createDismissStore(opts = {}) {
     return clean;
   }
 
-  function dismissNode(rootKey, node, nowMs = Date.now(), mode = null) {
+  function dismissNode(rootKey, node, nowMs = Date.now(), mode = null, global = false) {
     if (!node || !node.id || node.kind === 'lead') return null;
     const map = readMap(rootKey);
     const record = {
       id: node.id,
       dismissedAt: Number(nowMs) || Date.now(),
       watermark: captureSubtreeWatermark(node),
+      ...(global ? {global:true, latestInputId:node.latestInputId, messageCount:node.messageCount} : {}),
     };
-    if (mode || node.archived || map[node.id]?.card) {
+    if (global || mode || node.archived || map[node.id]?.card) {
       const { id, sessionId, role, kind, stage, roundCount, lastActivityAt } = node;
-      record.card = { id, sessionId, role, kind, stage, roundCount, lastActivityAt,
-        phase: 'done', runtimeState: 'idle', archived: mode === 'archived' || !!node.archived };
+      record.card = { id, sessionId, role, label:node.label, title:node.title, kind, stage, roundCount, lastActivityAt,
+        phase: global && !mode ? node.phase : 'done', sessionUrl: global ? node.sessionUrl : undefined, runtimeState: 'idle', archived: mode === 'archived' || !!node.archived };
     }
     map[node.id] = record;
     writeMap(rootKey, map);

@@ -1,3 +1,4 @@
+import { parseWorkerTitle } from './workerName.js';
 import { safeBase, toolInput, visibleText } from './feedText.js';
 import { createOverview, dispatchSource } from './overview.js';
 // Real-time Orca & Subagent Workflow Backend Engine for Sidecar Studio v3.0.0.
@@ -162,19 +163,6 @@ function unpackHostCall(raw) {
   if (!text) return { ok: true, data: {} };
   const parsed = safeJsonParse(text);
   return { ok: true, data: parsed && typeof parsed === 'object' ? parsed : { rawText: text } };
-}
-
-function parseWorkerTitle(title) {
-  if (typeof title !== 'string') return { role: '', label: '' };
-  const trimmed = title.trim();
-  const parts = trimmed.split(/\s*[·|]\s*/).filter(Boolean);
-  if (parts.length >= 3 && /^worker$/i.test(parts[0])) {
-    return { role: parts[1], label: parts[2] };
-  }
-  if (parts.length === 2 && /^worker$/i.test(parts[0])) {
-    return { role: parts[1], label: parts[1] };
-  }
-  return { role: trimmed, label: '' };
 }
 
 function mapPhaseString(phase) {
@@ -2054,6 +2042,8 @@ export function createFlowEngine(deps = {}) {
         if (row.receivedAt && row.receivedAt < ts) return;
         const title = row.rawTitle || row.title || '';
         const parsed = worker ? parseWorkerTitle(title) : {};
+        if (worker && spec.label && parsed.label && parsed.label!==parsed.role &&
+            normalizeRoleKey(spec.label)!==normalizeRoleKey(parsed.label)) return;
         if ([title, parsed.role, parsed.label].some(v => v && names.has(normalizeRoleKey(v)))) hits.add(id);
       }
       for (const item of sessionIndexMap?.values() || []) {
@@ -2107,7 +2097,7 @@ export function createFlowEngine(deps = {}) {
       const rawSid = sessionId ? parseScopedSessionId(sessionId).rawSessionId : '';
       let id = resolveCanonical(rawSid, workerId, role, label, kind);
       let node = nodesMap.get(id);
-      if (!node && !rawSid && role) {
+      if (!node && !rawSid && role && (kind!=='worker' || (!workerId && !label))) {
         // Match existing ticket/session/subagent node by normalized role key when report omits sessionId
         const rk = normalizeRoleKey(role);
         for (const cand of nodesMap.values()) {
@@ -2202,6 +2192,10 @@ export function createFlowEngine(deps = {}) {
           const cleanR = sanitizeHumanText(role, 22) || role;
           node.role = clipChars(cleanR, 18);
           node.stage = classifyNodeStage(node);
+        }
+        if (kind==='worker' && label && label!==role) {
+          node.label=label;
+          node.stage=classifyNodeStage(node);
         }
         if (meta?.archived) node.archived = true;
       }
@@ -2633,7 +2627,7 @@ export function createFlowEngine(deps = {}) {
           sessionId: ch.id,
           workerId: ch.rawId,
           role: parsedT.role || ch.title || (ch.kind === 'worker' ? '协同成员' : '独立工单'),
-          label: parsedT.label || ch.kind,
+          label: parsedT.label || '',
           title: ch.title || parsedT.role || '',
           kind: ch.kind || 'worker',
           sessionUrl: ch.sessionUrl || '',
@@ -2750,6 +2744,17 @@ export function createFlowEngine(deps = {}) {
       }
 
       if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = 'worker';
+      if (node.kind==='worker') {
+        const original=[dg?.title,idxMeta?.rawTitle,idxMeta?.title,node.title]
+          .find(title=>{
+            const {role,label}=parseWorkerTitle(title);
+            return label && label!==role;
+          });
+        if (original) {
+          Object.assign(node,parseWorkerTitle(original),{title:original});
+          node.stage=classifyNodeStage(node);
+        }
+      }
       const resolvedOrcaRole = String(dg?.orcaRole || idxMeta?.orcaRole || node.orcaRole || '').toLowerCase();
       if (resolvedOrcaRole) node.orcaRole = resolvedOrcaRole;
       node.isNestedOrcaLead = Boolean(resolvedOrcaRole === 'lead' && !node.isCanonicalCompanion);
@@ -2987,7 +2992,7 @@ export function createFlowEngine(deps = {}) {
           sessionId: node.sessionId,
           rawSessionId: node.rawSessionId,
           kind: node.kind,
-          role: node.role,
+          role: node.role, label: node.label, title: node.title,
           phase: node.phase,
           runtimeState: node.runtimeState,
           outcome: node.outcome,
@@ -3022,7 +3027,7 @@ export function createFlowEngine(deps = {}) {
         kind: node.kind,
         stage: node.stage,
         role: node.role,
-        label: node.label,
+        label: node.label, title: node.title,
         phase: node.phase,
         runtimeState: node.runtimeState,
         outcome: node.outcome,
@@ -3543,7 +3548,7 @@ export function createFlowEngine(deps = {}) {
         parentId: node.parentId,
         depth: node.depth,
         kind: node.kind,
-        role: node.role,
+        role: node.role, label: node.label, title: node.title,
         phase: node.phase,
         ownPhase: node.ownPhase,
         runtimeState: node.runtimeState || 'idle',
@@ -4811,7 +4816,7 @@ export function createFlowEngine(deps = {}) {
       nextCursor: histRes.data.hasMore !== false && typeof histRes.data.nextCursor === 'string' ? histRes.data.nextCursor : '',
       archived: isArchived,
       title: rawTitle || role,
-      role,
+      role, label: parsedT.label,
       kind: digest || idxMeta ? kind : '',
       phase: liveSt || liveTool?.inFlight || digest || idxMeta || pendingInteractions.length > 0 ? effectivePhase : '',
       runtimeState: effectiveRuntimeState,
@@ -5664,8 +5669,14 @@ export function createFlowEngine(deps = {}) {
 
   const handleFlowOverview = createOverview({
     overviewRounds,
-    async firstDispatch(id) {
-      const first = await openingMessage(id);
+    partnerName(t) {
+      if (isOrcaMember(t) || t.companion?.role==='clone') return '';
+      if (!isCompanionRoot(t) && !(t.kind==='companion' && !t.parentSessionId)) return '';
+      return resolveCompanionDisplayName({...t,taskKind:'companion'}) || t.title || t.id;
+    },
+    visible: id=>!!deps.isVisible?.(id),
+    async firstDispatch(id, force=false) {
+      const first = await openingMessage(id,force);
       if (!isDispatchTurn(first) || !['session','ticket'].includes(first.agentMeta?.origin?.kind)) return '';
       return dispatchSource(first);
     },

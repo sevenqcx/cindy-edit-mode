@@ -1841,6 +1841,9 @@ textarea.sel-note-textarea {
    v3.1.0 Unified Topbar + Responsive Orthogonal Bus-Tree Workflow Canvas
    ===================================================================== */
 :root {
+  --wf-iris: #6042a2;
+  --wf-iris-soft: #f0ebfc;
+  --wf-iris-line: #aa93dc;
   --flow-canvas-dot: rgba(15, 23, 42, 0.068);
   --wf-wire-calm: rgba(100, 116, 139, 0.32);
   --wf-wire-active-soft: rgba(37, 99, 235, 0.14);
@@ -1860,6 +1863,9 @@ textarea.sel-note-textarea {
 
 @media (prefers-color-scheme: dark) {
   :root:not([style*="color-scheme: light"]) {
+    --wf-iris: #d6c3ff;
+    --wf-iris-soft: #38304e;
+    --wf-iris-line: #9a83d4;
     --flow-canvas-dot: rgba(255, 255, 255, 0.068);
     --wf-wire-calm: rgba(148, 163, 184, 0.30);
     --wf-wire-active-soft: rgba(96, 165, 250, 0.22);
@@ -1891,6 +1897,9 @@ textarea.sel-note-textarea {
   --border-strong: rgba(255, 255, 255, 0.16);
   --accent: var(--color-accent-primary, #60a5fa);
   --accent-soft: rgba(59, 130, 246, 0.18);
+  --wf-iris: #d6c3ff;
+  --wf-iris-soft: #38304e;
+  --wf-iris-line: #9a83d4;
   --flow-canvas-dot: rgba(255, 255, 255, 0.068);
   --wf-wire-calm: rgba(148, 163, 184, 0.30);
   --wf-wire-active-soft: rgba(96, 165, 250, 0.22);
@@ -3522,6 +3531,7 @@ textarea.sel-note-textarea {
   text-align: center;
   padding: 24px 12px;
 }
+.wf-feed-item { flex: none; }
 .wf-feed-user {
   padding: 9px 11px;
   border-radius: 11px;
@@ -4147,42 +4157,6 @@ textarea.sel-note-textarea {
 .wf-foot-more {
   pointer-events: none;
 }
-.wf-card-dismiss {
-  position: absolute;
-  right: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 2;
-  padding: 1px 6px;
-  border-radius: 5px;
-  border: 1px solid var(--border);
-  background: var(--paper-bg);
-  color: var(--text-2, #64748b);
-  font: 500 10.5px/1.3 var(--font-sans);
-  white-space: nowrap;
-  cursor: pointer;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.14s, border-color 0.14s, color 0.14s, background 0.14s;
-}
-.wf-card:hover .wf-card-dismiss,
-.wf-card:focus-within .wf-card-dismiss,
-.wf-card.is-selected .wf-card-dismiss,
-.wf-card-dismiss:focus {
-  opacity: 1;
-  pointer-events: auto;
-}
-.wf-card:hover .wf-foot-more,
-.wf-card:focus-within .wf-foot-more,
-.wf-card.is-selected .wf-foot-more {
-  opacity: 0;
-  pointer-events: none;
-}
-.wf-card-dismiss:hover {
-  border-color: var(--border-strong);
-  color: var(--text-0);
-  background: var(--surface-1, rgba(148, 163, 184, 0.12));
-}
 .wf-dismissed-chip {
   display: inline-flex;
   align-items: center;
@@ -4217,6 +4191,8 @@ textarea.sel-note-textarea {
 .flow-topbar-right { flex-shrink: 1; }
 .flow-task-pill { min-width: 0; }
 #app[data-studio-tab="flow"] .topbar-left { flex-shrink: 0; }
+#wf-scope { flex: none; }
+.wf-global .wf-subtree-toggle-text { white-space: normal; }
 #wf-scope .studio-tab-dot { background: var(--flow-rev-stroke); }
 @media (max-width: 540px) {
   #app[data-studio-tab="flow"] .studio-seg-tab { padding-inline: 6px; }
@@ -4233,7 +4209,27 @@ textarea.sel-note-textarea {
 .wf-line { display: grid; gap: 48px; }
 .wf-layer .wf-card { flex: none; width: 212px; }
 .wf-global.is-narrow .wf-layer .wf-card { width: 182px; flex: none; }
-.wf-global .wf-card-dismiss { display: none; }
+.wf-global .kind-session { color: var(--accent); background: var(--accent-soft); }
+.wf-global .kind-ticket { color: var(--text-1); background: var(--surface-1); }
+.wf-card.is-partner .kind-partner, .wf-card.is-partner .wf-role-icon {
+  color: var(--wf-iris);
+  background: var(--wf-iris-soft);
+  border-color: transparent;
+}
+.wf-card.is-partner .wf-running-bar, .wf-card.is-partner:not(.state-running)::before {
+  background: linear-gradient(90deg, transparent, var(--wf-iris-line), transparent);
+}
+.wf-card.is-partner:not(.state-running)::before {
+  content: "";
+  position: absolute;
+  inset: 0 12px auto;
+  height: 2px;
+  pointer-events: none;
+}
+.wf-card.is-partner.is-selected {
+  border-color: var(--wf-iris-line);
+  box-shadow: 0 0 0 2px var(--wf-iris-soft), 0 5px 18px rgba(129, 96, 190, .16);
+}
 .wf-merge-label { align-self: flex-start; }
 button.wf-merge-label {
   border: 0;
@@ -4254,7 +4250,7 @@ button.wf-merge-label:hover, button.wf-merge-label:focus-visible {
   -webkit-line-clamp: 2;
   overflow: hidden;
   overflow-wrap: anywhere;
-  margin: 10px 14px 0;
+  margin: 10px 14px 8px;
   padding: 7px 9px;
   font: 500 12px/1.5 var(--font-sans);
   color: var(--text-0);

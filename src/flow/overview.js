@@ -1,9 +1,12 @@
+import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
 import { completionReceipt, isFinishedNode } from './completion.js';
 
 const local = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
 const available = x => x && !x.archived && !['deleted','archived'].includes(x.status);
 const key = n => 'global-' + n;
+const workerSession = t => t.orcaRole==='worker' || (t.taskKind || t.task_kind)==='orca_worker';
+const stampMs = value => typeof value==='number' ? value : Date.parse(value) || 0;
 const live = p => ['running','queued','waiting','error','needs_fix'].includes(p);
 
 export function dispatchSource(message) {
@@ -63,7 +66,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -99,8 +102,11 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
       if (!local(s.id)) continue;
       missing.delete(s.id);
       if (!available(s)) { index.delete(s.id); continue; }
-      if (strict || index.has(s.id) || s.queuedCount || s.orcaRole === 'worker' || s.companion) {
-        index.set(s.id,{...s,...index.get(s.id),verified:true,sessionStamp:s.lastActivityAt});
+      if (strict || index.has(s.id) || s.queuedCount || workerSession(s) || s.companion || partnerName(s)) {
+        const task=index.get(s.id);
+        index.set(s.id,{...s,...task,companion:s.companion || task?.companion,
+          parentSessionId:s.parentSessionId || s.parent_session_id || task?.parentSessionId,
+          verified:true,sessionStamp:s.lastActivityAt});
       }
     }
     if (strict && missing.size) throw Error('Incomplete sessions');
@@ -122,14 +128,17 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
         return false;
       });
       const p = interactions.length || t.waiting || t.phase==='waiting_interaction' ? 'waiting' : t.errored ? 'error' : phase(t.phase);
-      const state = !live(p) && t.queuedCount ? 'queued' : p;
-      nodes.set(t.id,{id:key(t.id),sessionId:t.id,role:t.title || t.id,sessionUrl:'cindy://session/'+t.id,
-        phase:state, kind:t.orcaRole === 'worker' ? 'worker' : 'ticket', pendingInteractions:interactions,
+      const state = !live(p) && t.queuedCount ? 'queued' : t.phase==='blocked' && !live(p) ? 'error' : p;
+      const partner=partnerName(t);
+      const worker=workerSession(t);
+      nodes.set(t.id,{id:key(t.id),sessionId:t.id,role:partner || t.title || t.id,sessionUrl:'cindy://session/'+t.id,
+        ...(worker && t.title ? {...parseWorkerTitle(t.title),title:t.title} : {}),
+        phase:state || 'idle', messageCount:t.messageCount, kind:partner ? 'partner' : worker ? 'worker' : 'ticket', pendingInteractions:interactions,
         cardSummary:live(state) && typeof t.action === 'string' ? t.action : '',
-        lastActivityAt:Date.parse(t.lastActivityAt) || 0});
+        lastActivityAt:Math.max(stampMs(t.lastActivityAt),stampMs(t.sessionStamp))});
     }
     const active = new Set([...nodes.keys()].filter(id => live(nodes.get(id).phase)));
-    const candidates = [...index.values()].filter(t => active.has(t.id) || (t.orcaRole==='worker' && !t.phase));
+    const candidates = [...index.values()].filter(t => active.has(t.id) || (!t.phase && (workerSession(t) || partnerName(t))));
     const details = await limited(candidates,async t => {
       try {
         const q = await must('list_session_queue',{session_id:t.id});
@@ -139,8 +148,9 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
         const n = nodes.get(t.id);
         if (!t.phase && !n.pendingInteractions.length) {
           n.phase = phase(q.phase) || n.phase;
-          if (t.orcaRole==='worker') {
-            if (q.active && !live(n.phase)) n.phase='running';
+          if (q.active && !live(n.phase)) n.phase='running';
+          if (rows.length && !live(n.phase)) n.phase='queued';
+          if (workerSession(t)) {
             t.workerPhase = n.phase || (q.active===false ? 'idle' : '');
           }
         }
@@ -152,8 +162,10 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
         // Retain only the last input identifier in the transient index. Tool
         // events should not cause a full recount of unchanged user history.
         t.latestInputId = latest?.id || latest?.clientId;
+        n.latestInputId=t.latestInputId;
+
         const sender = dispatchSource(latest);
-        const src = sender || (t.orcaRole==='worker' ? t.parentSessionId : '');
+        const src = sender || (workerSession(t) ? t.parentSessionId : '');
         if (index.has(src) && src !== t.id && n.phase !== 'queued') {
           rows.unshift({source:src,title:index.get(src).title,rank:0});
         }
@@ -171,7 +183,7 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
           parent.isCoordinating=true;
         }
         active.add(s);
-        edges.push([key(s),key(target)]);
+        if (!display || nodes.get(target).kind!=='partner') edges.push([key(s),key(target)]);
       }
       if (sources.size >= 2) {
         merges.push(item);
@@ -203,7 +215,7 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
       const incoming = new Set(edges.map(([,child])=>child));
       const ancestry = await limited([...active], async id=>{
         const t=index.get(id);
-        if (t.orcaRole==='worker' || t.companion?.role==='canonical') return null;
+        if (workerSession(t) || nodes.get(id).kind==='partner') return null;
         const parent=t.parentSessionId || await firstDispatch(id);
         return local(parent) && parent!==id ? {id,parent} : null;
       });
@@ -220,6 +232,12 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
         }
       }
     }
+    // Include quiet partners only in the display. Never grant them queue or
+    // archive eligibility based on recency, selection or display names.
+    if (display) for (const [id,n] of nodes) {
+      if (n.kind==='partner' && (id===foreground() || isOpen(id) || index.get(id).isCurrent ||
+          (n.lastActivityAt>0 && n.lastActivityAt>=now()-86400000))) active.add(id);
+    }
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {
       const items=[...refs.values()];
@@ -232,12 +250,21 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
     return {index,active,view:{nodes:visible,merges,partial,...overviewLayout(visible,edges)}};
   }
 
-  async function safePlan(target, lastId = '') {
+  async function safePlan(target, lastId = '', single = false) {
     const epoch=generation();
     if (!local(foreground())) throw Error('Missing foreground');
     const {index,view,active} = await collect(true);
     const merge = view.merges.find(m => m.target === target && m.done);
-    if (!merge) throw Error();
+    if (!single && !merge) throw Error();
+    if (single) {
+      const item=index.get(target);
+      if (!item || partnerName(item) || protectedRoot(item) || item.source!=='desktop') throw Error();
+      const selected=cached?.view.nodes.find(n=>n.sessionId===target);
+      if (item.parentSessionId || selected?.kind==='ticket') {
+        const sender=await firstDispatch(target,true);
+        if (!local(sender) || sender===target || (item.parentSessionId && sender!==item.parentSessionId)) throw Error();
+      }
+    }
     if (!index.get(target)?.lastActivityAt) throw Error('Missing activity');
     const checked = new Set();
     const safe = async (id,path=new Set()) => {
@@ -248,11 +275,12 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
       const d = await must('get_task_digest',{session_id:id});
       // Worker metadata has no phase. Require both a quiet live queue and a
       // fresh, explicitly finished digest. Idle alone never proves completion.
-      if (t.orcaRole==='worker' && !t.phase) {
+      if (workerSession(t) && !t.phase) {
         if (!['idle','done'].includes(t.workerPhase) || phase(d.phase)!=='done') return false;
         t.phase='done';
       }
       if (d.pinned || d.isCurrent || d.is_current) return false;
+      if (single && id===target && (workerSession(d) || partnerName(d) || d.waiting || d.errored)) return false;
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
           pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
@@ -278,10 +306,10 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
     };
     if (!await safe(target)) throw Error();
     const choices = [];
-    const ordered=merge.rows.slice().sort((a,b)=>Number(a.source===lastId)-Number(b.source===lastId));
+    const ordered=single ? [{source:target,title:index.get(target).title}] : merge.rows.slice().sort((a,b)=>Number(a.source===lastId)-Number(b.source===lastId));
     for (const {source:id,title} of ordered) {
       const t = index.get(id);
-      if (!t.lastActivityAt || !t.title || id===foreground() || t.isCurrent || t.pinned || t.parentSessionId || t.orcaRole==='worker' ||
+      if (!t.lastActivityAt || !t.title || id===foreground() || t.isCurrent || t.pinned || (!single && t.parentSessionId) || workerSession(t) ||
           protectedRoot(t) || t.source !== 'desktop' || !await safe(id)) continue;
       choices.push({id,title,stamp:t.lastActivityAt});
     }
@@ -292,7 +320,8 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
       const finalIndex=new Map(finalRows.filter(available).map(s=>[s.id,s]));
       for (const id of checked) {
         const s=finalIndex.get(id);
-        if (!s || s.pinned || s.queuedCount || s.lastActivityAt!==index.get(id).sessionStamp ||
+        if (!s || (single && id===target && (partnerName(s) || protectedRoot(s) || s.isCurrent)) ||
+            s.pinned || s.queuedCount || s.lastActivityAt!==index.get(id).sessionStamp ||
             s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
       }
       for (const s of finalIndex.values()) {
@@ -314,6 +343,16 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
       if (busy) return fail();
       if (!args.force && cached && now()-cached.at<5000) return reply(cached.view);
       if (!updating) updating = collect(false,true).then(async ({view,index}) => {
+        // Keep a selected session in its drawer as it finishes. Never list
+        // unrelated historical sessions, or infer success from inactivity.
+        const prior=cached?.view.nodes.find(n=>n.id===id);
+        const finished=index.get(prior?.sessionId);
+        if (prior && finished && phase(finished.phase)==='done' && !finished.errored &&
+            !view.nodes.some(n=>n.id===id)) {
+          view.nodes.push({...prior,phase:'done',isCoordinating:false,pendingInteractions:[],
+            lastActivityAt:stampMs(finished.lastActivityAt)});
+          view.groups.push([[prior.id]]);
+        }
         await limited(view.nodes.filter(n=>n.sessionId),async node=>{
           Object.assign(node,await overviewRounds(node,index.get(node.sessionId),args.force));
         });
@@ -326,6 +365,16 @@ export function createOverview({ overviewRounds, firstDispatch, read, write, pha
     busy = true;
     try {
       if (updating) await updating;
+      if (action === 'dismiss') {
+        const node=cached?.view.nodes.find(n=>n.sessionId===target);
+        if (!node || cached.view.partial || node.phase!=='done' || !['ticket','session'].includes(node.kind) ||
+            !node.lastActivityAt || String(node.lastActivityAt)!==id) return fail();
+        const epoch=generation();
+        const plan=await safePlan(target,target,true);
+        if (plan.choices.length!==1 || generation()!==epoch || foreground()===target ||
+            protectedRoot(plan.choices[0]) || stampMs(plan.stamp)!==node.lastActivityAt) return fail();
+        return reply(completionReceipt(await write('complete_sessions',{session_ids:[target]}),target));
+      }
       if (action === 'preview' || action === 'complete') {
         const old = approvals.get(target);
         approvals.delete(target);

@@ -5,10 +5,10 @@
   "name": "协同编辑台",
   "description": "全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
   "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
-  "version": "3.13.0",
+  "version": "3.14.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "工作流新增当前与全局视图。点击合流芯片可查看共用工单的实际排队顺位，跳转到来源对话，或确认撤回有权操作的排队消息。完工后可核对清单再收起符合条件的来源对话。双击卡片可查看本地提取的一句话总结和工具步骤。修复多轮对话与追单计数，保留首轮徽标。本次更新未新增权限。",
+  "releaseNotes": "伙伴以紫色标识，队员名保留岗位和专属名。切换当前和全局时顶栏位置固定。全局画布默认只显示第一层，可逐层展开，解锁后拖动顶层卡片排序。单卡收起移至详情抽屉，已收尾可恢复显示。修正动态摘要间距，自动重试指令支持中文预览和原文展开。权限不变。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -182,7 +182,7 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "action": { "type": "string", "enum": ["read", "cancel", "preview", "complete"] },
+          "action": { "type": "string", "enum": ["read", "cancel", "preview", "complete", "dismiss"] },
           "force": { "type": "boolean" },
           "target": { "type": "string" },
           "source": { "type": "string" },
