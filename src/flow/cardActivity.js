@@ -4,7 +4,7 @@ import {humanizeToolAction} from './humanizer.js';
 const body = x => typeof x==='string' ? x : x?.text || x?.content || x?.message || x?.question || x?.title || x?.reason || x?.questions?.[0]?.question;
 const line = x => sentence(body(x));
 const first = (...items) => items.map(line).find(Boolean) || '';
-const running = n => n.phase==='running' && !n.isCoordinating;
+const running = n => n.phase==='running' && !n.isCoordinating && !n.hasActiveDescendants;
 const failed = n => ['error','needs_fix','blocked','interrupted','stopped'].includes(n.phase);
 
 export function baseline(n,t,q={}) {
@@ -70,13 +70,13 @@ export function createCardActivity({now,read,tools,cache,replies}) {
     const recent=entry?.key===key(n) ? entry.text : '';
     const current=live(n);
     if (running(n)) return current || recent || base || line(n.role) || '等待首条进展';
-    if (n.isCoordinating) return current || base || recent;
+    if (n.isCoordinating || n.hasActiveDescendants) return base || recent;
     return base || current || recent;
   }
   function updates(nodes,ids) {
     const wanted=new Set(ids);
     const visible=nodes.filter(n=>n.sessionId && wanted.has(n.id));
-    const candidates=visible.filter(n=>(running(n) || (!n.humanSummary && (n.isCoordinating || failed(n) || n.phase==='waiting' || n.phase==='done' || n.inbox))) &&
+    const candidates=visible.filter(n=>(running(n) || (!n.humanSummary && (n.isCoordinating || n.hasActiveDescendants || failed(n) || n.phase==='waiting' || n.phase==='done' || n.inbox))) &&
       (n.phase!=='queued' || n.isCoordinating) && !live(n) && !pending.has(n.sessionId));
     const age=n=>{
       const entry=cache.get(n.sessionId);

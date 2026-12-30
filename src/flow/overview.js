@@ -314,11 +314,28 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
         role:items[0].companionName || 'Companion', kind:'session', phase:'waiting',
         approvalGroup:true, pendingInteractions:items});
     }
-    if (display) for (const n of visible) if (n.sessionId) {
-      const base=baseline(n,index.get(n.sessionId),queues.get(n.sessionId));
-      // Keep the task description available in the drawer while the card changes.
-      n.humanSummary=base;
-      n.cardSummary=activity?.seed(n,base) ?? base;
+    if (display) {
+      const down = new Map();
+      for (const [from, to] of edges) {
+        if (!down.has(from)) down.set(from, []);
+        down.get(from).push(to);
+      }
+      const byKey = new Map(visible.map(n => [n.id, n]));
+      for (const n of visible) {
+        const seen = new Set(down.get(n.id) || []);
+        for (const cid of seen) {
+          const child = byKey.get(cid);
+          if (!child) continue;
+          if (['running', 'queued'].includes(child.phase)) { n.hasActiveDescendants = true; break; }
+          for (const sub of down.get(cid) || []) seen.add(sub);
+        }
+      }
+      for (const n of visible) if (n.sessionId) {
+        const base=baseline(n,index.get(n.sessionId),queues.get(n.sessionId));
+        // Keep the task description available in the drawer while the card changes.
+        n.humanSummary=base;
+        n.cardSummary=activity?.seed(n,base) ?? base;
+      }
     }
     const children = new Set(edges.map(([,child])=>child));
     for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind==='ticket') n.kind='session';

@@ -1,6 +1,6 @@
 import { sharedCanvas } from './sharedCanvas.js';
 import { workerName } from '../flow/workerName.js';
-import { GLOBAL_KEY, globalCanvas, revealAncestors, branchSummary, mergeRootOrder, expandedParents, fitForest } from '../flow/globalCanvas.js';
+import { GLOBAL_KEY, globalCanvas, revealAncestors, mergeRootOrder, expandedParents, fitForest } from '../flow/globalCanvas.js';
 import { summarizeFeed } from '../flow/feedText.js';
 import { createOverviewView, overviewWires } from './overviewView.js';
 // Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
@@ -723,14 +723,16 @@ export function createFlowViewController({
   function visibleActivity() {
     const raw=state.overview, nodes=currentTiers?.overview?.nodes;
     if (!raw || !nodes) return null;
-    // Folded branches display up to two running children in their summary.
-    const ids=[...new Set(nodes.flatMap(n=>[n.id,...n.children
-      .filter(c=>c.phase==='running' && !c.isCoordinating).slice(0,2).map(c=>c.id)]))];
+    // Only visible bottom-most leaf nodes stream live activity; parent cards show concise child counts.
+    const ids=[...new Set(nodes
+      .filter(n=>n.sessionId && !n.hasActiveDescendants && !n.isCoordinating)
+      .map(n=>n.id))];
     return {ids,apply(rows) {
       if (raw!==state.overview || nodes!==currentTiers?.overview?.nodes) return;
       const updates=new Map(rows.map(row=>[row.id,row]));
       let changed=false;
       for (const n of raw.nodes) {
+        if (n.hasActiveDescendants || n.isCoordinating) continue;
         const row=updates.get(n.id);
         if (row && row.phase===n.phase && row.summary!==n.cardSummary) {
           n.cardSummary=row.summary;
@@ -742,22 +744,17 @@ export function createFlowViewController({
       const forest=stageEl.querySelector('.wf-global .wf-forest');
       if (!forest) return;
       const byId=new Map(nodes.map(n=>[n.id,n]));
-      const en=String(getLocale?.()).startsWith('en');
-      for (const n of nodes) for (const item of [n,...n.children]) {
-        const row=updates.get(item.id);
-        if (row?.phase===item.phase) item.cardSummary=row.summary;
+      for (const n of nodes) {
+        if (n.hasActiveDescendants || n.isCoordinating) continue;
+        const row=updates.get(n.id);
+        if (row?.phase===n.phase) n.cardSummary=row.summary;
       }
       for (const el of forest.querySelectorAll('[data-node-id]')) {
         const node=byId.get(el.dataset.nodeId);
-        if (!node) continue;
+        if (!node || node.hasActiveDescendants || node.isCoordinating) continue;
         const summary=el.querySelector('.wf-card-summary');
         const text=node.cardSummary || node.humanSummary || node.branchGoal || '';
         if (summary && !node.approvalGroup && summary.textContent!==text) summary.textContent=text;
-        const detail=el.querySelector('.wf-branch-detail');
-        if (detail) {
-          const text=branchSummary(node,en).detail;
-          if (detail.textContent!==text) detail.textContent=text;
-        }
       }
       forest._rendered=null;
       paintWires(currentTiers,{topologyKey:currentTopologyKey});
@@ -1334,19 +1331,12 @@ export function createFlowViewController({
     const total = Math.max(children.length, Number(dc.total || 0));
     const segs = [];
     if ((dc.running || 0) > 0) segs.push(isEn ? `${dc.running} active` : `${dc.running} 推进中`);
-    if ((dc.waiting || 0) > 0) segs.push(isEn ? `${dc.waiting} review` : `${dc.waiting} 待确认`);
+    if ((dc.waiting || 0) > 0) segs.push(isEn ? `${dc.waiting} review` : `${dc.waiting} 待拍板`);
     if ((dc.queued || 0) > 0) segs.push(isEn ? `${dc.queued} queued` : `${dc.queued} 排队`);
     if ((dc.failed || 0) > 0) segs.push(isEn ? `${dc.failed} failed` : `${dc.failed} 失败`);
     if ((dc.needsFix || 0) > 0) segs.push(isEn ? `${dc.needsFix} fix` : `${dc.needsFix} 待返修`);
     if (segs.length === 0 && (dc.done || 0) >= total && total > 0) {
       segs.push(txt.subtreeAllDone);
-    }
-    if (state.global) {
-      const {label,detail,live,kinds,suffix}=branchSummary(node,isEn);
-      const toneCls=dc.failed?'has-error':dc.waiting?'has-attention':live?'has-live':'';
-      return {label,detail,units:isEn?null:[kinds,suffix].filter(Boolean),toneCls,expanded,caret:expanded?'▾':'▸',
-        tip:expanded?overview.t('收起分支','Collapse branches'):overview.t('展开各路详情','Expand branches'),
-        key:expanded+'|'+label+'|'+detail};
     }
     const label = segs.length > 0 ? `${txt.subtreePrefix(total)} · ${segs.slice(0, state.global ? 3 : 2).join(' · ')}` : txt.subtreePrefix(total);
     const toneCls = (dc.failed || 0) > 0 || (dc.needsFix || 0) > 0
@@ -1439,10 +1429,7 @@ export function createFlowViewController({
         ${subToggle ? `
           <button type="button" class="wf-subtree-toggle ${subToggle.toneCls}" data-flow-action="toggle-subtree" data-toggle-node-id="${esc(node.id)}" data-flow-stop="1" data-toggle-key="${esc(subToggle.key)}" aria-expanded="${subToggle.expanded ? 'true' : 'false'}" title="${esc(subToggle.tip)}">
             <span class="wf-subtree-caret" aria-hidden="true">${subToggle.caret}</span>
-            <span class="wf-subtree-toggle-text">${subToggle.units
-              ? subToggle.units.map(text=>`<span class="wf-branch-unit">${esc(text)}</span>`).join('<wbr>')
-              : esc(subToggle.label)}${subToggle.detail ?
-                `<span class="wf-branch-detail">${esc(subToggle.detail)}</span>` : ''}</span>
+            <span class="wf-subtree-toggle-text">${esc(subToggle.label)}</span>
           </button>
         ` : ''}
         <div class="wf-card-foot">

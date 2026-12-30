@@ -23,7 +23,23 @@ assert.deepEqual(render(['a','z','partner'],[row('latest',21),...nodes]).roots.m
   ['a','z','partner','latest']);
 assert.deepEqual(mergeRootOrder(['a','hidden','z'],['z','a','partner']),['z','hidden','a','partner']);
 assert.equal(branchSummary({children:nodes.slice(3,5)}).label,'2 个工单正在运行中');
+assert.equal(branchSummary({children:nodes.slice(3,5)}).detail,'');
 assert.equal(branchSummary({children:nodes.slice(5,7)}).label,'2 个协同正在运行中');
+assert.equal(branchSummary({children:nodes.slice(5,7)}).detail,'');
+// Three-level running chain: L1 and L2 both have hasActiveDescendants and full descendantCounts for unified single-line toggle, L3 is leaf.
+{
+  const l1=row('l1',1,'session','running'), l2=row('l2',2,'ticket','running'), l3=row('l3',3,'worker','running');
+  l3.cardSummary='正在运行本地脚本';
+  const v3=globalCanvas({links:[['l1','l2'],['l2','l3']],merges:[]},[l1,l2,l3],new Set(['l1','l2']));
+  const n1=v3.nodes.find(x=>x.id==='l1'), n2=v3.nodes.find(x=>x.id==='l2'), n3=v3.nodes.find(x=>x.id==='l3');
+  assert(n1.hasActiveDescendants && n2.hasActiveDescendants && !n3.hasActiveDescendants);
+  assert.equal(n1.descendantCounts.total,2);
+  assert.equal(n1.descendantCounts.running,2);
+  assert.equal(n2.descendantCounts.total,1);
+  assert.equal(n2.descendantCounts.running,1);
+  assert.deepEqual({label:branchSummary(n1).label,detail:branchSummary(n1).detail},{label:'1 个工单正在运行中',detail:''});
+  assert.deepEqual({label:branchSummary(n2).label,detail:branchSummary(n2).detail},{label:'1 个协同正在运行中',detail:''});
+}
 console.log('Creation order, hidden slots, direct counts and deeper alerts PASS');
 
 const folded=new Set(['t1']);

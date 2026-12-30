@@ -33,18 +33,27 @@ export function globalCanvas(view, workers, expanded, saved = []) {
   const visible = new Set(roots);
   for (const n of visible) {
     const descendants = new Set(n.children);
-    const counts = {waiting:0, failed:0, merges:0};
+    const counts = {running:0, waiting:0, queued:0, failed:0, needsFix:0, interrupted:0, stopped:0, done:0, merges:0};
     for (const child of descendants) {
       for (const sub of child.children) descendants.add(sub);
-      counts.waiting += approvalCount(child);
-      if (['error','needs_fix'].includes(child.phase)) counts.failed++;
+      const w = approvalCount(child);
+      counts.waiting += w;
+      if (w) { /* counted under waiting */ }
+      else if (child.phase==='running' || (['idle','done'].includes(child.phase) && child.section==='working')) counts.running++;
+      else if (child.phase==='queued') counts.queued++;
+      else if (child.phase==='error') counts.failed++;
+      else if (child.phase==='needs_fix') counts.needsFix++;
+      else if (child.phase==='interrupted') counts.interrupted++;
+      else if (child.phase==='stopped') counts.stopped++;
+      else if (child.phase==='done') counts.done++;
       if (merges.has(child.sessionId)) counts.merges++;
     }
-    // Promote the visible root only. Preserve the actual host phase for
-    // history selection, approval actions and archive safety checks.
-    if (!incoming.has(n.id)) {
-      const active=[...descendants].find(child=>['running','queued'].includes(child.phase));
-      if (active) {
+    const active=[...descendants].find(child=>['running','queued'].includes(child.phase));
+    if (active) {
+      n.hasActiveDescendants=true;
+      // Promote the visible root only. Preserve the actual host phase for
+      // history selection, approval actions and archive safety checks.
+      if (!incoming.has(n.id)) {
         n.activeBranch=true;
         n.isCoordinating=true;
         n.branchGoal=sentence(active.role);
@@ -120,18 +129,12 @@ export function branchSummary(node,en=false) {
   if (dc.waiting> (counts.get('waiting')||0)) alerts.push(en?'Review below':'下级待拍板');
   if (dc.failed> (counts.get('error')||0)) alerts.push(en?'Error below':'下级报错');
   if (dc.merges) alerts.push(en?dc.merges+' shared':dc.merges+' 项合流');
-  const running=counts.get('running')===children.length;
-  const actions=[...new Set(children.filter(n=>n.phase==='running' && !n.isCoordinating).slice(0,2).map(n=>n.cardSummary?.trim()).filter(Boolean))];
-  const limit=actions.length>1?20:42;
-  const highlights=actions.slice(0,2).map(action=>{
-    const chars=Array.from(action);
-    return chars.length>limit ? chars.slice(0,limit).join('')+'…' : action;
-  });
-  const detail=running ? (highlights.join(en?', ':'，') ||
-    (en?'View individual progress':'展开查看每路进度')) : [...states,...highlights].join(en?', ':'，');
+  const workingCount=(counts.get('running')||0)+(counts.get('coordinating')||0);
+  const running=workingCount===children.length;
+  const detail=running ? '' : states.join(en?', ':'，');
   const suffix=running ? (en?' running':'正在运行中') : '';
   return {label:kinds+suffix,kinds,suffix,
-    detail:[...alerts,detail].filter(Boolean).join(' · '),live:running || counts.has('queued') || counts.has('running')};
+    detail:[...alerts,detail].filter(Boolean).join(' · '),live:running || counts.has('queued') || workingCount>0};
 }
 
 // Each global view tracks the exceptions to full expansion, never a snapshot of

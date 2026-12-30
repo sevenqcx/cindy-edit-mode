@@ -687,7 +687,7 @@
   var body = (x) => typeof x === "string" ? x : x?.text || x?.content || x?.message || x?.question || x?.title || x?.reason || x?.questions?.[0]?.question;
   var line = (x) => sentence(body(x));
   var first = (...items) => items.map(line).find(Boolean) || "";
-  var running = (n) => n.phase === "running" && !n.isCoordinating;
+  var running = (n) => n.phase === "running" && !n.isCoordinating && !n.hasActiveDescendants;
   var failed = (n) => ["error", "needs_fix", "blocked", "interrupted", "stopped"].includes(n.phase);
   function baseline(n, t, q = {}) {
     const action = first(t.action, q.current_action_summary);
@@ -757,13 +757,13 @@
       const recent = entry?.key === key2(n) ? entry.text : "";
       const current = live2(n);
       if (running(n)) return current || recent || base || line(n.role) || "\u7B49\u5F85\u9996\u6761\u8FDB\u5C55";
-      if (n.isCoordinating) return current || base || recent;
+      if (n.isCoordinating || n.hasActiveDescendants) return base || recent;
       return base || current || recent;
     }
     function updates(nodes, ids) {
       const wanted = new Set(ids);
       const visible = nodes.filter((n) => n.sessionId && wanted.has(n.id));
-      const candidates = visible.filter((n) => (running(n) || !n.humanSummary && (n.isCoordinating || failed(n) || n.phase === "waiting" || n.phase === "done" || n.inbox)) && (n.phase !== "queued" || n.isCoordinating) && !live2(n) && !pending.has(n.sessionId));
+      const candidates = visible.filter((n) => (running(n) || !n.humanSummary && (n.isCoordinating || n.hasActiveDescendants || failed(n) || n.phase === "waiting" || n.phase === "done" || n.inbox)) && (n.phase !== "queued" || n.isCoordinating) && !live2(n) && !pending.has(n.sessionId));
       const age = (n) => {
         const entry = cache.get(n.sessionId);
         return entry?.key === key2(n) ? now() - entry.at : Infinity;
@@ -1548,6 +1548,24 @@
         });
       }
       if (display) {
+        const down = /* @__PURE__ */ new Map();
+        for (const [from, to] of edges) {
+          if (!down.has(from)) down.set(from, []);
+          down.get(from).push(to);
+        }
+        const byKey = new Map(visible.map((n) => [n.id, n]));
+        for (const n of visible) {
+          const seen = new Set(down.get(n.id) || []);
+          for (const cid of seen) {
+            const child = byKey.get(cid);
+            if (!child) continue;
+            if (["running", "queued"].includes(child.phase)) {
+              n.hasActiveDescendants = true;
+              break;
+            }
+            for (const sub of down.get(cid) || []) seen.add(sub);
+          }
+        }
         for (const n of visible) if (n.sessionId) {
           const base = baseline(n, index.get(n.sessionId), queues.get(n.sessionId));
           n.humanSummary = base;

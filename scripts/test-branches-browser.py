@@ -87,12 +87,15 @@ with sync_playwright() as pw:
         p.locator('.wf-fit-reset').click()
         fitted()
         for depth,(parent,headline,expected) in enumerate([
-          ('root','2 个协同 · 2 个工单正在运行中',['ticketA','workA','ticketB','workB']),
-          ('ticketA','2 个协同正在运行中',['edit','review']),
-          ('edit','2 个工单正在运行中',['visual','audio']),
-          ('visual','1 个协同 · 1 个工单',['nestedT','nestedW'])],2):
+          ('root','子层 10 · 9 推进中 · 1 排队',['ticketA','workA','ticketB','workB']),
+          ('ticketA','子层 6 · 5 推进中 · 1 排队',['edit','review']),
+          ('edit','子层 4 · 3 推进中 · 1 排队',['visual','audio']),
+          ('visual','子层 2 · 1 推进中 · 1 排队',['nestedT','nestedW'])],2):
             b=toggle(parent)
             assert headline in b.inner_text(),b.inner_text()
+            assert b.locator('.wf-branch-detail').count()==0,b.inner_text()
+            assert '正在检查' not in b.inner_text(),b.inner_text()
+            assert b.evaluate('e=>e.offsetHeight<36')
             assert b.get_attribute('aria-expanded')=='true'
             assert ids(depth)==expected,ids(depth)
             b.press('Enter')
@@ -110,19 +113,21 @@ with sync_playwright() as pw:
         refresh()
         assert ids(1)==['partner','root','newer','fresh']
         assert ids(2)==['ticketA','workA','ticketB','workB']
-        assert '1 路报错' in toggle('root').inner_text()
+        assert '1 失败' in toggle('root').inner_text(),toggle('root').inner_text()
         host.evaluate("()=>{Object.assign(meta.find(t=>t.id==='root'),{action:'',preview:'上轮已交付',live:'正在复核新一轮数据'});meta.find(t=>t.id==='ticketB').phase='completed'}")
         refresh()
-        assert card('root').locator('.wf-card-summary').inner_text()=='正在复核新一轮数据'
-        assert '1 路进行中' in toggle('root').inner_text()
+        # Parent with active descendants keeps its concise preview instead of churning live status.
+        assert card('root').locator('.wf-card-summary').inner_text()=='上轮已交付'
+        assert '8 推进中' in toggle('root').inner_text(),toggle('root').inner_text()
         toggle('root').click()
         assert not ids(5)
-        host.evaluate("()=>{meta.find(t=>t.id==='root').live='刷新后继续核对';meta.push({...meta.find(t=>t.id==='fresh'),id:'extra',parentSessionId:'newer'});window.events=new BroadcastChannel('sidecar.chancery.v1');events.postMessage({type:'invalidate'})}")
+        host.evaluate("()=>{Object.assign(meta.find(t=>t.id==='fresh'),{action:'',live:'刷新后继续核对'});meta.push({...meta.find(t=>t.id==='fresh'),id:'extra',action:'正在检查extra',parentSessionId:'newer'});window.events=new BroadcastChannel('sidecar.chancery.v1');events.postMessage({type:'invalidate'})}")
         card('newer').wait_for()
         card('extra').wait_for(timeout=8500)
+        card('fresh').get_by_text('刷新后继续核对').wait_for(timeout=8500)
         assert not ids(5) and toggle('root').get_attribute('aria-expanded')=='false'
-        host.evaluate("meta.find(t=>t.id==='root').live='轮询后继续核对'")
-        card('root').get_by_text('轮询后继续核对').wait_for(timeout=12500)
+        host.evaluate("meta.find(t=>t.id==='fresh').live='轮询后继续核对'")
+        card('fresh').get_by_text('轮询后继续核对').wait_for(timeout=12500)
         assert not ids(5) and toggle('root').get_attribute('aria-expanded')=='false'
         toggle('root').click()
         assert len(ids(5))==2
@@ -130,7 +135,7 @@ with sync_playwright() as pw:
         toggle('root').click()
         p.set_viewport_size({'width':340,'height':830})
         assert name.evaluate("e=>e.scrollHeight<=e.clientHeight+1 && e.scrollWidth<=e.clientWidth+1")
-        assert toggle('root').evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.offsetHeight>=48")
+        assert toggle('root').evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.offsetHeight>=22 && e.offsetHeight<36")
         p.set_viewport_size({'width':1500,'height':1000})
         p.locator('#flow-lock-btn').click()
         card('newer').locator('.wf-role-name').drag_to(name)

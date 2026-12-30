@@ -178,7 +178,7 @@ def run(browser,width,theme):
     f.locator('[data-flow-action=open-wrapped]').click()
     f.locator('[data-restore-node-id=global-film]').click()
     assert partner.is_visible()
-    assert '合流' in f.locator('[data-toggle-node-id=global-main]').inner_text()
+    assert '子层 2 · 2 推进中' in f.locator('[data-toggle-node-id=global-main]').inner_text()
     toggle('main')
     assert f.locator('.wf-card').count()==5
     toggle('job')
