@@ -57,7 +57,7 @@ export function completionReceipt(raw, sid) {
 const stopped = new Set(['errored','error','failed','stopped','interrupted','terminated','aborted','cancelled','canceled']);
 function unsafe(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return true;
-  return r.remote || r.orcaRemoteLead || r.orcaRemoteWorker || r.deviceId || r.isCanonicalCompanion || r.companion?.role==='canonical' || r.taskKind==='companion' ||
+  return r.device || r.remote || r.orcaRemoteLead || r.orcaRemoteWorker || r.deviceId || r.isCanonicalCompanion || r.companion?.role==='canonical' || r.taskKind==='companion' ||
     r.task_kind==='companion' || r.kind==='companion' || r.isCurrent || r.is_current ||
     r.isCurrentSession || r.archived || r.deleted || r.shared_task || r.running || r.active ||
     r.currentTurnActive || r.current_turn_active || r.toolInFlight || r.tool_in_flight || r.waiting || r.pending_question || r.pendingQuestion ||
@@ -78,6 +78,5 @@ export function safeOrphanRuntime(id, digest, queue) {
 
 export function safeOrphanIdentity(row) {
   return !unsafe(row) && row.status==='active' && !row.remote && !row.deviceId &&
-    !['scheduler','plugin-page','shared'].includes(row.source) &&
-    !(row.source==='bot' && row.companion?.role!=='clone');
+    (row.source==='desktop' || (row.source==='bot' && row.companion?.role==='clone'));
 }

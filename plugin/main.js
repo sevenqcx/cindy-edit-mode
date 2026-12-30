@@ -94,7 +94,8 @@
         }
         for (const [key2, r] of Object.entries(clean(canvas.dismissed))) {
           if (canvas.observed && value.dismissed[key2]?.dismissedAt !== canvas.observed[key2]) continue;
-          next.dismissed[key2] = r;
+          const prior = value.dismissed[key2];
+          next.dismissed[key2] = canvas.observed ? { ...prior, watermark: r.watermark } : r;
           dirty = true;
         }
         for (const key2 of Object.keys(canvas.wake || {})) {
@@ -376,16 +377,17 @@
   var stopped = /* @__PURE__ */ new Set(["errored", "error", "failed", "stopped", "interrupted", "terminated", "aborted", "cancelled", "canceled"]);
   function unsafe(r) {
     if (!r || typeof r !== "object" || Array.isArray(r)) return true;
-    return r.remote || r.orcaRemoteLead || r.orcaRemoteWorker || r.deviceId || r.isCanonicalCompanion || r.companion?.role === "canonical" || r.taskKind === "companion" || r.task_kind === "companion" || r.kind === "companion" || r.isCurrent || r.is_current || r.isCurrentSession || r.archived || r.deleted || r.shared_task || r.running || r.active || r.currentTurnActive || r.current_turn_active || r.toolInFlight || r.tool_in_flight || r.waiting || r.pending_question || r.pendingQuestion || r.pendingApprovals?.length || r.pending_approvals?.length || r.pendingApproval || r.pending_approval || r.pendingInteractions?.length || r.pending_interactions?.length || r.queue_block || r.queue_stall || r.queue_paused || r.queuePaused || r.graceful_stop_state || r.status && !["active", "idle"].includes(r.status) && !stopped.has(r.status) || r.hasChildren || r.children?.length || r.active_children || r.queuedCount || r.queued_count || [r.phase, r.ownPhase, r.own_phase, r.runtimeState, r.runtime_state].some((p) => p && p !== "idle" && !stopped.has(p)) || [r.activity, r.state].some((x) => x && unsafe(x));
+    return r.device || r.remote || r.orcaRemoteLead || r.orcaRemoteWorker || r.deviceId || r.isCanonicalCompanion || r.companion?.role === "canonical" || r.taskKind === "companion" || r.task_kind === "companion" || r.kind === "companion" || r.isCurrent || r.is_current || r.isCurrentSession || r.archived || r.deleted || r.shared_task || r.running || r.active || r.currentTurnActive || r.current_turn_active || r.toolInFlight || r.tool_in_flight || r.waiting || r.pending_question || r.pendingQuestion || r.pendingApprovals?.length || r.pending_approvals?.length || r.pendingApproval || r.pending_approval || r.pendingInteractions?.length || r.pending_interactions?.length || r.queue_block || r.queue_stall || r.queue_paused || r.queuePaused || r.graceful_stop_state || r.status && !["active", "idle"].includes(r.status) && !stopped.has(r.status) || r.hasChildren || r.children?.length || r.active_children || r.queuedCount || r.queued_count || [r.phase, r.ownPhase, r.own_phase, r.runtimeState, r.runtime_state].some((p) => p && p !== "idle" && !stopped.has(p)) || [r.activity, r.state].some((x) => x && unsafe(x));
   }
   function safeOrphanRuntime(id, digest, queue) {
     return digest?.session_id === id && queue?.session_id === id && stopped.has(digest.phase) && digest.pending_question === null && digest.queued_count === 0 && queue.active === false && !!queue.phase && queue.queued_count === 0 && Array.isArray(queue.queue) && !queue.queue.length && !unsafe(digest) && !unsafe(queue);
   }
   function safeOrphanIdentity(row) {
-    return !unsafe(row) && row.status === "active" && !row.remote && !row.deviceId && !["scheduler", "plugin-page", "shared"].includes(row.source) && !(row.source === "bot" && row.companion?.role !== "clone");
+    return !unsafe(row) && row.status === "active" && !row.remote && !row.deviceId && (row.source === "desktop" || row.source === "bot" && row.companion?.role === "clone");
   }
 
   // src/flow/overview.js
+  var incomplete = (data) => ["partial", "cloud_incomplete", "cloud_failed", "truncated"].some((k) => Array.isArray(data?.[k]) ? data[k].length > 0 : !!data?.[k]);
   var local = (id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id);
   var available = (x) => x && !x.archived && !["deleted", "archived"].includes(x.status);
   var key = (n) => "global-" + n;
@@ -451,7 +453,7 @@
     const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
     const must = async (tool, args) => {
       const r = await read(tool, args);
-      if (!r?.ok || !r.data || r.data.ok === false) throw Error("Unavailable");
+      if (!r?.ok || !r.data || r.data.ok === false || incomplete(r.data)) throw Error("Unavailable");
       return r.data;
     };
     async function list(tool, field2, args) {
@@ -461,8 +463,8 @@
         const page = await must(tool, { ...args, ...cursor ? { cursor } : {} });
         if (!Array.isArray(page[field2])) throw Error("Missing index");
         rows.push(...page[field2]);
-        cursor = page.nextCursor;
-        if (cursors.size >= 50 || page.hasMore && !cursor || cursor && cursors.has(cursor) || !cursor && page.totalMatching > rows.length) throw Error("Incomplete index");
+        cursor = page.nextCursor || page.next_cursor;
+        if (cursors.size >= 50 || (page.hasMore || page.has_more) && !cursor || cursor && cursors.has(cursor) || !cursor && page.totalMatching > rows.length) throw Error("Incomplete index");
         cursors.add(cursor);
       } while (cursor);
       return rows;
@@ -765,7 +767,7 @@
       ]);
       const matches = sessions.filter((x) => x.id === target);
       const t = matches[0], task = tasks.find((x) => x.id === target);
-      if (matches.length !== 1 || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length || task && (!safeOrphanIdentity({ ...t, ...task }) || pending(task).length || partnerName(task)) || Math.max(stampMs(t.lastActivityAt), stampMs(task?.lastActivityAt)) !== node.lastActivityAt || children.some(available) || tasks.filter((x) => x.id === target).length > 1) return blocked;
+      if (matches.length !== 1 || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length || task && (!safeOrphanIdentity({ ...t, ...task }) || orphanProtected(task) || pending(task).length || partnerName(task)) || Math.max(stampMs(t.lastActivityAt), stampMs(task?.lastActivityAt)) !== node.lastActivityAt || children.some(available) || tasks.filter((x) => x.id === target).length > 1) return blocked;
       const parents = (x) => [
         x?.parentSessionId,
         x?.parent_session_id,
@@ -798,16 +800,24 @@
           include_rewound: false,
           include_full_history: false
         });
-        return !Array.isArray(h.messages) || dispatchSource(h.messages[0]) === target;
+        const owner = dispatchSource(h.messages?.[0]);
+        return !Array.isArray(h.messages) || !local(owner) || owner === target || owner === x.id;
       });
       if (linked.some(Boolean)) return blocked;
       const parentResult = await read("get_task_digest", { session_id: parent });
       const d = parentResult?.data;
       const gone = parentResult?.ok === false && parentResult.errorCode === "NOT_FOUND";
-      const archived = parentResult?.ok && d?.ok !== false && d?.session_id === parent && !d.active && !d.running && !d.waiting && !d.queued_count && !d.pending_question && !["running", "waiting", "queued"].includes(phase(d.phase)) && d.archived !== false && (!d.status || d.status === "archived") && (d.archived === true || d.status === "archived" || d.archived == null && !d.status && sessions.some((x) => x.id === parent && x.status === "archived"));
+      const archived = parentResult?.ok && d?.ok !== false && d?.session_id === parent && !incomplete(d) && !d.device && !d.active && !d.running && !d.waiting && !d.tool_in_flight && !d.currentTurnActive && !d.queue_block && !d.queue_paused && d.queued_count === 0 && d.pending_question === null && !d.pendingApproval && !d.pendingInteractions?.length && !!phase(d.phase) && !["running", "waiting", "queued"].includes(phase(d.phase)) && d.archived !== false && (!d.status || d.status === "archived") && (d.archived === true || d.status === "archived" || d.archived == null && !d.status && sessions.some((x) => x.id === parent && x.status === "archived"));
       if (!gone && !archived) return blocked;
       const [digest, q] = await Promise.all([must("get_task_digest", args), must("list_session_queue", args)]);
       if (!safeOrphanRuntime(target, digest, q) || parents(digest).some((x) => x !== parent) || !current() || orphanProtected(t) || pending(t).length) return blocked;
+      const [latest, dispatched] = await Promise.all([
+        list("list_sessions", "sessions", sessionQuery),
+        list("list_tasks", "tasks", { view: "all", origin_session_id: target, limit: 100 })
+      ]);
+      const known = new Map(unlinked.map((x) => [x.id, JSON.stringify(x)]));
+      const final = latest.filter((x) => x.id === target);
+      if (final.length !== 1 || JSON.stringify(final[0]) !== JSON.stringify(t) || dispatched.some(available) || !current() || orphanProtected(t) || latest.some((x) => available(x) && (x.id === parent || parents(x).includes(target) || x.id !== target && workerSession(x) && !parents(x).length && known.get(x.id) !== JSON.stringify(x)))) return blocked;
       try {
         const receipt = completionReceipt(await write("complete_sessions", { session_ids: [target] }), target);
         return receipt.mode ? receipt : { code: "HOST_REFUSED" };
@@ -6402,7 +6412,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
     const overviewHandler = createOverview({
       overviewRounds,
       completionConflict,
-      orphanProtected: (t) => deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() || companionsState.denied || !companionsState.verified,
+      orphanProtected(t) {
+        const ids = extractCompanionIdsFromMeta({ companion: t.companion, companionId: t.companionId, botId: t.botId });
+        return deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() || companionsState.denied || !companionsState.verified || t.companion && !ids.length || ids.some((id) => !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+      },
       partnerName(t) {
         if (isOrcaMember(t) || t.companion?.role === "clone") return "";
         if (!isCompanionRoot(t) && !(t.kind === "companion" && !t.parentSessionId)) return "";

@@ -5697,8 +5697,12 @@ export function createFlowEngine(deps = {}) {
   const handleFlowOverview=args=>args?.action==='canvas' ? canvasState(args) : overviewHandler(args);
   const overviewHandler = createOverview({
     overviewRounds, completionConflict,
-    orphanProtected: t => deps.isVisible?.(t.id) || isCompanionRoot(t) ||
-      !hasCompanionsApi() || companionsState.denied || !companionsState.verified,
+    orphanProtected(t) {
+      const ids=extractCompanionIdsFromMeta({companion:t.companion,companionId:t.companionId,botId:t.botId});
+      return deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() ||
+        companionsState.denied || !companionsState.verified || (t.companion && !ids.length) ||
+        ids.some(id=>!companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+    },
     partnerName(t) {
       if (isOrcaMember(t) || t.companion?.role==='clone') return '';
       if (!isCompanionRoot(t) && !(t.kind==='companion' && !t.parentSessionId)) return '';

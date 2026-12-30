@@ -2,6 +2,8 @@ import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
 import { safeOrphanIdentity, safeOrphanRuntime, completionReceipt, isFinishedNode } from './completion.js';
 
+const incomplete = data => ['partial','cloud_incomplete','cloud_failed','truncated'].some(k=>
+  Array.isArray(data?.[k]) ? data[k].length>0 : !!data?.[k]);
 const local = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
 const available = x => x && !x.archived && !['deleted','archived'].includes(x.status);
 const key = n => 'global-' + n;
@@ -72,7 +74,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
   const recent = new Map(), approvals = new Map();
   const must = async (tool,args) => {
     const r = await read(tool,args);
-    if (!r?.ok || !r.data || r.data.ok === false) throw Error('Unavailable');
+    if (!r?.ok || !r.data || r.data.ok === false || incomplete(r.data)) throw Error('Unavailable');
     return r.data;
   };
   async function list(tool, field, args) {
@@ -82,8 +84,8 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
       const page = await must(tool,{ ...args, ...(cursor ? {cursor} : {}) });
       if (!Array.isArray(page[field])) throw Error('Missing index');
       rows.push(...page[field]);
-      cursor = page.nextCursor;
-      if (cursors.size>=50 || (page.hasMore && !cursor) || (cursor && cursors.has(cursor)) ||
+      cursor = page.nextCursor || page.next_cursor;
+      if (cursors.size>=50 || ((page.hasMore || page.has_more) && !cursor) || (cursor && cursors.has(cursor)) ||
           (!cursor && page.totalMatching > rows.length)) throw Error('Incomplete index');
       cursors.add(cursor);
     } while (cursor);
@@ -359,7 +361,7 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     const matches=sessions.filter(x=>x.id===target);
     const t=matches[0], task=tasks.find(x=>x.id===target);
     if (matches.length!==1 || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length ||
-        (task && (!safeOrphanIdentity({...t,...task}) || pending(task).length || partnerName(task))) ||
+        (task && (!safeOrphanIdentity({...t,...task}) || orphanProtected(task) || pending(task).length || partnerName(task))) ||
         Math.max(stampMs(t.lastActivityAt),stampMs(task?.lastActivityAt))!==node.lastActivityAt ||
         children.some(available) || tasks.filter(x=>x.id===target).length>1) return blocked;
     const parents=x=>[x?.parentSessionId,x?.parent_session_id,x?.orcaLeadSessionId,
@@ -386,14 +388,17 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     const linked=await limited(unlinked,async x=>{
       const h=await must('get_chat_history',{session_ids:[x.id],roles:['user'],order:'asc',
         limit:1,include_rewound:false,include_full_history:false});
-      return !Array.isArray(h.messages) || dispatchSource(h.messages[0])===target;
+      const owner=dispatchSource(h.messages?.[0]);
+      return !Array.isArray(h.messages) || !local(owner) || owner===target || owner===x.id;
     });
     if (linked.some(Boolean)) return blocked;
     const parentResult=await read('get_task_digest',{session_id:parent});
     const d=parentResult?.data;
     const gone=parentResult?.ok===false && parentResult.errorCode==='NOT_FOUND';
     const archived=parentResult?.ok && d?.ok!==false && d?.session_id===parent &&
-      !d.active && !d.running && !d.waiting && !d.queued_count && !d.pending_question &&
+      !incomplete(d) && !d.device && !d.active && !d.running && !d.waiting && !d.tool_in_flight &&
+      !d.currentTurnActive && !d.queue_block && !d.queue_paused && d.queued_count===0 &&
+      d.pending_question===null && !d.pendingApproval && !d.pendingInteractions?.length && !!phase(d.phase) &&
       !['running','waiting','queued'].includes(phase(d.phase)) && d.archived!==false &&
       (!d.status || d.status==='archived') &&
       (d.archived===true || d.status==='archived' ||
@@ -402,6 +407,18 @@ export function createOverview({ orphanProtected, completionConflict, partnerNam
     const [digest,q]=await Promise.all([must('get_task_digest',args),must('list_session_queue',args)]);
     if (!safeOrphanRuntime(target,digest,q) || parents(digest).some(x=>x!==parent) ||
         !current() || orphanProtected(t) || pending(t).length) return blocked;
+    // Host events can lag. Repeat lineage discovery immediately before
+    // mutation and reject newly unlinked workers as well as direct children.
+    const [latest,dispatched]=await Promise.all([
+      list('list_sessions','sessions',sessionQuery),
+      list('list_tasks','tasks',{view:'all',origin_session_id:target,limit:100})
+    ]);
+    const known=new Map(unlinked.map(x=>[x.id,JSON.stringify(x)]));
+    const final=latest.filter(x=>x.id===target);
+    if (final.length!==1 || JSON.stringify(final[0])!==JSON.stringify(t) ||
+        dispatched.some(available) || !current() || orphanProtected(t) ||
+        latest.some(x=>available(x) && (x.id===parent || parents(x).includes(target) ||
+          (x.id!==target && workerSession(x) && !parents(x).length && known.get(x.id)!==JSON.stringify(x))))) return blocked;
     try {
       const receipt=completionReceipt(await write('complete_sessions',{session_ids:[target]}),target);
       return receipt.mode ? receipt : {code:'HOST_REFUSED'};

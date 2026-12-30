@@ -50,7 +50,10 @@ export function createCanvasState(readKv,patchKv) {
       if (Array.isArray(canvas.order)) { next.order=orderOf(canvas.order); dirty=true; }
       for (const [key,r] of Object.entries(clean(canvas.dismissed))) {
         if (canvas.observed && value.dismissed[key]?.dismissedAt!==canvas.observed[key]) continue;
-        next.dismissed[key]=r;
+        // Observation is not an explicit dismissal. Never undo a restore
+        // acknowledged while the other window was processing this snapshot.
+        const prior=value.dismissed[key];
+        next.dismissed[key]=canvas.observed ? {...prior,watermark:r.watermark} : r;
         dirty=true;
       }
       for (const key of Object.keys(canvas.wake || {})) {
