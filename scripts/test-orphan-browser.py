@@ -157,6 +157,8 @@ with sync_playwright() as pw:
           return reply({tasks:meta.filter(x=>x.status!=='archived'&&(!args.origin_session_id||x.parentSessionId===args.origin_session_id))});
         }
         if(name==='list_sessions')return reply({sessions:meta.map(({section,ownerBotId,phase,...x})=>x)});
+        if(name==='get_chat_history' && t?.turns)return reply({messages:
+          (args.order==='asc'?t.turns:t.turns.slice().reverse()).slice(0,args.limit)});
         if(name==='get_chat_history' && id==='firstonly')return reply({messages:[{role:'user',id:'first',agentMeta:{origin:{kind:'session',senderSessionId:'deleted'}}}]});
         if(name==='get_chat_history')return reply({messages:id==='nested'?
           [args.order==='asc'?{id:'start',role:'user',agentMeta:{origin:{kind:'session',senderSessionId:'ancestor'}}}:
@@ -319,12 +321,35 @@ with sync_playwright() as pw:
     assert '2 个子工单已全部归档' in side.locator('#toast').inner_text()
     refresh(main)
     for sid in ['goodTree','goodTreeSub','goodTreeLeaf']:assert not card(main,sid).count()
+    host.evaluate('''()=>{
+      const assigned=senderSessionId=>({role:'user',agentMeta:{origin:{kind:'session',senderSessionId}}});
+      for(const id of ['busyArchive','doneArchive','workingTree','realReceipt','badReceipt']){
+        makeTree(id,id==='busyArchive'?'running':'completed');
+        const sub=find(id+'Sub');
+        sub.turns=[assigned(id)];
+        if(id.endsWith('Archive')){delete sub.parentSessionId;sub.status='archived';}
+        if(id==='workingTree')find(id+'Leaf').section='working';
+        if(id.endsWith('Receipt'))sub.turns.push({role:'user',agentMeta:{
+          origin:{kind:'session',senderSessionId:id+'Leaf',dispatchReceipt:{status:id==='realReceipt'?'done':'blocked'}},
+          autoReviewUserText:{kind:'agent-request',request:{sessionId:id+'Sub',plainBody:true}}}});
+      }
+    }''')
+    refresh(main)
+    assert '进行中' in card(main,'workingTreeLeaf').inner_text()
+    for sid in ['busyArchive','workingTree','badReceipt']:hide(main,sid)
+    assert host.evaluate('writes.length')==1
+    hide(main,'doneArchive')
+    assert host.evaluate('writes.at(-1)')==['doneArchiveLeaf','doneArchive']
+    refresh(main)
+    hide(main,'realReceipt')
+    assert host.evaluate('writes.at(-1)')==['realReceiptLeaf','realReceiptSub','realReceipt']
+    print('Chromium PASS archived intermediates, working conflict, genuine and blocked child receipts')
     host.evaluate("()=>{window.partial=true;makeTree('partialTree','completed')}")
     refresh(main)
     card(main,'partialTree').locator('.wf-role-name').click()
     main.locator('.wf-drawer-dismiss-btn').click()
     main.locator('#toast').get_by_text('仅确认处理 1/3 项，请核对左侧收件箱').wait_for()
-    assert host.evaluate("writes.length===2 && find('partialTree').status==='active' && find('partialTreeLeaf').status==='archived'")
+    assert host.evaluate("writes.length===4 && find('partialTree').status==='active' && find('partialTreeLeaf').status==='archived'")
     assert not errors,errors
     print('Chromium PASS visible and folded subtree, pending/running zero writes, partial receipt, no retry')
     browser.close()

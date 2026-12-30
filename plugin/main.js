@@ -463,59 +463,106 @@
   function protectedEntry(t) {
     if (!t || typeof t !== "object") return true;
     if ([t.activity, t.state].some((x) => x && typeof x === "object" && protectedEntry(x))) return true;
-    return excluded(t) || scheduled(t) || t.protected || t.isProtected || t.is_protected || t.pinned || t.pinnedAt || t.isPinned || t.is_pinned || t.pinned_at || t.isCurrent || t.is_current || t.isCurrentSession || t.is_current_session || t.isForeground || t.is_foreground || t.isCanonicalCompanion || t.kind === "companion" || t.taskKind === "companion" || t.task_kind === "companion" || t.companion || t.companionId || t.ownerBotId || t.owner_bot_id || t.orcaRole === "worker" || t.taskKind === "orca_worker" || t.task_kind === "orca_worker" || t.device || t.deviceId || t.remote || t.orcaRemoteLead || t.shared_task || t.shared || t.following || t.hasWorktree || t.worktreePath || t.imInboxBound || t.forkedAtMessageId || t.source && t.source !== "desktop";
+    return ["working", "needs_attention"].includes(t.section) || excluded(t) || scheduled(t) || t.protected || t.isProtected || t.is_protected || t.pinned || t.pinnedAt || t.isPinned || t.is_pinned || t.pinned_at || t.isCurrent || t.is_current || t.isCurrentSession || t.is_current_session || t.isForeground || t.is_foreground || t.isCanonicalCompanion || t.kind === "companion" || t.taskKind === "companion" || t.task_kind === "companion" || t.companion || t.companionId || t.ownerBotId || t.owner_bot_id || t.orcaRole === "worker" || t.taskKind === "orca_worker" || t.task_kind === "orca_worker" || t.device || t.deviceId || t.remote || t.orcaRemoteLead || t.shared_task || t.shared || t.following || t.hasWorktree || t.worktreePath || t.imInboxBound || t.forkedAtMessageId || t.source && t.source !== "desktop";
+  }
+  function receiptFields(msg) {
+    const meta = msg?.agentMeta, origin = meta?.origin;
+    const statuses = [meta?.receipt_status, origin?.receipt_status, msg?.content?.receipt_status];
+    for (const receipt of [meta?.dispatchReceipt, origin?.dispatchReceipt]) {
+      if (receipt != null) statuses.push(receipt.status || "unknown");
+    }
+    return statuses.filter((v) => v != null);
+  }
+  async function openingParent(row, must, sender) {
+    const h = await must("get_chat_history", {
+      session_ids: [row.id],
+      roles: ["user"],
+      order: "asc",
+      limit: 1,
+      include_rewound: false,
+      include_full_history: false
+    });
+    if (!Array.isArray(h.messages)) throw Error("Unverified opening");
+    const first = h.messages[0];
+    if (!first) return "";
+    if (first.role !== "user" || first.sessionId && first.sessionId !== row.id) throw Error("Mismatched history");
+    if (receiptFields(first).length) return "";
+    return sender(first) || first.agentMeta?.autoReviewUserText?.request?.sessionId || "";
   }
   async function cascadeLineage(index, evidence, limited, must, sender) {
     const parents = /* @__PURE__ */ new Map(), children = /* @__PURE__ */ new Map(), direct = /* @__PURE__ */ new Map(), bridges = /* @__PURE__ */ new Map();
-    const link = (id, parent) => {
-      if (!direct.has(id)) direct.set(id, /* @__PURE__ */ new Set());
-      direct.get(id).add(parent);
-      const seen = /* @__PURE__ */ new Set([id]);
-      while (evidence.get(parent)?.status === "archived") {
-        if (seen.has(parent)) throw Error("Cyclic archived parent");
-        seen.add(parent);
-        const row = evidence.get(parent), ids = new Set(parentIds(row));
-        if (!ids.size) break;
-        if (ids.size !== 1) throw Error("Ambiguous archived parent");
-        bridges.set(parent, row);
-        parent = [...ids][0];
-      }
-      if (!children.has(parent)) children.set(parent, /* @__PURE__ */ new Set());
-      children.get(parent).add(id);
-      if (!parents.has(id)) parents.set(id, /* @__PURE__ */ new Set());
-      parents.get(id).add(parent);
+    const add = (map, id, value) => {
+      if (!map.has(id)) map.set(id, /* @__PURE__ */ new Set());
+      map.get(id).add(value);
     };
     await limited([...index.values()], async (t) => {
-      for (const id2 of parentIds(t)) link(t.id, id2);
-      if (t.inferredLead) link(t.id, t.inferredLead);
-      if (t.kind === "companion" || scheduled(t)) return;
-      if (t.kind !== "task" && t.userSendAt) return;
-      const h = await must("get_chat_history", {
-        session_ids: [t.id],
-        roles: ["user"],
-        order: "asc",
-        limit: 1,
-        include_rewound: false,
-        include_full_history: false
-      });
-      if (!Array.isArray(h.messages)) throw Error("Unverified opening");
-      const first = h.messages[0];
-      if (first?.sessionId && first.sessionId !== t.id) throw Error("Mismatched history");
-      const id = sender(first) || first?.agentMeta?.autoReviewUserText?.request?.sessionId;
-      if (id) link(t.id, id);
+      for (const id2 of parentIds(t)) add(direct, t.id, id2);
+      if (t.inferredLead) add(direct, t.id, t.inferredLead);
+      if (t.kind === "companion" || scheduled(t) || t.kind !== "task" && t.userSendAt) return;
+      const id = await openingParent(t, must, sender);
+      if (id) add(direct, t.id, id);
     });
-    return { parents, children, direct, bridges };
+    async function archivedLink(row) {
+      const opening = await openingParent(row, must, sender);
+      const ids = new Set([...parentIds(row), opening].filter(Boolean));
+      if (ids.size > 1 || ids.size && !valid2([...ids][0])) throw Error("Ambiguous archived parent");
+      if (!ids.size && !row.userSendAt && !row.user_send_at) throw Error("Unknown archived origin");
+      return { parent: [...ids][0], opening, metadata: parentIds(row) };
+    }
+    let frontier = new Set([...direct.values()].flatMap((ids) => [...ids]));
+    while (frontier.size) {
+      const batch = [...frontier].filter((id) => !bridges.has(id) && evidence.get(id)?.status === "archived");
+      frontier = /* @__PURE__ */ new Set();
+      await limited(batch, async (id) => {
+        const link = await archivedLink(evidence.get(id));
+        bridges.set(id, link);
+        if (link.parent) frontier.add(link.parent);
+      });
+    }
+    for (const [id, sources] of direct) for (let parent of sources) {
+      const seen = /* @__PURE__ */ new Set([id]);
+      while (bridges.has(parent)) {
+        if (seen.has(parent)) throw Error("Cyclic archived parent");
+        seen.add(parent);
+        parent = bridges.get(parent).parent;
+      }
+      if (parent) {
+        add(children, parent, id);
+        add(parents, id, parent);
+      }
+    }
+    async function recheck(rows) {
+      const latest = new Map(rows.map((r) => [r.id, r]));
+      await limited([...bridges], async ([id, old]) => {
+        const row = latest.get(id);
+        if (row?.status !== "archived" || JSON.stringify(await archivedLink(row)) !== JSON.stringify(old))
+          throw Error("Archived parent changed");
+      });
+    }
+    async function reportsTo(child, parent) {
+      if (!valid2(child) || child === parent) return false;
+      const ids = direct.get(child);
+      if (ids) return ids.size === 1 && ids.has(parent);
+      const row = evidence.get(child);
+      return row?.status === "archived" && (await archivedLink(row)).parent === parent;
+    }
+    return { parents, children, direct, bridges, recheck, reportsTo };
   }
-  function verifyTicket(id, parent, record, history, sender) {
+  async function verifyTicket(id, parent, record, history, sender, reportsTo) {
     if (!valid2(id) || !valid2(parent) || id === parent) return false;
     const first = sender(history[0]);
     if (!parentIds(record).includes(parent) && first !== parent) return false;
     if (history.length && first !== parent) return false;
     for (const msg of history) {
       if (msg?.role !== "user" || msg.sessionId && msg.sessionId !== id) return false;
-      const source = sender(msg);
       const origin = msg.agentMeta?.origin;
-      if (source && source !== parent || origin?.leadSessionId && origin.leadSessionId !== parent || origin?.senderSessionId && origin.senderSessionId !== parent && !msg.agentMeta?.receipt_status && origin.role !== "worker" && origin.orcaRole !== "worker") return false;
+      const statuses = receiptFields(msg);
+      if (statuses.length) {
+        if (statuses.some((s) => !["done", "passed", "succeeded"].includes(s)) || !await reportsTo(origin?.senderSessionId, id)) return false;
+        continue;
+      }
+      const source = sender(msg);
+      if (source && source !== parent || origin?.leadSessionId && origin.leadSessionId !== parent || origin?.senderSessionId && origin.senderSessionId !== parent) return false;
     }
     return true;
   }
@@ -1025,7 +1072,7 @@
             include_rewound: false,
             include_full_history: false
           });
-          if (!verifyTicket(id, verifiedParent.get(id), t, messages, dispatchSource)) return false;
+          if (!await verifyTicket(id, verifiedParent.get(id), t, messages, dispatchSource, lineage.reportsTo)) return false;
         }
         const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
         const descendants = new Set([...index.values()].filter((c) => c.parentSessionId === id || c.inferredLead === id).map((c) => c.id));
@@ -1070,15 +1117,10 @@
         for (let parent of verifiedParent.values()) {
           while (lineage.bridges.has(parent) && !connectedBridges.has(parent)) {
             connectedBridges.add(parent);
-            parent = parentIds(lineage.bridges.get(parent))[0];
+            parent = lineage.bridges.get(parent).parent;
           }
         }
-        for (const id of connectedBridges) {
-          const old = lineage.bridges.get(id);
-          const bridge = finalRows.find((r) => r.id === id);
-          if (bridge?.status !== "archived" || JSON.stringify(parentIds(bridge)) !== JSON.stringify(parentIds(old)))
-            throw Error("Archived parent changed");
-        }
+        if (cascade) await lineage.recheck(finalRows);
         for (const id of checked) {
           const s = finalIndex.get(id);
           if (cascade && (!s || !eligible(id, s) || s.status !== "active" || s.source !== "desktop" || JSON.stringify(parentIds(s)) !== JSON.stringify(parentIds(evidence.get(id))))) throw Error("Protected descendant");

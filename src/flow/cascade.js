@@ -10,7 +10,7 @@ export const parentIds=t=>[t?.parentSessionId,t?.parent_session_id,t?.originSess
 export function protectedEntry(t) {
   if (!t || typeof t!=='object') return true;
   if ([t.activity,t.state].some(x=>x && typeof x==='object' && protectedEntry(x))) return true;
-  return excluded(t) || scheduled(t) || t.protected || t.isProtected || t.is_protected ||
+  return ['working','needs_attention'].includes(t.section) || excluded(t) || scheduled(t) || t.protected || t.isProtected || t.is_protected ||
     t.pinned || t.pinnedAt || t.isPinned || t.is_pinned || t.pinned_at || t.isCurrent || t.is_current || t.isCurrentSession || t.is_current_session || t.isForeground || t.is_foreground ||
     t.isCanonicalCompanion || t.kind==='companion' || t.taskKind==='companion' || t.task_kind==='companion' ||
     t.companion || t.companionId || t.ownerBotId || t.owner_bot_id || t.orcaRole==='worker' ||
@@ -22,56 +22,107 @@ export function protectedEntry(t) {
 // An origin-filtered result or diagram link may be a later handoff to an
 // unrelated chat. Only explicit lineage or a verified opening assignment
 // establishes the parent. Conflicting evidence vetoes the whole operation.
-export async function cascadeLineage(index, evidence, limited, must, sender) {
-  const parents=new Map(),children=new Map(),direct=new Map(),bridges=new Map();
-  const link=(id,parent)=>{
-    if (!direct.has(id)) direct.set(id,new Set());
-    direct.get(id).add(parent);
-    // A previously archived intermediate is not a write target. Follow
-    // explicit metadata through it so a live grandchild still vetoes closure.
-    const seen=new Set([id]);
-    while (evidence.get(parent)?.status==='archived') {
-      if (seen.has(parent)) throw Error('Cyclic archived parent');
-      seen.add(parent);
-      const row=evidence.get(parent), ids=new Set(parentIds(row));
-      if (!ids.size) break;
-      if (ids.size!==1) throw Error('Ambiguous archived parent');
-      bridges.set(parent,row);
-      parent=[...ids][0];
-    }
-    if (!children.has(parent)) children.set(parent,new Set());
-    children.get(parent).add(id);
-    if (!parents.has(id)) parents.set(id,new Set());
-    parents.get(id).add(parent);
-  };
-  await limited([...index.values()],async t=>{
-    for (const id of parentIds(t)) link(t.id,id);
-    if (t.inferredLead) link(t.id,t.inferredLead);
-    if (t.kind==='companion' || scheduled(t)) return;
-    if (t.kind!=='task' && t.userSendAt) return;
-    const h=await must('get_chat_history',{session_ids:[t.id],roles:['user'],order:'asc',limit:1,
-      include_rewound:false,include_full_history:false});
-    if (!Array.isArray(h.messages)) throw Error('Unverified opening');
-    const first=h.messages[0];
-    if (first?.sessionId && first.sessionId!==t.id) throw Error('Mismatched history');
-    const id=sender(first) || first?.agentMeta?.autoReviewUserText?.request?.sessionId;
-    if (id) link(t.id,id);
-  });
-  return {parents,children,direct,bridges};
+function receiptFields(msg) {
+  const meta=msg?.agentMeta, origin=meta?.origin;
+  const statuses=[meta?.receipt_status,origin?.receipt_status,msg?.content?.receipt_status];
+  for (const receipt of [meta?.dispatchReceipt,origin?.dispatchReceipt]) {
+    if (receipt!=null) statuses.push(receipt.status || 'unknown');
+  }
+  return statuses.filter(v=>v!=null);
 }
 
-export function verifyTicket(id,parent,record,history,sender) {
+async function openingParent(row,must,sender) {
+  const h=await must('get_chat_history',{session_ids:[row.id],roles:['user'],order:'asc',limit:1,
+    include_rewound:false,include_full_history:false});
+  if (!Array.isArray(h.messages)) throw Error('Unverified opening');
+  const first=h.messages[0];
+  if (!first) return '';
+  if (first.role!=='user' || (first.sessionId && first.sessionId!==row.id)) throw Error('Mismatched history');
+  // The request.sessionId on a receipt is the recipient, not a dispatch.
+  if (receiptFields(first).length) return '';
+  return sender(first) || first.agentMeta?.autoReviewUserText?.request?.sessionId || '';
+}
+
+export async function cascadeLineage(index, evidence, limited, must, sender) {
+  const parents=new Map(),children=new Map(),direct=new Map(),bridges=new Map();
+  const add=(map,id,value)=>{
+    if (!map.has(id)) map.set(id,new Set());
+    map.get(id).add(value);
+  };
+  await limited([...index.values()],async t=>{
+    for (const id of parentIds(t)) add(direct,t.id,id);
+    if (t.inferredLead) add(direct,t.id,t.inferredLead);
+    if (t.kind==='companion' || scheduled(t) || (t.kind!=='task' && t.userSendAt)) return;
+    const id=await openingParent(t,must,sender);
+    if (id) add(direct,t.id,id);
+  });
+
+  // Read archived records only when an unarchived descendant needs that
+  // path. Never include the archived intermediates in the write list.
+  async function archivedLink(row) {
+    const opening=await openingParent(row,must,sender);
+    const ids=new Set([...parentIds(row),opening].filter(Boolean));
+    if (ids.size>1 || (ids.size && !valid([...ids][0]))) throw Error('Ambiguous archived parent');
+    if (!ids.size && !row.userSendAt && !row.user_send_at) throw Error('Unknown archived origin');
+    return {parent:[...ids][0],opening,metadata:parentIds(row)};
+  }
+  let frontier=new Set([...direct.values()].flatMap(ids=>[...ids]));
+  while (frontier.size) {
+    const batch=[...frontier].filter(id=>!bridges.has(id) && evidence.get(id)?.status==='archived');
+    frontier=new Set();
+    await limited(batch,async id=>{
+      const link=await archivedLink(evidence.get(id));
+      bridges.set(id,link);
+      if (link.parent) frontier.add(link.parent);
+    });
+  }
+  for (const [id,sources] of direct) for (let parent of sources) {
+    const seen=new Set([id]);
+    while (bridges.has(parent)) {
+      if (seen.has(parent)) throw Error('Cyclic archived parent');
+      seen.add(parent);
+      parent=bridges.get(parent).parent;
+    }
+    if (parent) {
+      add(children,parent,id);
+      add(parents,id,parent);
+    }
+  }
+  async function recheck(rows) {
+    const latest=new Map(rows.map(r=>[r.id,r]));
+    await limited([...bridges],async ([id,old])=>{
+      const row=latest.get(id);
+      if (row?.status!=='archived' || JSON.stringify(await archivedLink(row))!==JSON.stringify(old))
+        throw Error('Archived parent changed');
+    });
+  }
+  async function reportsTo(child,parent) {
+    if (!valid(child) || child===parent) return false;
+    const ids=direct.get(child);
+    if (ids) return ids.size===1 && ids.has(parent);
+    const row=evidence.get(child);
+    return row?.status==='archived' && (await archivedLink(row)).parent===parent;
+  }
+  return {parents,children,direct,bridges,recheck,reportsTo};
+}
+
+export async function verifyTicket(id,parent,record,history,sender,reportsTo) {
   if (!valid(id) || !valid(parent) || id===parent) return false;
   const first=sender(history[0]);
   if (!parentIds(record).includes(parent) && first!==parent) return false;
   if (history.length && first!==parent) return false;
   for (const msg of history) {
     if (msg?.role!=='user' || (msg.sessionId && msg.sessionId!==id)) return false;
-    const source=sender(msg);
     const origin=msg.agentMeta?.origin;
+    const statuses=receiptFields(msg);
+    if (statuses.length) {
+      if (statuses.some(s=>!['done','passed','succeeded'].includes(s)) ||
+          !await reportsTo(origin?.senderSessionId,id)) return false;
+      continue;
+    }
+    const source=sender(msg);
     if ((source && source!==parent) || (origin?.leadSessionId && origin.leadSessionId!==parent) ||
-        (origin?.senderSessionId && origin.senderSessionId!==parent && !msg.agentMeta?.receipt_status &&
-         origin.role!=='worker' && origin.orcaRole!=='worker')) return false;
+        (origin?.senderSessionId && origin.senderSessionId!==parent)) return false;
   }
   return true;
 }

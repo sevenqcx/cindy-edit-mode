@@ -24,6 +24,10 @@ function setup() {
     if(tool==='list_history_devices')return ok({devices:[]});
     if(tool==='list_tasks')return ok({tasks:rows.filter(r=>!r.orcaRole && r.status!=='archived' &&
       (!a.origin_session_id||r.parentSessionId===a.origin_session_id))});
+    if(tool==='get_chat_history' && f.messages?.[id]){
+      const rows=f.messages[id];
+      return ok({messages:(a.order==='asc'?rows:rows.slice().reverse()).slice(0,a.limit)});
+    }
     if(tool==='get_chat_history')return ok({messages:f.first?.[id] && a.order==='asc'?
       [{role:'user',id:'origin',agentMeta:{origin:{kind:'session',senderSessionId:f.first[id]}}}]:[]});
     if(tool==='list_session_queue')return ok({session_id:id,active:false,queued_count:0,queue:[],phase:t.phase,...f.queue?.[id]});
@@ -297,3 +301,36 @@ for(const phase of ['running','completed']) {
   assert.deepEqual(f.batches,phase==='running'?[]:[['leaf','main']]);
 }
 console.log('Archived intermediate: live grandchild veto, finished grandchild only, no redundant archive PASS');
+
+const assigned=senderSessionId=>({role:'user',agentMeta:{origin:{kind:'session',senderSessionId}}});
+for (const risk of ['busy','finished','changed','conflict','twoBridges']) {
+  const f=setup(), middle=f.get('closed');
+  middle.status='archived';
+  middle.userSendAt=null;
+  if (risk!=='conflict') delete middle.parentSessionId;
+  f.messages={closed:[assigned(risk==='conflict'?'other':'main')]};
+  if (risk==='changed') f.change=()=>{f.messages.closed=[assigned('other')];};
+  if (risk==='twoBridges') {
+    f.rows.push(f.task('second',{status:'archived',userSendAt:null}));
+    f.messages.second=[assigned('closed')];
+  }
+  f.rows.push(f.task('leaf',{parentSessionId:risk==='twoBridges'?'second':'closed',
+    phase:risk==='busy'?'running':'completed',userSendAt:null}));
+  await f.run('read');
+  await f.dismiss('main');
+  assert.deepEqual(f.batches,['finished','twoBridges'].includes(risk)?[['leaf','main']]:[],risk);
+}
+for (const risk of ['done','failed','blocked','unknown','foreign','working','conflicting','noReceipt']) {
+  const f=setup();
+  f.rows.push(f.task('leaf',{parentSessionId:'closed',section:risk==='working'?'working':null}));
+  const receipt={role:'user',agentMeta:{origin:{kind:'session',senderSessionId:risk==='foreign'?'working':'leaf',
+    dispatchReceipt:{status:['failed','blocked','unknown'].includes(risk)?risk:'done'}},
+    autoReviewUserText:{kind:'agent-request',request:{sessionId:'closed',plainBody:true}}}};
+  if (risk==='conflicting')receipt.agentMeta.receipt_status='failed';
+  if (risk==='noReceipt')delete receipt.agentMeta.origin.dispatchReceipt;
+  f.messages={closed:[assigned('main'),receipt,{role:'user',content:'追加'}]};
+  await f.run('read');
+  await f.dismiss('main');
+  assert.deepEqual(f.batches,risk==='done'?[['leaf','closed','main']]:[],risk);
+}
+console.log('Cascade regression PASS: archived opening links, ownership changes, child receipts, working veto');

@@ -417,7 +417,7 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       if (cascade && id!==target) {
         const messages=await list('get_chat_history','messages',{session_ids:[id],roles:['user'],
           order:'asc',limit:100,include_rewound:false,include_full_history:false});
-        if (!verifyTicket(id,verifiedParent.get(id),t,messages,dispatchSource)) return false;
+        if (!await verifyTicket(id,verifiedParent.get(id),t,messages,dispatchSource,lineage.reportsTo)) return false;
       }
       const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
       // A child outside the verified group must be checked, even when it was hidden on the canvas.
@@ -466,15 +466,10 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       for (let parent of verifiedParent.values()) {
         while (lineage.bridges.has(parent) && !connectedBridges.has(parent)) {
           connectedBridges.add(parent);
-          parent=parentIds(lineage.bridges.get(parent))[0];
+          parent=lineage.bridges.get(parent).parent;
         }
       }
-      for (const id of connectedBridges) {
-        const old=lineage.bridges.get(id);
-        const bridge=finalRows.find(r=>r.id===id);
-        if (bridge?.status!=='archived' || JSON.stringify(parentIds(bridge))!==JSON.stringify(parentIds(old)))
-          throw Error('Archived parent changed');
-      }
+      if (cascade) await lineage.recheck(finalRows);
       for (const id of checked) {
         const s=finalIndex.get(id);
         if (cascade && (!s || !eligible(id,s) || s.status!=='active' || s.source!=='desktop' ||
