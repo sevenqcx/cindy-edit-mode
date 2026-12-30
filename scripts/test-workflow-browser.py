@@ -254,7 +254,7 @@ with sync_playwright() as pw:
               return {structuredContent:{messages:a.order==='asc'?[open]:[reply],hasMore:true}};
             }
             if(a.session_ids[0]==='middle') return {structuredContent:{messages:[{id:'mid',role:'tool_use',content:{name:'send_to_session',input:{target_session_id:'third',title:'核对标题'}}}]}};
-            if(a.session_ids[0]==='manual' && !window.oldReturn) await new Promise(r=>window.oldReturn=r);
+            if(a.session_ids[0]==='manual' && a.order!=='asc' && !window.oldReturn) await new Promise(r=>window.oldReturn=r);
             return {structuredContent:{messages:[]}};
           }
           return {structuredContent:{phase:'running'}};
