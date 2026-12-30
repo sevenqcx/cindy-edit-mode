@@ -654,12 +654,42 @@ cindy.onHostMessage(async (msg) => {
         initialPath: initialPath || null,
         initialTab: initialPath ? 'doc' : (args.tab === 'doc' || args.tab === 'files' ? 'doc' : 'flow'),
       };
+      let fileMeta = null;
+      if (workingDir && initialPath) {
+        try {
+          const st = await callWorker('fs/stat', {
+            workingDir,
+            path: initialPath,
+            ...getAuthPayload(sessionId || '', workingDir),
+          }, 10000);
+          if (st && typeof st.hash === 'string' && typeof st.version === 'string') {
+            fileMeta = {
+              path: st.path || initialPath,
+              version: st.version,
+              hash: st.hash,
+              size: st.size,
+              mtimeMs: st.mtimeMs,
+              readOnly: Boolean(st.readOnly),
+            };
+          }
+        } catch {}
+      }
       const label = payload.initialPath
-        ? `已打开协同编辑台：${payload.initialPath}`
+        ? (fileMeta
+          ? `已打开协同编辑台：${payload.initialPath}（version=${fileMeta.version}，hash=${fileMeta.hash}）`
+          : `已打开协同编辑台：${payload.initialPath}`)
         : '已打开协同编辑台。';
-      await replyOk(callId, { opened: true, initialPath: payload.initialPath, initialTab: payload.initialTab }, label, {
-        _meta: { studioInit: payload },
-      });
+      await replyOk(
+        callId,
+        {
+          opened: true,
+          initialPath: payload.initialPath,
+          initialTab: payload.initialTab,
+          ...(fileMeta ? fileMeta : {}),
+        },
+        label,
+        { _meta: { studioInit: payload } }
+      );
       return;
     }
 
@@ -684,6 +714,15 @@ cindy.onHostMessage(async (msg) => {
         await replyErr(callId, extErr);
         return;
       }
+      const expectedVersion = typeof args.expectedVersion === 'string' ? args.expectedVersion.trim() : '';
+      const expectedHash = typeof args.expectedHash === 'string' ? args.expectedHash.trim() : '';
+      if (!expectedVersion && !expectedHash) {
+        await replyErr(
+          callId,
+          'VERSION_REQUIRED: 缺少目标文件版本校验参数。Provide expectedHash (file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).'
+        );
+        return;
+      }
       const ext = getLowerFileExt(relPath);
       const workerMethod = ext === '.docx'
         ? 'fs/patchDocx'
@@ -696,8 +735,8 @@ cindy.onHostMessage(async (msg) => {
         workingDir: ctx.workdir,
         path: relPath,
         patches,
-        ...(typeof args.expectedVersion === 'string' ? { expectedVersion: args.expectedVersion } : {}),
-        ...(typeof args.expectedHash === 'string' ? { expectedHash: args.expectedHash } : {}),
+        ...(expectedVersion ? { expectedVersion } : {}),
+        ...(expectedHash ? { expectedHash } : {}),
         ...getAuthPayload(ctx.session_id || '', ctx.workdir),
       });
       if (data?.conflict) {
@@ -1110,7 +1149,6 @@ cindy.onHostMessage(async (msg) => {
           truncated: p.truncated,
           readOnly: p.readOnly,
           exclusive: Boolean(p.exclusive),
-          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Saved ${data.path} (${data.bytes} bytes).`);
@@ -1129,7 +1167,6 @@ cindy.onHostMessage(async (msg) => {
           appendParagraphs: p.appendParagraphs || [],
           expectedVersion: p.expectedVersion,
           expectedHash: p.expectedHash,
-          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Saved ${data.path} (${data.bytes} bytes).`);
@@ -1146,7 +1183,6 @@ cindy.onHostMessage(async (msg) => {
           patches: p.patches || [],
           expectedVersion: p.expectedVersion,
           expectedHash: p.expectedHash,
-          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
@@ -1181,7 +1217,6 @@ cindy.onHostMessage(async (msg) => {
           readToken: p.readToken,
           truncated: p.truncated,
           readOnly: p.readOnly,
-          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data?.conflict ? (data.message || 'Conflict detected.') : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
@@ -1196,12 +1231,12 @@ cindy.onHostMessage(async (msg) => {
           workingDir: p.workingDir,
           path: p.path,
           patches: p.patches || [],
+          ...(typeof p.baseContent === 'string' ? { baseContent: p.baseContent } : {}),
           expectedVersion: p.expectedVersion,
           expectedHash: p.expectedHash,
           readToken: p.readToken,
           truncated: p.truncated,
           readOnly: p.readOnly,
-          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : (data.message || 'HTML patch skipped.'));
@@ -1221,7 +1256,6 @@ cindy.onHostMessage(async (msg) => {
           readToken: p.readToken,
           truncated: p.truncated,
           readOnly: p.readOnly,
-          forceOverwrite: Boolean(p.forceOverwrite),
           ...getAuthPayload(sid, p.workingDir),
         });
         await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : (data.message || 'SRT patch skipped.'));

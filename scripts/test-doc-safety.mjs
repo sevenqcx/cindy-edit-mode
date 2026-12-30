@@ -33,6 +33,7 @@ import { createPdfVirtualizer } from '../src/ui/richFormatViews.js';
 const workerPath = fileURLToPath(new URL('../plugin/node/worker.cjs', import.meta.url));
 const mainBundlePath = fileURLToPath(new URL('../plugin/main.js', import.meta.url));
 const appSrcPath = fileURLToPath(new URL('../src/ui/app.js', import.meta.url));
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
 function sha256File(p) {
   return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
@@ -415,26 +416,45 @@ try {
     await createDocxFile(stressDocx, paragraphsXml);
     fs.symlinkSync(stressDocx, symlinkDocx);
 
-    // Fire 8 concurrent writes targeting both real path and symlink path simultaneously!
-    const writePromises = Array.from({ length: 8 }, (_, i) =>
-      worker.rpc('fs/patchDocx', {
+    // Fire 8 concurrent writes targeting both real path and symlink path simultaneously with the SAME baseHash:
+    // per-path lock must serialize them so exactly 1 succeeds and 7 get clean VERSION_CONFLICT (zero corruption/swallowed writes).
+    const initialVer = await worker.rpc('fs/stat', { workingDir: wsDir, path: 'concurrent_stress.docx' });
+    const concurrentResults = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        worker.rpc('fs/patchDocx', {
+          workingDir: wsDir,
+          path: i % 2 === 0 ? 'concurrent_stress.docx' : 'concurrent_link.docx',
+          expectedHash: initialVer.hash,
+          patches: [{ id: `w-${i}`, pIndex: i, oldText: `段落${i}_ORIG`, newText: `段落${i}_DONE` }],
+        })
+      )
+    );
+    const okCount = concurrentResults.filter((r) => r.ok === true).length;
+    const conflictCount = concurrentResults.filter((r) => r.conflict === true && r.code === 'VERSION_CONFLICT').length;
+    assert.equal(okCount, 1, 'Exactly 1 concurrent write sharing the same baseHash may win');
+    assert.equal(conflictCount, 7, 'Remaining 7 concurrent writes must fail cleanly with VERSION_CONFLICT');
+
+    // Now chain versioned writes alternating real path and symlink path; all 8 paragraphs must succeed cleanly.
+    const winnerIdx = concurrentResults.findIndex((r) => r.ok === true);
+    let curHash = concurrentResults[winnerIdx].hash;
+    for (let i = 0; i < 8; i++) {
+      if (i === winnerIdx) continue;
+      const r = await worker.rpc('fs/patchDocx', {
         workingDir: wsDir,
         path: i % 2 === 0 ? 'concurrent_stress.docx' : 'concurrent_link.docx',
-        forceOverwrite: true,
-        patches: [{ id: `w-${i}`, pIndex: i, oldText: `段落${i}_ORIG`, newText: `段落${i}_DONE` }],
-      })
-    );
-    const results = await Promise.all(writePromises);
-    for (const r of results) {
+        expectedHash: curHash,
+        patches: [{ id: `w-seq-${i}`, pIndex: i, oldText: `段落${i}_ORIG`, newText: `段落${i}_DONE` }],
+      });
       assert.equal(r.ok, true);
       assert.equal(r.appliedCount, 1);
+      curHash = r.hash;
     }
 
     const finalDoc = await readDocx(stressDocx);
     for (let i = 0; i < 8; i++) {
-      assert.equal(finalDoc.blocks[i].text, `段落${i}_DONE`, `Concurrent write #${i} must not be swallowed`);
+      assert.equal(finalDoc.blocks[i].text, `段落${i}_DONE`, `Versioned write #${i} must not be swallowed`);
     }
-    console.log('[PASS] 7. P1-5: Per-canonical-path serialized concurrent writes (8/8 preserved across symlink)');
+    console.log('[PASS] 7. P1-5: Per-canonical-path serialized concurrent writes (1 win + 7 conflict, 8/8 chained across symlink)');
   }
 
   // =========================================================================
@@ -1157,10 +1177,12 @@ try {
     assert.equal(resWrongHashDocx.code, 'VERSION_CONFLICT');
     assert.ok(resWrongHashDocx.diskContent.includes('外部新版Word正文'));
 
-    // Verify app.js computes REAL suggested content for Word/HTML/SRT conflict panels (not null or stale state.mdDraft)
+    // Verify app.js computes REAL suggested content for Word/HTML/SRT conflict panels (HTML delegated to Worker visible-text patcher)
     const appSrc = fs.readFileSync(appSrcPath, 'utf8');
     assert.ok(appSrc.includes('buildDocxSuggestedPreview('), 'Word conflict must compute real local/AI suggested preview');
-    assert.ok(appSrc.includes('buildHtmlSuggestedPreview(state.mdDraft, patches)'), 'HTML conflict must compute real AI-suggested HTML preview');
+    assert.ok(!appSrc.includes('buildHtmlSuggestedPreview'), 'Defective raw-string buildHtmlSuggestedPreview must be removed');
+    assert.ok(appSrc.includes('baseContent: baseHtmlSnapshot'), 'HTML patchHtml must send baseContent for Worker visible-text conflict proposal');
+    assert.ok(appSrc.includes('patchRes.proposedContent'), 'HTML conflict must consume Worker-computed proposedContent');
     assert.ok(appSrc.includes('patchSrtCues(state.mdDraft, patches)'), 'SRT conflict must compute real AI-suggested SRT preview');
     console.log('[PASS] 21. QA-5 (P1-4): Versionless overwrite rejected & Word/HTML/SRT real dual conflict content');
   }
@@ -1295,7 +1317,278 @@ try {
     console.log('[PASS] 24. QA-8 (P1-9): Word->MD unsaved draft blocks false stash deduction');
   }
 
-  console.log('\nALL 24 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (24/24)');
+  // =========================================================================
+  // 25. QA-R2-1 (P1): Zero forceOverwrite bypass + confirmed-version conflict overwrite catches external2
+  // =========================================================================
+  {
+    // 25a. Existing TXT/MD with NO version + forceOverwrite: true MUST be rejected with VERSION_REQUIRED
+    const noVerForcePath = path.join(wsDir, 'qa_r2_no_ver_force.md');
+    fs.writeFileSync(noVerForcePath, 'original_md\n', 'utf8');
+    const noVerForceRes = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'qa_r2_no_ver_force.md',
+      content: 'blind_overwrite\n',
+      forceOverwrite: true,
+    });
+    assert.equal(noVerForceRes.ok, false);
+    assert.equal(noVerForceRes.conflict, true);
+    assert.equal(noVerForceRes.code, 'VERSION_REQUIRED');
+    assert.equal(fs.readFileSync(noVerForcePath, 'utf8'), 'original_md\n');
+
+    // 25b. Conflict -> external1 -> user confirms overwrite with external1's diskHash/diskReadToken -> succeeds;
+    //      but if disk changes to external2 before confirmation lands, retrying with external1's hash (even with forceOverwrite: true)
+    //      MUST fail with VERSION_CONFLICT and preserve external2!
+    const raceTxtPath = path.join(wsDir, 'qa_r2_ext2_race.txt');
+    fs.writeFileSync(raceTxtPath, 'base_v0\n', 'utf8');
+    const opened0 = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r2_ext2_race.txt' });
+    fs.writeFileSync(raceTxtPath, 'external1\n', 'utf8');
+
+    const conflict1 = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'qa_r2_ext2_race.txt',
+      content: 'AI_EDIT\n',
+      expectedHash: opened0.hash,
+      readToken: opened0.readToken,
+    });
+    assert.equal(conflict1.ok, false);
+    assert.equal(conflict1.conflict, true);
+    assert.equal(conflict1.code, 'VERSION_CONFLICT');
+    assert.equal(conflict1.diskContent, 'external1\n');
+    assert.ok(conflict1.diskHash && conflict1.diskReadToken, 'Text conflict must return diskHash and diskReadToken');
+
+    // Simulate external2 arriving BEFORE user clicks "Overwrite"
+    fs.writeFileSync(raceTxtPath, 'external2\n', 'utf8');
+    const blockedByExt2 = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'qa_r2_ext2_race.txt',
+      content: 'AI_EDIT\n',
+      expectedHash: conflict1.diskHash,
+      expectedVersion: conflict1.diskVersion,
+      readToken: conflict1.diskReadToken,
+      forceOverwrite: true,
+    });
+    assert.equal(blockedByExt2.ok, false, 'Secondary external2 write MUST NOT be silently overwritten');
+    assert.equal(blockedByExt2.conflict, true);
+    assert.equal(blockedByExt2.code, 'VERSION_CONFLICT');
+    assert.equal(blockedByExt2.diskContent, 'external2\n');
+    assert.equal(fs.readFileSync(raceTxtPath, 'utf8'), 'external2\n');
+
+    // Now user reviews external2 and confirms with external2's diskHash + diskReadToken -> succeeds!
+    const confirmedExt2 = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'qa_r2_ext2_race.txt',
+      content: 'AI_EDIT\n',
+      expectedHash: blockedByExt2.diskHash,
+      expectedVersion: blockedByExt2.diskVersion,
+      readToken: blockedByExt2.diskReadToken,
+    });
+    assert.equal(confirmedExt2.ok, true);
+    assert.equal(fs.readFileSync(raceTxtPath, 'utf8'), 'AI_EDIT\n');
+
+    // 25c. 4.5MB Word saveDocx & patchDocx with forceOverwrite: true MUST STILL abort before rename on mid-pack external write
+    const bigForceDocx = path.join(wsDir, 'qa_r2_4mb_force.docx');
+    const zip4m = new JSZip();
+    zip4m.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+    );
+    zip4m.file(
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    zip4m.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>原始4MB</w:t></w:r></w:p><w:sectPr/></w:body></w:document>`
+    );
+    zip4m.file('word/media/large_blob.bin', crypto.randomBytes(4_500_000));
+    fs.writeFileSync(bigForceDocx, await zip4m.generateAsync({ type: 'nodebuffer', compression: 'STORE' }));
+    const bigHash = sha256File(bigForceDocx);
+
+    const extDocxTmp = path.join(wsDir, 'qa_r2_ext_tmp.docx');
+    await createDocxFile(extDocxTmp, '<w:p><w:r><w:t>外部新稿_EVEN_WITH_FORCE</w:t></w:r></w:p>');
+    const extBuf = fs.readFileSync(extDocxTmp);
+    fs.unlinkSync(extDocxTmp);
+
+    const pForceRace = patchDocxSubstrings(
+      bigForceDocx,
+      [{ id: 'pf1', pIndex: 0, oldText: '原始4MB', newText: '旧修改' }],
+      { expectedHash: bigHash, forceOverwrite: true }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    fs.writeFileSync(bigForceDocx, extBuf);
+    const forceRaceRes = await pForceRace;
+    assert.equal(forceRaceRes.ok, false, 'forceOverwrite: true MUST NOT bypass pre-rename SHA-256 check');
+    assert.equal(forceRaceRes.conflict, true);
+    assert.equal(forceRaceRes.code, 'VERSION_CONFLICT');
+    const survivingDoc = await readDocx(bigForceDocx);
+    assert.equal(survivingDoc.blocks[0].text, '外部新稿_EVEN_WITH_FORCE');
+
+    // 25d. Source hygiene: zero forceOverwrite bypasses remain across worker/main/ui
+    for (const rel of ['src/worker/index.js', 'src/worker/docxHandler.js', 'src/main/studioMain.js', 'src/ui/app.js']) {
+      const code = fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+      assert.ok(!code.includes('forceOverwrite'), `${rel} must not contain any forceOverwrite bypass`);
+    }
+    console.log('[PASS] 25. QA-R2-1 (P1): forceOverwrite bypass eliminated; external2 race & 4MB Word mid-pack protected');
+  }
+
+  // =========================================================================
+  // 26. QA-R2-2 (P1): HTML conflict proposal reuses visible-text patcher & never corrupts attributes
+  // =========================================================================
+  {
+    const htmlAttrPath = path.join(wsDir, 'qa_r2_html_attr.html');
+    const baseHtml = '<p title="target">target</p>';
+    fs.writeFileSync(htmlAttrPath, baseHtml, 'utf8');
+    const openHtml = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r2_html_attr.html' });
+
+    // External edit happens before AI patchHtml lands
+    const extHtml = '<p title="target">external_v1</p>';
+    fs.writeFileSync(htmlAttrPath, extHtml, 'utf8');
+
+    const conflictHtml = await worker.rpc('fs/patchHtml', {
+      workingDir: wsDir,
+      path: 'qa_r2_html_attr.html',
+      baseContent: baseHtml,
+      expectedHash: openHtml.hash,
+      readToken: openHtml.readToken,
+      patches: [{ id: 'h-attr', oldText: 'target', newText: 'EDIT' }],
+    });
+    assert.equal(conflictHtml.ok, false);
+    assert.equal(conflictHtml.conflict, true);
+    assert.equal(conflictHtml.code, 'VERSION_CONFLICT');
+    assert.equal(conflictHtml.diskContent, extHtml);
+    assert.equal(
+      conflictHtml.proposedContent,
+      '<p title="target">EDIT</p>',
+      'HTML conflict proposal MUST edit only visible text and preserve title="target" attribute'
+    );
+    assert.ok(conflictHtml.diskHash && conflictHtml.diskReadToken);
+    assert.equal(fs.readFileSync(htmlAttrPath, 'utf8'), extHtml, 'Conflict must not modify disk');
+
+    // Confirming with diskHash + diskReadToken writes exact proposedContent
+    const applyConfirmed = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'qa_r2_html_attr.html',
+      content: conflictHtml.proposedContent,
+      expectedHash: conflictHtml.diskHash,
+      expectedVersion: conflictHtml.diskVersion,
+      readToken: conflictHtml.diskReadToken,
+    });
+    assert.equal(applyConfirmed.ok, true);
+    assert.equal(fs.readFileSync(htmlAttrPath, 'utf8'), '<p title="target">EDIT</p>');
+    console.log('[PASS] 26. QA-R2-2 (P1): HTML conflict proposal preserves attributes via shared visible-text patcher');
+  }
+
+  // =========================================================================
+  // 27. QA-R2-3 (P2): open_studio({ path }) returns version/hash & patch_document contract aligns with runtime
+  // =========================================================================
+  {
+    const contractFile = path.join(wsDir, 'qa_r2_contract.md');
+    fs.writeFileSync(contractFile, 'Hello contract world\n', 'utf8');
+    const initialSha = sha256File(contractFile);
+
+    // Run real built plugin/main.js in VM sandbox wired to our live Worker!
+    const mainSrc = fs.readFileSync(mainBundlePath, 'utf8');
+    const listeners = [];
+    const replies = [];
+    const mockCindy = {
+      onHostMessage(fn) { listeners.push(fn); },
+      async send(payload) { replies.push(payload); return { ok: true }; },
+      node: {
+        async request({ method, params }) {
+          try {
+            const result = await worker.rpc(method, params);
+            return { ok: true, result };
+          } catch (err) {
+            return { ok: false, message: err instanceof Error ? err.message : String(err) };
+          }
+        },
+      },
+      ui: { updateContribution: async () => ({ ok: true }) },
+      ping: async () => ({ ok: true, nativeUiConsumers: [] }),
+    };
+    vm.runInNewContext(mainSrc, {
+      cindy: mockCindy,
+      console,
+      setTimeout,
+      clearTimeout,
+      Date,
+      TextEncoder,
+      Map,
+      Set,
+      Promise,
+      JSON,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Math,
+      Error,
+    });
+
+    const invokeTool = async (callId, tool, args) => {
+      for (const fn of listeners) {
+        await fn({ type: 'tool-call', callId, tool, args });
+      }
+      return replies.find((r) => r.callId === callId);
+    };
+
+    const sessCtx = { workdir: wsDir, workdir_is_local: true, workdir_is_read_only: false };
+
+    // 27a. open_studio({ path }) returns real version & hash
+    const openResp = await invokeTool('call-open-ver', 'open_studio', {
+      path: 'qa_r2_contract.md',
+      session_context: sessCtx,
+    });
+    assert.equal(openResp?.result?.isError, undefined);
+    const sc = openResp?.result?.structuredContent;
+    assert.equal(sc?.hash, initialSha, 'open_studio({ path }) must return exact file SHA-256 hash');
+    assert.ok(typeof sc?.version === 'string' && sc.version.includes(initialSha), 'open_studio({ path }) must return file version');
+    const openText = openResp?.result?.content?.[0]?.text || '';
+    assert.ok(openText.includes(initialSha), 'open_studio text summary must expose hash for model use');
+
+    // 27b. patch_document WITHOUT expectedHash/expectedVersion returns VERSION_REQUIRED with clear guidance
+    const missingVerResp = await invokeTool('call-patch-nover', 'patch_document', {
+      path: 'qa_r2_contract.md',
+      patches: [{ oldText: 'Hello', newText: 'Hi' }],
+      session_context: sessCtx,
+    });
+    assert.equal(missingVerResp?.result?.isError, true);
+    const missingVerText = missingVerResp?.result?.content?.[0]?.text || '';
+    assert.match(missingVerText, /VERSION_REQUIRED/);
+    assert.match(missingVerText, /open_studio\(\{\s*path\s*\}\)/);
+    assert.equal(fs.readFileSync(contractFile, 'utf8'), 'Hello contract world\n');
+
+    // 27c. patch_document WITH expectedHash returned by open_studio succeeds!
+    const okPatchResp = await invokeTool('call-patch-ok', 'patch_document', {
+      path: 'qa_r2_contract.md',
+      expectedHash: sc.hash,
+      patches: [{ oldText: 'Hello', newText: 'Hi' }],
+      session_context: sessCtx,
+    });
+    assert.notEqual(okPatchResp?.result?.isError, true);
+    assert.equal(fs.readFileSync(contractFile, 'utf8'), 'Hi contract world\n');
+
+    // 27d. Manifest & i18n schema contract consistency (zero new permissions, no top-level anyOf)
+    const ghost = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin/ghost.json'), 'utf8'));
+    const zh = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin/locales/zh-CN.json'), 'utf8'));
+    const en = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin/locales/en.json'), 'utf8'));
+    const patchTool = ghost.tools.find((t) => t.name === 'patch_document');
+    const openTool = ghost.tools.find((t) => t.name === 'open_studio');
+    assert.ok(patchTool && openTool);
+    assert.equal(patchTool.parameters.anyOf, undefined, 'Avoid top-level anyOf in ghost.json schema');
+    assert.match(patchTool.description, /expectedHash|expectedVersion/);
+    assert.match(patchTool.description, /open_studio/);
+    assert.match(openTool.description, /version|hash/);
+    assert.match(zh.tools?.patch_document?.description || '', /expectedHash/);
+    assert.match(en.tools?.patch_document?.description || '', /expectedHash/);
+    assert.ok(zh.tools?.patch_document?.parameters?.['/properties/expectedHash']?.description);
+    assert.ok(en.tools?.patch_document?.parameters?.['/properties/expectedHash']?.description);
+    console.log('[PASS] 27. QA-R2-3 (P2): open_studio returns version/hash & patch_document contract aligns with runtime');
+  }
+
+  console.log('\nALL 27 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (27/27)');
 } finally {
   worker.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

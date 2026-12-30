@@ -713,10 +713,9 @@ async function buildDocxConflictResponse(absPath, { code = 'VERSION_CONFLICT', m
   };
 }
 
-function commitDocxBufferWithPreRenameCheck(absPath, outBuf, expectedBaseHash, { forceOverwrite = false } = {}) {
+function commitDocxBufferWithPreRenameCheck(absPath, outBuf, expectedBaseHash) {
   atomicWriteFile(absPath, outBuf, {
     beforeRenameCheck: () => {
-      if (forceOverwrite) return;
       const liveVer = buildVersionFromDisk(absPath);
       if (liveVer.hash !== expectedBaseHash) {
         throw Object.assign(new Error('Word 文档在打包落盘期间已被外部修改，已取消覆盖以保护外部新稿'), {
@@ -1230,7 +1229,7 @@ export async function undoDocx(absPath, opts = {}) {
   }
 
   try {
-    commitDocxBufferWithPreRenameCheck(absPath, top.buf, curVer.hash, { forceOverwrite: false });
+    commitDocxBufferWithPreRenameCheck(absPath, top.buf, curVer.hash);
   } catch (err) {
     if (err?.code === 'PRE_COMMIT_CONFLICT') {
       docxUndoHistory.delete(key);
@@ -1591,21 +1590,19 @@ export async function patchDocxSubstrings(absPath, patches = [], opts = {}) {
   const diskVer = buildVersionFromDisk(absPath, buf);
   const expectedHash = extractExpectedHash(opts);
   const requireVersion = opts.requireVersion !== false;
-  if (!opts.forceOverwrite) {
-    if (requireVersion && !expectedHash) {
-      return await buildDocxConflictResponse(absPath, {
-        code: 'VERSION_REQUIRED',
-        message: '修改既有 Word 文档必须提供文件版本或哈希（expectedVersion / expectedHash），已阻止静默覆盖',
-        extra: { appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] },
-      });
-    }
-    if (expectedHash && expectedHash !== diskVer.hash) {
-      return await buildDocxConflictResponse(absPath, {
-        code: 'VERSION_CONFLICT',
-        message: 'Word 文档已被外部修改，已阻止静默覆盖',
-        extra: { appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] },
-      });
-    }
+  if (requireVersion && !expectedHash) {
+    return await buildDocxConflictResponse(absPath, {
+      code: 'VERSION_REQUIRED',
+      message: '修改既有 Word 文档必须提供版本校验：请提供 expectedHash（文件当前 SHA-256）或 expectedVersion（由 open_studio({ path }) 返回）。Provide expectedHash (file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).',
+      extra: { appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] },
+    });
+  }
+  if (expectedHash && expectedHash !== diskVer.hash) {
+    return await buildDocxConflictResponse(absPath, {
+      code: 'VERSION_CONFLICT',
+      message: 'Word 文档已被外部修改，已阻止静默覆盖',
+      extra: { appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] },
+    });
   }
 
   const zip = await JSZip.loadAsync(buf);
@@ -1806,7 +1803,7 @@ export async function patchDocxSubstrings(absPath, patches = [], opts = {}) {
 
   const outBuf = await validateAndBuildDocxBuffer(zip, xml);
   try {
-    commitDocxBufferWithPreRenameCheck(absPath, outBuf, diskVer.hash, { forceOverwrite: Boolean(opts.forceOverwrite) });
+    commitDocxBufferWithPreRenameCheck(absPath, outBuf, diskVer.hash);
   } catch (err) {
     if (err?.code === 'PRE_COMMIT_CONFLICT') {
       return await buildDocxConflictResponse(absPath, {
@@ -1836,24 +1833,22 @@ export async function patchDocxSubstrings(absPath, patches = [], opts = {}) {
   };
 }
 
-export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], appendParagraphs = [], expectedVersion = null, expectedHash = null, forceOverwrite = false, requireVersion = true } = {}) {
+export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], appendParagraphs = [], expectedVersion = null, expectedHash = null, requireVersion = true } = {}) {
   const buf = fs.readFileSync(absPath);
   assertDocxZipMagic(buf);
   const diskVer = buildVersionFromDisk(absPath, buf);
   const reqHash = extractExpectedHash({ expectedVersion, expectedHash });
-  if (!forceOverwrite) {
-    if (requireVersion && !reqHash) {
-      return await buildDocxConflictResponse(absPath, {
-        code: 'VERSION_REQUIRED',
-        message: '保存既有 Word 文档必须提供文件版本或哈希（expectedVersion / expectedHash），已阻止静默覆盖',
-      });
-    }
-    if (reqHash && reqHash !== diskVer.hash) {
-      return await buildDocxConflictResponse(absPath, {
-        code: 'VERSION_CONFLICT',
-        message: 'Word 文档已被外部修改，已阻止静默覆盖',
-      });
-    }
+  if (requireVersion && !reqHash) {
+    return await buildDocxConflictResponse(absPath, {
+      code: 'VERSION_REQUIRED',
+      message: '保存既有 Word 文档必须提供版本校验：请提供 expectedHash（文件当前 SHA-256）或 expectedVersion（由 open_studio({ path }) 返回）。Provide expectedHash (file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).',
+    });
+  }
+  if (reqHash && reqHash !== diskVer.hash) {
+    return await buildDocxConflictResponse(absPath, {
+      code: 'VERSION_CONFLICT',
+      message: 'Word 文档已被外部修改，已阻止静默覆盖',
+    });
   }
 
   // Upfront XML 1.0 character check on all user inputs before touching XML
@@ -1926,7 +1921,7 @@ export async function saveDocx(absPath, { paragraphEdits = [], tableEdits = [], 
   // Validate XML 1.0 chars, XML syntax, and zip integrity BEFORE writing or pushing undo snapshot
   const outBuf = await validateAndBuildDocxBuffer(zip, xml);
   try {
-    commitDocxBufferWithPreRenameCheck(absPath, outBuf, diskVer.hash, { forceOverwrite: Boolean(forceOverwrite) });
+    commitDocxBufferWithPreRenameCheck(absPath, outBuf, diskVer.hash);
   } catch (err) {
     if (err?.code === 'PRE_COMMIT_CONFLICT') {
       return await buildDocxConflictResponse(absPath, {

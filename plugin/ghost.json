@@ -46,13 +46,13 @@
   "tools": [
     {
       "name": "open_studio",
-      "description": "打开右侧边栏协同编辑台，可选直接定位并打开当前工作区内的 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）、HTML（.html/.htm）或 PDF（.pdf）文档。",
+      "description": "打开右侧边栏协同编辑台，可选直接定位并打开当前工作区内的 Word（.docx）、Markdown（.md）、TXT（.txt）、SRT（.srt）、HTML（.html/.htm）或 PDF（.pdf）文档；传入 path 时同时返回该文件当前的 version 与 hash（SHA-256），供后续 patch_document 做版本防冲突校验。",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
-            "description": "Optional relative file path inside the workspace to open immediately.",
+            "description": "Optional relative file path inside the workspace to open immediately and return its current version/hash.",
             "maxLength": 1024
           }
         },
@@ -126,7 +126,7 @@
     },
     {
       "name": "patch_document",
-      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT (.txt), SRT (.srt), or HTML (.html/.htm) document without rewriting the whole file. Preserves Word layout, SRT timeline locks, and HTML markup while recording an Undo snapshot.",
+      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT (.txt), SRT (.srt), or HTML (.html/.htm) document without rewriting the whole file. Preserves Word layout, SRT timeline locks, and HTML markup while recording an Undo snapshot. Requires at least one version guard parameter: expectedHash (current file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -137,11 +137,11 @@
           },
           "expectedVersion": {
             "type": "string",
-            "description": "Optional file version token for optimistic concurrency control."
+            "description": "Required unless expectedHash is provided. File version token returned by open_studio({ path }) for optimistic concurrency control."
           },
           "expectedHash": {
             "type": "string",
-            "description": "Optional SHA-256 content hash for optimistic concurrency control."
+            "description": "Required unless expectedVersion is provided. Current file SHA-256 hex digest (returned by open_studio({ path }) or computed locally) for optimistic concurrency control."
           },
           "patches": {
             "type": "array",

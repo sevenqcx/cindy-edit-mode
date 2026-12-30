@@ -4,18 +4,24 @@
   "whenToUse": "Open 协同编辑台 in the right sidebar to monitor live multi-agent workflow stages, tickets, subtasks, and cross-session handoffs, jump straight to generated docs, or read, edit Word, Markdown, TXT, SRT subtitles, HTML reports, review PDFs, and run controlled inline AI edits.",
   "tools": {
     "open_studio": {
-      "description": "Open 协同编辑台 in the right sidebar, optionally switching straight to the Document tab for a workspace Word, Markdown, TXT, SRT, HTML, or PDF file.",
+      "description": "Open 协同编辑台 in the right sidebar, optionally switching straight to the Document tab for a workspace Word, Markdown, TXT, SRT, HTML, or PDF file and returning its current version and SHA-256 hash for patch_document.",
       "parameters": {
         "/properties/path": {
-          "description": "Optional relative file path inside the workspace to open immediately."
+          "description": "Optional relative file path inside the workspace to open immediately and return its current version/hash."
         }
       }
     },
     "patch_document": {
-      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT, SRT (timeline-locked), or HTML (visible text only) document without rewriting the whole file.",
+      "description": "Surgically replace specific text spans in a workspace Word (.docx), Markdown (.md), TXT, SRT (timeline-locked), or HTML (visible text only) document without rewriting the whole file. Requires at least one of expectedHash (file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).",
       "parameters": {
         "/properties/path": {
           "description": "Relative path of the .docx, .md, .txt, .srt, or .html document inside the workspace."
+        },
+        "/properties/expectedVersion": {
+          "description": "Required unless expectedHash is provided: file version token returned by open_studio({ path }) for conflict protection."
+        },
+        "/properties/expectedHash": {
+          "description": "Required unless expectedVersion is provided: current file SHA-256 hex digest (returned by open_studio({ path }) or computed locally)."
         },
         "/properties/patches": {
           "description": "List of exact local substring replacements (oldText / newText and optional paragraph or table index)."

@@ -324,7 +324,7 @@ function assertNotTruncatedWrite(absPath, params = {}, { isWholeFileOverwrite = 
     return;
   }
   if (isWholeFileOverwrite && params?.readToken !== undefined && params?.readToken !== null && params?.readToken !== '') {
-    // Verify supplied token belongs to this file (note: hash drift is handled by version conflict check unless forceOverwrite)
+    // Verify supplied token belongs to this file (hash drift is handled by version conflict check)
     const entry = fullReadTokens.get(String(params.readToken).trim());
     if (!entry || entry.key !== canonicalPath(absPath)) {
       throw Object.assign(
@@ -335,37 +335,54 @@ function assertNotTruncatedWrite(absPath, params = {}, { isWholeFileOverwrite = 
   }
 }
 
+function buildConflictDiskSnapshot(absPath, diskVer) {
+  let diskContent;
+  let diskReadToken = null;
+  try {
+    if (diskVer.size <= MAX_INLINE_TEXT_BYTES && inspectTextFileSafety(absPath).ok) {
+      diskContent = fs.readFileSync(absPath, 'utf8');
+      diskReadToken = issueFullReadToken(absPath, diskVer.hash, diskVer.size);
+    }
+  } catch {}
+  return {
+    ...(diskContent !== undefined ? { diskContent } : {}),
+    ...(diskReadToken ? { diskReadToken } : {}),
+  };
+}
+
+function buildHtmlConflictProposal(baseContent, patches = []) {
+  if (typeof baseContent === 'string' && baseContent.length > 0 && Array.isArray(patches) && patches.length > 0) {
+    try {
+      const preview = patchHtmlVisibleText(baseContent, patches);
+      if (preview?.ok && typeof preview.content === 'string') {
+        return preview.content;
+      }
+    } catch {}
+  }
+  if (!Array.isArray(patches) || patches.length === 0) return typeof baseContent === 'string' ? baseContent : '';
+  return patches
+    .map((p, idx) => `#${idx + 1} 原文：${p?.oldText ?? ''}\n   AI 建议：${p?.newText ?? ''}`)
+    .join('\n\n');
+}
+
 function checkTextVersionConflict(absPath, params = {}, diskVer = null, { requireVersion = true } = {}) {
-  if (params?.forceOverwrite) return null;
   if (!diskVer) return null;
   const expectedHash = extractExpectedHash(params);
   if (!expectedHash) {
     if (!requireVersion) return null;
-    let diskContent;
-    try {
-      if (diskVer.size <= MAX_INLINE_TEXT_BYTES) {
-        diskContent = fs.readFileSync(absPath, 'utf8');
-      }
-    } catch {}
     return {
       ok: false,
       conflict: true,
       code: 'VERSION_REQUIRED',
-      message: '覆盖既有文件必须携带文件版本或哈希（expectedVersion / expectedHash），已阻止静默覆盖',
+      message: '覆盖既有文件必须携带文件版本或哈希（expectedVersion / expectedHash），已阻止静默覆盖。Provide expectedHash (file SHA-256 hex) or expectedVersion (returned by open_studio({ path })).',
       diskVersion: diskVer.version,
       diskHash: diskVer.hash,
       diskMtimeMs: diskVer.mtimeMs,
       diskSize: diskVer.size,
-      ...(diskContent !== undefined ? { diskContent } : {}),
+      ...buildConflictDiskSnapshot(absPath, diskVer),
     };
   }
   if (expectedHash === diskVer.hash) return null;
-  let diskContent;
-  try {
-    if (diskVer.size <= MAX_INLINE_TEXT_BYTES) {
-      diskContent = fs.readFileSync(absPath, 'utf8');
-    }
-  } catch {}
   return {
     ok: false,
     conflict: true,
@@ -375,14 +392,14 @@ function checkTextVersionConflict(absPath, params = {}, diskVer = null, { requir
     diskHash: diskVer.hash,
     diskMtimeMs: diskVer.mtimeMs,
     diskSize: diskVer.size,
-    ...(diskContent !== undefined ? { diskContent } : {}),
+    ...buildConflictDiskSnapshot(absPath, diskVer),
   };
 }
 
-function commitTextWithPreRenameCheck(absPath, content, expectedBaseHash, { forceOverwrite = false, existed = true } = {}) {
+function commitTextWithPreRenameCheck(absPath, content, expectedBaseHash, { existed = true } = {}) {
   atomicWriteFile(absPath, content, {
     beforeRenameCheck: () => {
-      if (forceOverwrite || !existed || !expectedBaseHash) return;
+      if (!existed || !expectedBaseHash) return;
       if (!fs.existsSync(absPath)) {
         throw Object.assign(new Error('目标文件在落盘瞬间已被删除或移动'), { code: 'PRE_COMMIT_CONFLICT' });
       }
@@ -874,7 +891,6 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
 
   try {
     commitTextWithPreRenameCheck(absPath, next, diskVer.hash, {
-      forceOverwrite: Boolean(opts.forceOverwrite),
       existed: true,
     });
   } catch (err) {
@@ -1218,7 +1234,6 @@ async function handleMethod(method, params = {}) {
 
         try {
           commitTextWithPreRenameCheck(absPath, content, prevVer?.hash || null, {
-            forceOverwrite: Boolean(params.forceOverwrite),
             existed,
           });
         } catch (err) {
@@ -1258,7 +1273,6 @@ async function handleMethod(method, params = {}) {
         const res = patchTextSubstrings(absPath, params.patches || [], {
           expectedVersion: params.expectedVersion,
           expectedHash: params.expectedHash,
-          forceOverwrite: Boolean(params.forceOverwrite),
         });
         return { ...res, path: relPath };
       });
@@ -1273,7 +1287,16 @@ async function handleMethod(method, params = {}) {
         assertNotTruncatedWrite(absPath, params, { diskVer });
         const conflict = checkTextVersionConflict(absPath, params, diskVer, { requireVersion: true });
         if (conflict) {
-          return { ...conflict, path: relPath, appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] };
+          const proposedContent = buildHtmlConflictProposal(params.baseContent, params.patches || []);
+          return {
+            ...conflict,
+            proposedContent,
+            path: relPath,
+            appliedCount: 0,
+            appliedIds: [],
+            unmatchedIds: [],
+            failedIds: [],
+          };
         }
         const orig = fs.readFileSync(absPath, 'utf8');
         const res = patchHtmlVisibleText(orig, params.patches || []);
@@ -1282,14 +1305,21 @@ async function handleMethod(method, params = {}) {
         }
         try {
           commitTextWithPreRenameCheck(absPath, res.content, diskVer.hash, {
-            forceOverwrite: Boolean(params.forceOverwrite),
             existed: true,
           });
         } catch (err) {
           if (err?.code === 'PRE_COMMIT_CONFLICT') {
             const liveVer = computeFileVersion(absPath);
             const c = checkTextVersionConflict(absPath, { expectedHash: diskVer.hash }, liveVer);
-            return { ...(c || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }), path: relPath, appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] };
+            return {
+              ...(c || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }),
+              proposedContent: res.content,
+              path: relPath,
+              appliedCount: 0,
+              appliedIds: [],
+              unmatchedIds: [],
+              failedIds: [],
+            };
           }
           throw err;
         }
@@ -1334,7 +1364,6 @@ async function handleMethod(method, params = {}) {
         }
         try {
           commitTextWithPreRenameCheck(absPath, res.content, diskVer.hash, {
-            forceOverwrite: Boolean(params.forceOverwrite),
             existed: true,
           });
         } catch (err) {
@@ -1400,7 +1429,7 @@ async function handleMethod(method, params = {}) {
           };
         }
         try {
-          commitTextWithPreRenameCheck(absPath, top.content, curVer.hash, { forceOverwrite: false, existed: true });
+          commitTextWithPreRenameCheck(absPath, top.content, curVer.hash, { existed: true });
         } catch (err) {
           if (err?.code === 'PRE_COMMIT_CONFLICT') {
             textUndoHistory.delete(key);
@@ -1448,7 +1477,6 @@ async function handleMethod(method, params = {}) {
           appendParagraphs: params.appendParagraphs || [],
           expectedVersion: params.expectedVersion,
           expectedHash: params.expectedHash,
-          forceOverwrite: Boolean(params.forceOverwrite),
         });
         return { ...res, path: relPath };
       });
@@ -1461,7 +1489,6 @@ async function handleMethod(method, params = {}) {
         const res = await patchDocxSubstrings(absPath, params.patches || [], {
           expectedVersion: params.expectedVersion,
           expectedHash: params.expectedHash,
-          forceOverwrite: Boolean(params.forceOverwrite),
         });
         return { ...res, path: relPath };
       });

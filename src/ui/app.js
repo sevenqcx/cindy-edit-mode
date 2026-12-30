@@ -2758,19 +2758,35 @@ function createVersionConflictBanner() {
   btnOverwrite.textContent = c.source === 'ai' ? '覆盖写入 AI 建议稿' : '覆盖写入我的修改';
   btnOverwrite.onclick = async () => {
     if (!state.activeDoc || state.activeDoc.path !== c.docPath) return;
-    if (c.diskVersion) state.activeDoc.version = c.diskVersion;
-    if (c.diskHash) state.activeDoc.hash = c.diskHash;
-    state.pendingConflict = null;
-    if (typeof c.onForceApply === 'function') {
-      await c.onForceApply();
+    const confirmed = {
+      version: c.diskVersion || null,
+      hash: c.diskHash || null,
+      readToken: c.diskReadToken ?? state.activeDoc.readToken ?? null,
+    };
+    if (!confirmed.hash && !confirmed.version) {
+      toast('缺少可确认的外部文件版本信息，请先采用外部新稿刷新后再试', 3600);
+      return;
+    }
+    if (typeof c.onConfirmOverwrite === 'function') {
+      await c.onConfirmOverwrite(confirmed);
     } else if (typeof c.localContent === 'string' && EDITABLE_TEXT_KINDS.has(state.activeDoc.kind)) {
       state.mdDraft = c.localContent;
       state.mdDirty = true;
-      await saveCurrent({ auto: false, forceOverwrite: true });
-      renderActiveDocument();
+      const ok = await saveCurrent({
+        auto: false,
+        expectedVersion: confirmed.version,
+        expectedHash: confirmed.hash,
+        readToken: confirmed.readToken,
+      });
+      if (ok) renderActiveDocument();
     } else {
-      await saveCurrent({ auto: false, forceOverwrite: true });
-      renderActiveDocument();
+      const ok = await saveCurrent({
+        auto: false,
+        expectedVersion: confirmed.version,
+        expectedHash: confirmed.hash,
+        readToken: confirmed.readToken,
+      });
+      if (ok) renderActiveDocument();
     }
   };
 
@@ -3390,43 +3406,6 @@ function buildPatchFallbackDiffPreview(patches = []) {
     .join('\n\n');
 }
 
-function buildHtmlSuggestedPreview(draftHtml, patches = []) {
-  let out = String(draftHtml ?? '');
-  let applied = 0;
-  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  for (const p of patches) {
-    const oldText = String(p?.oldText ?? '');
-    const newText = esc(String(p?.newText ?? ''));
-    if (!oldText) continue;
-    const rawOld = esc(oldText);
-    const hits = findAllSubstrPositions(out, rawOld);
-    if (hits.length === 1) {
-      out = out.slice(0, hits[0]) + newText + out.slice(hits[0] + rawOld.length);
-      applied++;
-    } else if (hits.length > 1) {
-      const wantBefore = String(p?.contextBefore || '').trim().slice(-24);
-      const wantAfter = String(p?.contextAfter || '').trim().slice(0, 24);
-      let pick = -1;
-      for (const pos of hits) {
-        const b = out.slice(Math.max(0, pos - 80), pos);
-        const a = out.slice(pos + rawOld.length, pos + rawOld.length + 80);
-        if ((wantBefore && b.includes(wantBefore)) || (wantAfter && a.includes(wantAfter))) {
-          pick = pos;
-          break;
-        }
-      }
-      if (pick < 0 && Number.isInteger(p?.occurrenceIndex) && p.occurrenceIndex >= 0 && p.occurrenceIndex < hits.length) {
-        pick = hits[p.occurrenceIndex];
-      }
-      if (pick >= 0) {
-        out = out.slice(0, pick) + newText + out.slice(pick + rawOld.length);
-        applied++;
-      }
-    }
-  }
-  return applied > 0 ? out : buildPatchFallbackDiffPreview(patches);
-}
-
 function markStaleStashEntriesForActiveDoc(file) {
   if (!file || !Array.isArray(state.stash) || state.stash.length === 0) return;
   const curHash = file.hash || null;
@@ -3565,17 +3544,18 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     const byId = new Map(validEntries.map((e) => [e.id, e]));
     const savedScroll = docScroll.scrollTop;
 
-    const handleWriteConflict = (res, suggestedLocalContent = null, onForceApply = null) => {
+    const handleWriteConflict = (res, suggestedLocalContent = null, onConfirmOverwrite = null) => {
       state.pendingConflict = {
         docPath: targetPath,
         kind: targetKind,
         source: 'ai',
         diskVersion: res?.diskVersion || null,
         diskHash: res?.diskHash || null,
+        diskReadToken: res?.diskReadToken ?? null,
         diskContent: typeof res?.diskContent === 'string' ? res.diskContent : '',
         localContent: typeof suggestedLocalContent === 'string' ? suggestedLocalContent : '',
         message: 'AI 改稿期间磁盘上的文档已被外部更新，已阻止静默覆盖；请对比外部新稿与 AI 建议稿后决定如何处理。',
-        onForceApply,
+        onConfirmOverwrite,
       };
       renderActiveDocument();
       toast('检测到外部新稿冲突，已阻止覆盖并在顶部保留双方版本供对比', 5200);
@@ -3587,6 +3567,45 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         failedIds: [],
         reasonMap,
       };
+    };
+
+    const verFields = (ver) => ({
+      ...(ver?.version ? { expectedVersion: ver.version } : {}),
+      ...(ver?.hash ? { expectedHash: ver.hash } : {}),
+      ...(ver?.readToken !== null && ver?.readToken !== undefined ? { readToken: ver.readToken } : {}),
+    });
+
+    const makeTextConflictRetry = (proposedText, fallbackSubmit, successMsg, failMsg) => {
+      const retry = async (confirmed) => {
+        const retried = fallbackSubmit
+          ? await fallbackSubmit(confirmed)
+          : await callStudio('studio_write', 'saveText', {
+              workingDir: targetDir,
+              path: targetPath,
+              content: proposedText,
+              ...verFields(confirmed),
+            });
+        if (isStale()) return;
+        if (retried?.conflict) {
+          handleWriteConflict(retried, proposedText, retry);
+          return;
+        }
+        if (retried?.ok) {
+          const finalText = typeof retried.content === 'string' ? retried.content : proposedText;
+          state.pendingConflict = null;
+          state.mdDraft = finalText;
+          state.activeDoc.content = finalText;
+          state.mdDirty = false;
+          applySavedVersionToActiveDoc(retried, targetPath);
+          syncListedDocMeta(targetPath, retried.mtimeMs, retried.bytes);
+          state.canUndoDisk = Boolean(retried.canUndo);
+          renderActiveDocument();
+          toast(successMsg, 3200);
+        } else {
+          toast(retried?.message || failMsg, 3600);
+        }
+      };
+      return retry;
     };
 
     const collectPatchResults = (patchRes) => {
@@ -3667,30 +3686,37 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         state.docxTableEdits.clear();
       }
 
-      const submitDocxPatches = async (forceOverwrite = false) =>
+      const submitDocxPatches = async (ver = { version: curVersion, hash: curHash }) =>
         callStudio('studio_write', 'patchDocx', {
           workingDir: targetDir,
           path: targetPath,
           patches,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(forceOverwrite ? { forceOverwrite: true } : {}),
+          ...(ver?.version ? { expectedVersion: ver.version } : {}),
+          ...(ver?.hash ? { expectedHash: ver.hash } : {}),
         });
 
-      const patchRes = await submitDocxPatches(false);
+      const patchRes = await submitDocxPatches();
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        return handleWriteConflict(patchRes, docxSuggestedPreview, async () => {
-          const forced = await submitDocxPatches(true);
-          if (forced?.ok && forced.appliedCount) {
-            state.canUndoDisk = Boolean(forced.canUndo);
-            await openDocument(targetPath, 'word', savedScroll, null, { isReloadAfterMutation: true });
-            toast(`已覆盖应用 ${forced.appliedCount} 处 Word 修改`, 3200);
-          } else {
-            toast(forced?.message || '应用 Word 修改失败', 3600);
+        const retryDocxWithConfirmed = async (confirmed) => {
+          const retried = await submitDocxPatches(confirmed);
+          if (isStale()) return;
+          if (retried?.conflict) {
+            handleWriteConflict(retried, docxSuggestedPreview, retryDocxWithConfirmed);
+            return;
           }
-        });
+          if (retried?.ok && retried.appliedCount) {
+            state.pendingConflict = null;
+            state.canUndoDisk = Boolean(retried.canUndo);
+            applySavedVersionToActiveDoc(retried, targetPath);
+            await openDocument(targetPath, 'word', savedScroll, null, { isReloadAfterMutation: true });
+            toast(`已覆盖应用 ${retried.appliedCount} 处 Word 修改`, 3200);
+          } else {
+            toast(retried?.message || '应用 Word 修改失败', 3600);
+          }
+        };
+        return handleWriteConflict(patchRes, docxSuggestedPreview, retryDocxWithConfirmed);
       }
 
       const summary = collectPatchResults(patchRes);
@@ -3736,21 +3762,18 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
           ...(Number.isInteger(entry.target?.occurrenceIndex) ? { occurrenceIndex: entry.target.occurrenceIndex } : {}),
         });
       }
-      // Compute REAL AI-suggested HTML content for conflict comparison (never show stale state.mdDraft!)
-      const suggestedHtmlContent = buildHtmlSuggestedPreview(state.mdDraft, patches);
+      const baseHtmlSnapshot = state.mdDraft;
 
       if (state.mdDirty) {
         const preSave = await callStudio('studio_write', 'saveText', {
           workingDir: targetDir,
           path: targetPath,
           content: state.mdDraft,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
+          ...verFields({ version: curVersion, hash: curHash, readToken: curReadToken }),
         });
         if (isStale()) return emptyRes;
         if (preSave?.conflict) {
-          return handleWriteConflict(preSave, suggestedHtmlContent, null);
+          return handleWriteConflict(preSave, buildPatchFallbackDiffPreview(patches), null);
         }
         applySavedVersionToActiveDoc(preSave, targetPath);
         curVersion = state.activeDoc.version;
@@ -3759,34 +3782,26 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         state.mdDirty = false;
       }
 
-      const submitHtmlPatches = async (forceOverwrite = false) =>
+      const submitHtmlPatches = async (ver = { version: curVersion, hash: curHash, readToken: curReadToken }) =>
         callStudio('studio_write', 'patchHtml', {
           workingDir: targetDir,
           path: targetPath,
           patches,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
-          ...(forceOverwrite ? { forceOverwrite: true } : {}),
+          baseContent: baseHtmlSnapshot,
+          ...verFields(ver),
         });
 
-      const patchRes = await submitHtmlPatches(false);
+      const patchRes = await submitHtmlPatches();
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        return handleWriteConflict(patchRes, suggestedHtmlContent, async () => {
-          const forced = await submitHtmlPatches(true);
-          if (forced?.ok && typeof forced.content === 'string') {
-            state.mdDraft = forced.content;
-            state.activeDoc.content = forced.content;
-            applySavedVersionToActiveDoc(forced, targetPath);
-            state.canUndoDisk = Boolean(forced.canUndo);
-            renderActiveDocument();
-            toast(`已覆盖替换 HTML 文案 ${forced.appliedCount} 处`, 3200);
-          } else {
-            toast(forced?.message || '应用 HTML 修改失败', 3600);
-          }
-        });
+        const hasProposedHtml = typeof patchRes.proposedContent === 'string' && patchRes.proposedContent.length > 0;
+        const proposedHtml = hasProposedHtml ? patchRes.proposedContent : buildPatchFallbackDiffPreview(patches);
+        return handleWriteConflict(
+          patchRes,
+          proposedHtml,
+          makeTextConflictRetry(proposedHtml, hasProposedHtml ? null : submitHtmlPatches, '已按确认版本覆盖写入 HTML 建议稿', '应用 HTML 修改失败')
+        );
       }
 
       const summary = collectPatchResults(patchRes);
@@ -3851,9 +3866,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
           workingDir: targetDir,
           path: targetPath,
           content: state.mdDraft,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
+          ...verFields({ version: curVersion, hash: curHash, readToken: curReadToken }),
         });
         if (isStale()) return emptyRes;
         if (preSave?.conflict) {
@@ -3866,34 +3879,24 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         state.mdDirty = false;
       }
 
-      const submitSrtPatches = async (forceOverwrite = false) =>
+      const submitSrtPatches = async (ver = { version: curVersion, hash: curHash, readToken: curReadToken }) =>
         callStudio('studio_write', 'patchSrt', {
           workingDir: targetDir,
           path: targetPath,
           patches,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
-          ...(forceOverwrite ? { forceOverwrite: true } : {}),
+          ...verFields(ver),
         });
 
-      const patchRes = await submitSrtPatches(false);
+      const patchRes = await submitSrtPatches();
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        return handleWriteConflict(patchRes, suggestedSrtContent, async () => {
-          const forced = await submitSrtPatches(true);
-          if (forced?.ok && typeof forced.content === 'string') {
-            state.mdDraft = forced.content;
-            state.activeDoc.content = forced.content;
-            applySavedVersionToActiveDoc(forced, targetPath);
-            state.canUndoDisk = Boolean(forced.canUndo);
-            renderActiveDocument();
-            toast(`已覆盖修改 ${forced.appliedCount} 条字幕`, 3200);
-          } else {
-            toast(forced?.message || '应用字幕修改失败', 3600);
-          }
-        });
+        const hasProposedSrt = Boolean(srtPreviewRes?.ok && typeof srtPreviewRes.content === 'string');
+        return handleWriteConflict(
+          patchRes,
+          suggestedSrtContent,
+          makeTextConflictRetry(suggestedSrtContent, hasProposedSrt ? null : submitSrtPatches, '已按确认版本覆盖写入字幕建议稿', '应用字幕修改失败')
+        );
       }
 
       const summary = collectPatchResults(patchRes);
@@ -3965,14 +3968,16 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       workingDir: targetDir,
       path: targetPath,
       content: nextDraft,
-      ...(baseVersion ? { expectedVersion: baseVersion } : {}),
-      ...(baseHash ? { expectedHash: baseHash } : {}),
-      ...(baseReadToken !== null ? { readToken: baseReadToken } : {}),
+      ...verFields({ version: baseVersion, hash: baseHash, readToken: baseReadToken }),
     });
     if (isStale()) return emptyRes;
 
     if (saveRes?.conflict) {
-      return handleWriteConflict(saveRes, nextDraft, null);
+      return handleWriteConflict(
+        saveRes,
+        nextDraft,
+        makeTextConflictRetry(nextDraft, null, '已按确认版本覆盖写入 AI 建议稿', '覆盖写入失败')
+      );
     }
 
     state.pendingConflict = null;
@@ -5136,7 +5141,6 @@ function syncListedDocMeta(docPath, mtimeMs, size) {
 async function saveCurrent(opts = {}) {
   const auto = Boolean(opts.auto);
   const skipReload = Boolean(opts.skipReload);
-  const forceOverwrite = Boolean(opts.forceOverwrite);
   if (!state.activeDoc) return false;
   if (isActiveDocReadOnly()) {
     if (!auto) toast('当前文档处于只读保护状态，禁止写入覆盖原件', 3400);
@@ -5145,7 +5149,7 @@ async function saveCurrent(opts = {}) {
   syncOpenInlineEditorIntoState();
   if (!isDirty()) return true;
   if (isSavingDoc(state.activeDoc.path)) {
-    pendingAutoSaveOpts = { auto, skipReload, forceOverwrite };
+    pendingAutoSaveOpts = { auto, skipReload };
     return false;
   }
 
@@ -5153,6 +5157,12 @@ async function saveCurrent(opts = {}) {
   const gen = loadGeneration;
   const targetDir = state.workingDir;
   const targetPath = state.activeDoc.path;
+  const writeGuard = {
+    ...getWriteGuardPayload(),
+    ...(opts.expectedVersion ? { expectedVersion: opts.expectedVersion } : {}),
+    ...(opts.expectedHash ? { expectedHash: opts.expectedHash } : {}),
+    ...(opts.readToken !== undefined && opts.readToken !== null ? { readToken: opts.readToken } : {}),
+  };
   const isStale = () =>
     gen !== loadGeneration ||
     state.workingDir !== targetDir ||
@@ -5161,7 +5171,7 @@ async function saveCurrent(opts = {}) {
   const busyReqId = beginBusyRequest('save', { docPath: targetPath });
   try {
     // Conflict guard for automatic saves: check disk hash/version first
-    if (auto && !forceOverwrite && (state.activeDoc.hash || state.activeDoc.mtimeMs)) {
+    if (auto && (state.activeDoc.hash || state.activeDoc.mtimeMs)) {
       try {
         const diskStat = await callStudio('studio_read', 'stat', {
           workingDir: targetDir,
@@ -5190,8 +5200,7 @@ async function saveCurrent(opts = {}) {
         path: targetPath,
         paragraphEdits: pEdits,
         tableEdits: tEdits,
-        ...getWriteGuardPayload(),
-        ...(forceOverwrite ? { forceOverwrite: true } : {}),
+        ...writeGuard,
       });
       if (isStale()) return false;
 
@@ -5273,8 +5282,7 @@ async function saveCurrent(opts = {}) {
         workingDir: targetDir,
         path: targetPath,
         content: contentToSave,
-        ...getWriteGuardPayload(),
-        ...(forceOverwrite ? { forceOverwrite: true } : {}),
+        ...writeGuard,
       });
       if (isStale()) return false;
 
@@ -5285,6 +5293,7 @@ async function saveCurrent(opts = {}) {
           source: 'save',
           diskVersion: res.diskVersion || null,
           diskHash: res.diskHash || null,
+          diskReadToken: res.diskReadToken ?? null,
           diskContent: typeof res.diskContent === 'string' ? res.diskContent : null,
           localContent: contentToSave,
           message: res.message || '检测到外部新稿冲突，已阻止覆盖。请对比双方内容后选择处理方式。',
