@@ -3266,7 +3266,7 @@ export function createFlowViewController({
           state.wrappedDrawerOpen = false;
         }
         render();
-        onToast(archived ? txt.restoredArchived : txt.restoredToast);
+        onToast(archived ? txt.restoredArchived : txt.restoredToast, 1700);
       }
       return;
     }
@@ -3522,7 +3522,7 @@ export function createFlowViewController({
       state.panY = 0;
       state.scale = 1;
       applyWorldTransform();
-      onToast(txt.centeredToast);
+      onToast(txt.centeredToast, 1700);
       return;
     }
 
@@ -3800,7 +3800,7 @@ export function createFlowViewController({
       syncLockButtonUi();
       render();
       const txt = tr();
-      onToast(state.orderLocked ? txt.orderLockedToast : txt.orderUnlockedToast);
+      onToast(state.orderLocked ? txt.orderLockedToast : txt.orderUnlockedToast, 1700);
     });
   }
 

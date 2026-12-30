@@ -9,7 +9,7 @@ sdk = r"""
 window.calls=[];window.links=[];
 export class App {
   constructor(){ window.studio=this }
-  getHostContext(){ return {locale:'zh-CN',theme:'light',cindy:{context:{sessionId:'main',workingDir:'/workspace'}}} }
+  getHostContext(){ return {locale:'zh-CN',theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light',cindy:{context:{sessionId:'main',workingDir:'/workspace'}}} }
   async connect(){}
   async openLink({url}) {
     links.push(url);
@@ -18,6 +18,7 @@ export class App {
   }
   async callServerTool({name,arguments:a}){
     calls.push(name);
+    if(name==='studio_write' && a.op==='saveText' && window.saveError) return {isError:true,content:[{type:'text',text:window.saveError}]};
     if(window.bridge && (name.startsWith('flow_') || a.payload?.foregroundOnly)) return bridge(name,a);
     if(name==='flow_open_session')return window.nav(a);
     if(name==='flow_interaction_detail'){
@@ -76,8 +77,73 @@ def route(r):
     else:
         r.abort()
 
+def toast_paths(browser, width, theme):
+    page = browser.new_page(viewport={'width':width,'height':760}, color_scheme=theme)
+    errors = []
+    page.on('pageerror', lambda err: errors.append(str(err)))
+    page.set_default_timeout(3000)
+    page.route('**/*',route)
+    page.set_content('<style>body{margin:0}iframe{border:0;width:100%;height:100vh}</style><iframe src="https://studio.test/studio.html"></iframe>')
+    f = page.frames[1]
+    f.wait_for_function('!!window.__SIDECAR_STUDIO_TEST__')
+    f.evaluate(demo)
+    def check(text):
+        f.wait_for_function("t=>!document.querySelector('#toast').hidden && document.querySelector('#toast').textContent.includes(t)",arg=text)
+        info = f.evaluate("""()=>{
+          const t=document.querySelector('#toast'), r=t.getBoundingClientRect();
+          const overlap=el=>{
+            const a=el.getBoundingClientRect();
+            // Measure only painted pixels. Scrolling clips offscreen card buttons.
+            let top=a.top,bottom=a.bottom;
+            for(let p=el.parentElement;p;p=p.parentElement){
+              if(getComputedStyle(p).overflowY==='visible')continue;
+              const clip=p.getBoundingClientRect();
+              top=Math.max(top,clip.top);bottom=Math.min(bottom,clip.bottom);
+            }
+            return a.width && bottom>top && a.left<r.right && a.right>r.left && top<r.bottom && bottom>r.top;
+          };
+          return {count:document.querySelectorAll('.toast').length, height:r.height,
+            safe:r.left>=0 && r.right<=innerWidth && r.top>=document.querySelector('.topbar').getBoundingClientRect().bottom,
+            pass:getComputedStyle(t).pointerEvents==='none',
+            hits:[...document.querySelectorAll('.topbar,.flow-stage-container,.stage-container,.flow-dock,.flow-drawer,.right-rail,button')].filter(overlap).map(e=>e.className)};
+        }""")
+        assert info['count']==1 and info['safe'] and info['pass'] and not info['hits'],info
+        return info['height']
+    card=f.locator('[data-node-id="d"]')
+    card.hover()
+    card.locator('.wf-card-dismiss').click()
+    f.locator('[data-flow-action="open-wrapped"]').click()
+    f.locator('[data-restore-node-id="d"]').click()
+    assert f.locator('.flow-wrapped-drawer').is_visible()
+    check('已恢复显示')
+    f.locator('.flow-wrapped-drawer [data-flow-action="close-drawer"]').click()
+    card.hover()
+    card.locator('.wf-card-dismiss').click()
+    check('已收起')
+    f.locator('.flow-dock [data-flow-action="fit-view"]').click()
+    check('已适配居中')
+    f.locator('#flow-lock-btn').click()
+    check('排序')
+    f.wait_for_function("document.querySelector('#toast').hidden",timeout=2100)
+    f.evaluate("__SIDECAR_STUDIO_TEST__.injectDemoDoc('提示测试','首行')")
+    f.locator('#sub-md-source').click()
+    editor=f.locator('.md-source-area')
+    editor.fill('修改后的内容')
+    editor.press('Meta+s')
+    check('MD已保存')
+    f.evaluate("window.saveError='保存失败，请先核对版本。'+'unbroken'.repeat(40)")
+    editor.fill('再次修改')
+    editor.press('Meta+s')
+    height=check('保存失败')
+    assert 36 < height <= 62, height
+    assert not errors,errors
+    print('Toast PASS',width,theme,'restore, hide, center, lock, save, wrapped warning',height)
+    page.close()
+
 with sync_playwright() as pw:
     browser = pw.chromium.launch()
+    for width,theme in [(420,'light'),(520,'dark')]:
+        toast_paths(browser,width,theme)
     page = browser.new_page(viewport={'width': 1440, 'height': 942}, device_scale_factor=1.25)
     errors = []
     page.on('pageerror', lambda err: errors.append(str(err)))

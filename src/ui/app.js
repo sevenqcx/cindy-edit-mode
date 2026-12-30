@@ -860,11 +860,11 @@ function clearToast() {
   }
 }
 
-function toast(msg, ms = 2600) {
+function toast(msg, ms) {
   toastEl.textContent = String(msg || '');
   toastEl.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms);
+  toastTimer = setTimeout(() => { toastEl.hidden = true; }, ms ?? (toastEl.textContent.length > 28 ? 4200 : 2800));
 }
 
 function formatRelativeTime(ms) {
@@ -4524,7 +4524,7 @@ async function insertIntoDraft(text) {
   }
   try {
     await navigator.clipboard.writeText(text);
-    toast('已复制到剪贴板');
+    toast('已复制到剪贴板', 1700);
     return true;
   } catch {
     toast('无法写入输入框，请手动复制');
@@ -4797,7 +4797,7 @@ if (pdfSelCopy) {
     window.getSelection()?.removeAllRanges();
     try {
       await navigator.clipboard.writeText(sel.text);
-      toast('已复制 PDF 选中原文');
+      toast('已复制 PDF 选中原文', 1700);
     } catch {
       toast('复制失败，请按 Cmd/Ctrl + C 手动复制');
     }
@@ -5291,7 +5291,7 @@ async function saveCurrent(opts = {}) {
       state.canUndoDisk = Boolean(res.canUndo);
       markManualEdited(targetPath);
       updateTopActions();
-      toast(auto ? '已自动同步到本地 Word' : 'Word 文档已保存（原排版已保留）', auto ? 1800 : 2600);
+      toast(auto ? '已自动同步到本地 Word' : 'Word 文档已保存（原排版已保留）', 1700);
 
       const editingNow =
         hasActiveInlineParagraphEditor() ||
@@ -5348,7 +5348,7 @@ async function saveCurrent(opts = {}) {
       schedulePersistSessionState(true);
       const kindNames = { markdown: 'MD', text: 'TXT', srt: 'SRT 字幕', html: 'HTML' };
       const kn = kindNames[state.activeDoc.kind] || '文档';
-      toast(auto ? `已自动同步到本地 ${kn}` : `${kn}已保存`, auto ? 1800 : 2600);
+      toast(auto ? `已自动同步到本地 ${kn}` : `${kn}已保存`, 1700);
       return true;
     }
     return false;
@@ -6657,7 +6657,7 @@ async function boot() {
     onForegroundSession: (fg) => {
       handleForegroundSessionSignal(fg);
     },
-    onToast: (msg) => toast(msg, 2400),
+    onToast: toast,
     getLocale: () => state.locale,
   });
 
