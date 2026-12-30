@@ -4006,6 +4006,17 @@ export function createFlowEngine(deps = {}) {
       const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
       const childMeta = effectiveSessionIndexMap.get(scopedChild);
       if (isCompanionRoot(childMeta)) continue;
+      if (prelimWorkerKindByScopedId.get(scopedChild) === 'session' && !childMeta?.parentSessionId && !isOrcaMember(childMeta)) {
+        const cachedOpening = openingBySession.has(scopedChild) ? openingBySession.get(scopedChild) : undefined;
+        const confirmedParent = cachedOpening !== undefined
+          ? detectUpstreamParent(cachedOpening ? [cachedOpening] : [], null, childMeta, false, parseScopedSessionId(scopedChild), effectiveSessionIndexMap)
+          : undefined;
+        // Cross-session handoff to an existing human-initiated main chat must not
+        // demote it into a child ticket under the sender in childToParentMap.
+        if (confirmedParent === null || (confirmedParent === undefined && Boolean(childMeta?.userSendAt || childMeta?.user_send_at))) {
+          continue;
+        }
+      }
       childToParentMap.set(scopedChild, scope.scopedId);
       if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
     }
@@ -5294,6 +5305,7 @@ export function createFlowEngine(deps = {}) {
           );
           const isCanonicalCompanion = isCompanionRoot(s);
           const isOrcaLead = s.orcaRole === 'lead';
+          const isWorker = isOrcaMember(s);
           const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
 
           const rootCandidateObj = {
@@ -5312,8 +5324,8 @@ export function createFlowEngine(deps = {}) {
 
           // Probe upstream origin for ALL Orca members, ALL non-companion orcaRole==='lead' sessions (even when userSendAt
           // is non-empty after user chime-in!), and ALL unparented non-userSend secondary tickets.
-          // Any unparented orcaRole==='lead' with no upstream origin promotes cleanly back to rootCandidates!
-          if (isOrcaMember(s) || (!isCanonicalCompanion && (isKnownChild || isOrcaLead || !hasUserSend))) {
+          // Any unparented orcaRole==='lead' or user-initiated chat with no upstream origin promotes cleanly back to rootCandidates!
+          if (isWorker || (!isCanonicalCompanion && (isKnownChild || isOrcaLead || !hasUserSend))) {
             secondaryCandidates.push({
               id: s.id,
               scopedId,
@@ -5321,7 +5333,12 @@ export function createFlowEngine(deps = {}) {
               deviceIdForScope: parsed.deviceId || devIdForScope,
               isLocal,
               explicitParent,
-              rootFallback: isOrcaLead && !isKnownChild ? rootCandidateObj : null,
+              isWorker,
+              hasUserSend,
+              confirmedIndependent: false,
+              rootFallback: (!explicitParent && !isWorker && ((isOrcaLead && !isKnownChild) || hasUserSend))
+                ? rootCandidateObj
+                : null,
             });
             continue;
           }
@@ -5334,11 +5351,31 @@ export function createFlowEngine(deps = {}) {
     // Reverse-resolve active tickets & potential nested Orca Leads with bounded concurrency. Failed probes can retry.
     const toProbe = [];
     for (const sec of secondaryCandidates) {
+      const verifyUnparentedHuman = !sec.explicitParent && !sec.isWorker && sec.hasUserSend;
+      if (verifyUnparentedHuman && openingBySession.has(sec.scopedId)) {
+        const first = openingBySession.get(sec.scopedId);
+        if (first) {
+          const verifiedParent = detectUpstreamParent(
+            [first], null, probeIndex.get(sec.scopedId), false,
+            parseScopedSessionId(sec.scopedId), probeIndex
+          );
+          if (!verifiedParent) {
+            childToParentMap.delete(sec.scopedId);
+            if (sec.isLocal) workerToLeads.delete(sec.rawId);
+            probedNoParentSet.set(sec.scopedId, true);
+            sec.confirmedIndependent = true;
+            continue;
+          }
+        }
+      }
       const hasCached = Boolean(
         sec.explicitParent
-        || childToParentMap.has(sec.scopedId)
-        || probedNoParentSet.has(sec.scopedId)
-        || (sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0)
+        || (!verifyUnparentedHuman && (
+          childToParentMap.has(sec.scopedId)
+          || probedNoParentSet.has(sec.scopedId)
+          || (sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0)
+        ))
+        || (verifyUnparentedHuman && openingBySession.has(sec.scopedId))
       );
       if (!hasCached) {
         toProbe.push(sec);
@@ -5346,6 +5383,24 @@ export function createFlowEngine(deps = {}) {
     }
 
     await mapLimited(toProbe, sec => probeChildParent(sec.scopedId, probeIndex));
+
+    // Re-check human-initiated roots whose opening message was just fetched so stale handoff links cannot demote them
+    for (const sec of secondaryCandidates) {
+      if (sec.confirmedIndependent || sec.explicitParent || sec.isWorker || !sec.hasUserSend) continue;
+      if (!openingBySession.has(sec.scopedId)) continue;
+      const first = openingBySession.get(sec.scopedId);
+      if (!first) continue;
+      const verifiedParent = detectUpstreamParent(
+        [first], null, probeIndex.get(sec.scopedId), false,
+        parseScopedSessionId(sec.scopedId), probeIndex
+      );
+      if (!verifiedParent) {
+        childToParentMap.delete(sec.scopedId);
+        if (sec.isLocal) workerToLeads.delete(sec.rawId);
+        probedNoParentSet.set(sec.scopedId, true);
+        sec.confirmedIndependent = true;
+      }
+    }
 
     // Aggregate active secondary child count per Tier-1 parent root
     const activeChildrenByParent = new Map();
@@ -5364,6 +5419,10 @@ export function createFlowEngine(deps = {}) {
     };
 
     for (const sec of secondaryCandidates) {
+      if (sec.confirmedIndependent) {
+        if (sec.rootFallback) rootCandidates.push(sec.rootFallback);
+        continue;
+      }
       let parentId = sec.explicitParent
         || childToParentMap.get(sec.scopedId)
         || '';

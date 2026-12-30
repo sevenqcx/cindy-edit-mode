@@ -1009,3 +1009,36 @@ for (const risk of ['running', 'queued', 'waiting', 'pinned', 'grandchildRunning
   else assert.equal(res.reason, 'ACTIVE_CHILDREN', risk);
 }
 console.log('v3.18.1 live Orca lead & 3-level worker report PASS: Scenario A (3 modes), Scenario B (+3 bad-report guards), Scenario C (7 safety guards)');
+
+// v3.18.2: Independent human root chat without userSendAt (detected via humanOpening) receiving a single
+// cross-session handoff stays standalone in projectBranches & menuRoots with kind='session'.
+{
+  const f = setup();
+  f.rows.splice(
+    0,
+    f.rows.length,
+    f.task('senderMain', { title: '主对话甲', phase: 'idle', section: null, userSendAt: 100 }),
+    f.task('humanMainB', { title: '主对话乙', phase: 'running', section: 'working', userSendAt: null }),
+    f.task('subC', { title: '子工单丙', parentSessionId: 'humanMainB', phase: 'running', section: 'working', userSendAt: null }),
+  );
+  f.messages = {
+    humanMainB: [
+      { id: 'b-open', role: 'user', content: '人类首条消息' },
+      { id: 'b-latest', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: 'senderMain' } }, content: '单向转交消息' },
+    ],
+    subC: [
+      { id: 'c-open', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: 'humanMainB' } }, content: '派生子工单' },
+    ],
+  };
+  const v = await f.run('read');
+  const nodeB = v.nodes.find(n => n.sessionId === 'humanMainB');
+  const nodeA = v.nodes.find(n => n.sessionId === 'senderMain');
+  assert.ok(nodeB, 'humanMainB must remain visible');
+  assert.equal(nodeB.kind, 'session', 'humanMainB must stay kind=session');
+  assert.ok(!nodeA, 'senderMain must NOT be promoted onto canvas solely by one-way handoff to humanMainB');
+  assert.ok(!v.links.some(([a, b]) => a === 'global-senderMain' && b === 'global-humanMainB'), 'No pseudo-parent edge senderMain -> humanMainB');
+  assert.ok(v.links.some(([a, b]) => a === 'global-humanMainB' && b === 'global-subC'), 'humanMainB -> subC preserved');
+  const roots = await f.menu();
+  assert.deepEqual(roots.map(r => r.id), ['humanMainB'], 'menuRoots must expose humanMainB as a Tier-1 root');
+}
+console.log('v3.18.2 humanOpening single handoff isolation PASS: menuRoots & projectBranches keep Tier-1 main chat');

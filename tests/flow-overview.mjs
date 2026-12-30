@@ -422,3 +422,82 @@ console.log('Completion conflicts PASS: root, child, grandchild and shared queue
   assert.deepEqual(writes, [['fresh']]);
 }
 console.log('v3.17.5 merge & drawer-retained stamp alignment PASS');
+
+// v3.18.2: One-way cross-session handoff from a partner or main chat to an existing independent human main chat
+// must NOT demote the human main chat into a Tier-2 ticket or hide it from menuRoots / handleFlowSessions.
+{
+  const partnerA = 'partner-alpha';
+  const mainB = 'human-main-beta';
+  const childC = 'dispatched-child-gamma';
+  const realTicketD = 'dispatched-ticket-delta';
+  const nowIso = '2026-12-30T11:00:00Z';
+  const rows = [
+    { kind: 'companion', id: partnerA, title: '伙伴甲', phase: 'idle', status: 'active', lastActivityAt: nowIso, source: 'bot', companion: { id: 'co-alpha', role: 'canonical', name: '伙伴甲' }, userSendAt: nowIso, queuedCount: 0 },
+    { kind: 'task', id: mainB, title: '独立主对话乙', phase: 'running', status: 'active', lastActivityAt: nowIso, source: 'desktop', userSendAt: nowIso, queuedCount: 0 },
+    { kind: 'task', id: childC, title: '子工单丙', parentSessionId: mainB, phase: 'running', status: 'active', lastActivityAt: nowIso, source: 'desktop', queuedCount: 0 },
+    { kind: 'task', id: realTicketD, title: '真实派单丁', phase: 'running', status: 'active', lastActivityAt: nowIso, source: 'desktop', queuedCount: 0 },
+  ];
+  const engine = createFlowEngine({
+    fetch: async () => Response.json({}),
+    cindy: {
+      companions: { list: async () => ({ companions: [{ id: 'co-alpha', name: '伙伴甲', interactions: [] }] }) },
+      host: {
+        async call(_, name, args) {
+          const id = args.session_id || args.session_ids?.[0];
+          const res = structuredContent => ({ structuredContent });
+          if (name === 'list_history_devices') return res({ devices: [] });
+          if (name === 'list_tasks') return res({ tasks: args.origin_session_id ? rows.filter(r => r.parentSessionId === args.origin_session_id) : rows.filter(r => r.kind === 'task') });
+          if (name === 'list_sessions') return res({ sessions: rows.map(({ phase, ...r }) => r) });
+          if (name === 'list_session_queue') return res({ session_id: id, active: rows.find(r => r.id === id)?.phase === 'running', queued_count: 0, phase: rows.find(r => r.id === id)?.phase || 'idle', queue: [] });
+          if (name === 'get_chat_history') {
+            if (id === mainB) {
+              if (args.order === 'asc') {
+                return res({ messages: [{ id: 'b-open', role: 'user', content: '人类发起的独立对话' }], hasMore: false });
+              }
+              return res({ messages: [{ id: 'b-handoff', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: partnerA } }, content: '来自伙伴甲的一条转交消息' }], hasMore: false });
+            }
+            if (id === realTicketD) {
+              const dispatchMsg = { id: 'd-open', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: partnerA } }, content: '伙伴甲真实派单' };
+              return res({ messages: [dispatchMsg], hasMore: false });
+            }
+            if (id === childC) {
+              return res({ messages: [{ id: 'c-open', role: 'user', agentMeta: { origin: { kind: 'session', senderSessionId: mainB } }, content: '主对话乙派生子工单' }], hasMore: false });
+            }
+            if (id === partnerA) {
+              return res({
+                messages: [
+                  { id: 'a-tr1', role: 'tool_result', toolUseId: 'tu-handoff', createdAt: nowIso, content: JSON.stringify({ target_session_id: mainB, target_title: '独立主对话乙', wake_kind: 'woken' }) },
+                  { id: 'a-tu1', role: 'tool_use', toolUseId: 'tu-handoff', createdAt: nowIso, content: { name: 'send_to_session', input: { target_session_id: mainB, message: '转交一条消息' } } },
+                ],
+                hasMore: false,
+              });
+            }
+            return res({ messages: [], hasMore: false });
+          }
+          if (name === 'get_task_digest') return res({ session_id: id, title: rows.find(r => r.id === id)?.title || id, phase: rows.find(r => r.id === id)?.phase || 'idle', queued_count: 0 });
+          throw Error(name);
+        },
+      },
+    },
+  });
+  // First read partner A snapshot so any polluted childToParentMap bug would trigger
+  await engine.handleFlowSnapshot({ sessionId: partnerA, forceRefresh: true, locale: 'zh-CN' });
+  const canvas = (await engine.handleFlowOverview({ action: 'read', force: true })).payload;
+  const nodeB = canvas.nodes.find(n => n.sessionId === mainB);
+  const nodeA = canvas.nodes.find(n => n.sessionId === partnerA);
+  const nodeC = canvas.nodes.find(n => n.sessionId === childC);
+  const nodeD = canvas.nodes.find(n => n.sessionId === realTicketD);
+  assert.ok(nodeB, 'Independent human main chat B must remain visible');
+  assert.equal(nodeB.kind, 'session', 'Independent human main chat B must keep kind=session (主对话)');
+  assert.ok(!canvas.links.some(([from, to]) => from === 'global-' + partnerA && to === 'global-' + mainB), 'Must NOT create pseudo-parent edge A -> B');
+  assert.ok(canvas.links.some(([from, to]) => from === 'global-' + mainB && to === 'global-' + childC), 'Real child edge B -> C must remain intact');
+  assert.ok(nodeC && nodeD, 'Child C and real dispatched ticket D must stay visible');
+  assert.ok(canvas.links.some(([from, to]) => from === 'global-' + partnerA && to === 'global-' + realTicketD), 'Real dispatched ticket D must stay linked under partner A');
+  assert.equal(nodeA?.isCoordinating, true, 'Partner A coordinates its genuinely dispatched ticket D');
+
+  // Verify top-level menuRoots / handleFlowSessions keeps B at root and highlights B directly
+  const sessRes = (await engine.handleFlowSessions({ sessionId: mainB })).payload;
+  assert.ok(sessRes.sessions.some(s => s.id === mainB), 'handleFlowSessions top-level list must include independent human main chat B');
+  assert.equal(sessRes.activeRootSessionId, mainB, 'activeRootSessionId must stay on B, never hijacked to A');
+}
+console.log('v3.18.2 human main chat handoff isolation PASS: keeps Tier-1 session, no A->B edge, B->C & real ticket A->D intact, visible in handleFlowSessions');

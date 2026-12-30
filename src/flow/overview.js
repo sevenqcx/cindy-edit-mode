@@ -235,6 +235,11 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
         if (index.has(src) && src !== t.id && n.phase !== 'queued') {
           rows.unshift({source:src,title:index.get(src).title,rank:0});
         }
+        const detailSources = new Set(rows.map(x=>x.source).filter(Boolean));
+        if (display && detailSources.size === 1 && !partnerName(t) && !workerSession(t) &&
+            !t.parentSessionId && !t.inferredLead && !ownerId(t) && t.displayParent === undefined) {
+          t.displayParent = await firstDispatch(t.id);
+        }
         return {target:t.id,rows,anchor:latest?.id || latest?.clientId};
       } catch { partial = true; return null; }
     });
@@ -247,7 +252,16 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       const targetNode = nodes.get(target);
       const targetLiveOrWaiting = ['running','queued','waiting'].includes(targetNode.phase);
       const sources = new Set(rows.map(x=>x.source).filter(Boolean));
+      const isIndependentHumanRoot = display
+        && sources.size < 2
+        && targetNode.kind !== 'partner'
+        && !workerSession(targetRow)
+        && !targetRow.parentSessionId
+        && !targetRow.inferredLead
+        && !ownerId(targetRow)
+        && !targetRow.displayParent;
       for (const s of sources) {
+        if (isIndependentHumanRoot) continue;
         const parent=nodes.get(s);
         const queuedLink=!!rows.find(r=>r.source===s)?.rank;
         // Static stopped/errored historical workers under a stale-archived sub-lead

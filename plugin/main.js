@@ -1499,6 +1499,10 @@
           if (index.has(src) && src !== t.id && n.phase !== "queued") {
             rows.unshift({ source: src, title: index.get(src).title, rank: 0 });
           }
+          const detailSources = new Set(rows.map((x) => x.source).filter(Boolean));
+          if (display && detailSources.size === 1 && !partnerName(t) && !workerSession(t) && !t.parentSessionId && !t.inferredLead && !ownerId(t) && t.displayParent === void 0) {
+            t.displayParent = await firstDispatch(t.id);
+          }
           return { target: t.id, rows, anchor: latest?.id || latest?.clientId };
         } catch {
           partial = true;
@@ -1513,7 +1517,9 @@
         const targetNode = nodes.get(target);
         const targetLiveOrWaiting = ["running", "queued", "waiting"].includes(targetNode.phase);
         const sources = new Set(rows.map((x) => x.source).filter(Boolean));
+        const isIndependentHumanRoot = display && sources.size < 2 && targetNode.kind !== "partner" && !workerSession(targetRow) && !targetRow.parentSessionId && !targetRow.inferredLead && !ownerId(targetRow) && !targetRow.displayParent;
         for (const s of sources) {
+          if (isIndependentHumanRoot) continue;
           const parent = nodes.get(s);
           const queuedLink = !!rows.find((r) => r.source === s)?.rank;
           if (workerSession(targetRow) && isStaleArchivedRow(index.get(s)) && !targetLiveOrWaiting && !queuedLink) continue;
@@ -5919,6 +5925,13 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
         const childMeta = effectiveSessionIndexMap.get(scopedChild);
         if (isCompanionRoot(childMeta)) continue;
+        if (prelimWorkerKindByScopedId.get(scopedChild) === "session" && !childMeta?.parentSessionId && !isOrcaMember(childMeta)) {
+          const cachedOpening = openingBySession.has(scopedChild) ? openingBySession.get(scopedChild) : void 0;
+          const confirmedParent = cachedOpening !== void 0 ? detectUpstreamParent(cachedOpening ? [cachedOpening] : [], null, childMeta, false, parseScopedSessionId(scopedChild), effectiveSessionIndexMap) : void 0;
+          if (confirmedParent === null || confirmedParent === void 0 && Boolean(childMeta?.userSendAt || childMeta?.user_send_at)) {
+            continue;
+          }
+        }
         childToParentMap.set(scopedChild, scope.scopedId);
         if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
       }
@@ -7071,6 +7084,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             );
             const isCanonicalCompanion = isCompanionRoot(s);
             const isOrcaLead = s.orcaRole === "lead";
+            const isWorker = isOrcaMember(s);
             const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
             const rootCandidateObj = {
               id: scopedId,
@@ -7085,7 +7099,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
               lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ""),
               sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl)
             };
-            if (isOrcaMember(s) || !isCanonicalCompanion && (isKnownChild || isOrcaLead || !hasUserSend)) {
+            if (isWorker || !isCanonicalCompanion && (isKnownChild || isOrcaLead || !hasUserSend)) {
               secondaryCandidates.push({
                 id: s.id,
                 scopedId,
@@ -7093,7 +7107,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
                 deviceIdForScope: parsed.deviceId || devIdForScope,
                 isLocal,
                 explicitParent,
-                rootFallback: isOrcaLead && !isKnownChild ? rootCandidateObj : null
+                isWorker,
+                hasUserSend,
+                confirmedIndependent: false,
+                rootFallback: !explicitParent && !isWorker && (isOrcaLead && !isKnownChild || hasUserSend) ? rootCandidateObj : null
               });
               continue;
             }
@@ -7103,14 +7120,55 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
       const toProbe = [];
       for (const sec of secondaryCandidates) {
+        const verifyUnparentedHuman = !sec.explicitParent && !sec.isWorker && sec.hasUserSend;
+        if (verifyUnparentedHuman && openingBySession.has(sec.scopedId)) {
+          const first2 = openingBySession.get(sec.scopedId);
+          if (first2) {
+            const verifiedParent = detectUpstreamParent(
+              [first2],
+              null,
+              probeIndex.get(sec.scopedId),
+              false,
+              parseScopedSessionId(sec.scopedId),
+              probeIndex
+            );
+            if (!verifiedParent) {
+              childToParentMap.delete(sec.scopedId);
+              if (sec.isLocal) workerToLeads.delete(sec.rawId);
+              probedNoParentSet.set(sec.scopedId, true);
+              sec.confirmedIndependent = true;
+              continue;
+            }
+          }
+        }
         const hasCached = Boolean(
-          sec.explicitParent || childToParentMap.has(sec.scopedId) || probedNoParentSet.has(sec.scopedId) || sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0
+          sec.explicitParent || !verifyUnparentedHuman && (childToParentMap.has(sec.scopedId) || probedNoParentSet.has(sec.scopedId) || sec.isLocal && workerToLeads.get(sec.rawId)?.size > 0) || verifyUnparentedHuman && openingBySession.has(sec.scopedId)
         );
         if (!hasCached) {
           toProbe.push(sec);
         }
       }
       await mapLimited(toProbe, (sec) => probeChildParent(sec.scopedId, probeIndex));
+      for (const sec of secondaryCandidates) {
+        if (sec.confirmedIndependent || sec.explicitParent || sec.isWorker || !sec.hasUserSend) continue;
+        if (!openingBySession.has(sec.scopedId)) continue;
+        const first2 = openingBySession.get(sec.scopedId);
+        if (!first2) continue;
+        const verifiedParent = detectUpstreamParent(
+          [first2],
+          null,
+          probeIndex.get(sec.scopedId),
+          false,
+          parseScopedSessionId(sec.scopedId),
+          probeIndex
+        );
+        if (!verifiedParent) {
+          childToParentMap.delete(sec.scopedId);
+          if (sec.isLocal) workerToLeads.delete(sec.rawId);
+          probedNoParentSet.set(sec.scopedId, true);
+          sec.confirmedIndependent = true;
+        }
+      }
       const activeChildrenByParent = /* @__PURE__ */ new Map();
       const recordParentChild = (parentId, childId) => {
         if (!parentId || !childId) return;
@@ -7126,6 +7184,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
       };
       for (const sec of secondaryCandidates) {
+        if (sec.confirmedIndependent) {
+          if (sec.rootFallback) rootCandidates.push(sec.rootFallback);
+          continue;
+        }
         let parentId = sec.explicitParent || childToParentMap.get(sec.scopedId) || "";
         if (!parentId) {
           const leads = sec.isLocal && workerToLeads.get(sec.rawId);
