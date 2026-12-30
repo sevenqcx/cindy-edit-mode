@@ -3524,7 +3524,225 @@ import {
   assert.ok(compSnap.workers.some((w) => w.sessionId === compChildLeadSid), 'Companion root must still recover active L2 coordinator via reverse probe');
 }
 
-console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (39/39)');
+// 40. QA3 Defect 1: 725-msg & 360-msg standalone tasks retain early dispatches & exact roundCount (roundCountAtLeast=false) after incremental did-message-created refresh
+{
+  for (const totalMsgs of [725, 360]) {
+    const leadSid = `ea000000-0000-4000-8000-${String(totalMsgs).padStart(12, '0')}`;
+    const earlyTargetSid = `ea000000-1111-4000-8000-${String(totalMsgs).padStart(12, '0')}`;
+    const baseMs = Date.parse('2026-12-30T10:00:00Z');
+    const allAsc = [];
+    for (let i = 1; i <= totalMsgs; i++) {
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      if (i === 3) {
+        allAsc.push({ id: `m-${i}`, role: 'tool_use', toolUseId: 'tu-early', createdAt: ts, content: { name: 'send_to_session', input: { title: '早期离线目标单', message: '执行早期核查' } } });
+      } else if (i === 4) {
+        allAsc.push({ id: `m-${i}`, role: 'tool_result', toolUseId: 'tu-early', createdAt: ts, content: JSON.stringify({ target_session_id: earlyTargetSid, target_title: '早期离线目标单', wake_kind: 'created' }) });
+      } else {
+        allAsc.push({ id: `m-${i}`, role: 'user', createdAt: ts, content: `普通长任务第 ${i} 条用户消息` });
+      }
+    }
+
+    const engine = createFlowEngine({
+      now: () => baseMs + (totalMsgs + 60) * 1000,
+      cindy: {
+        host: {
+          async call(_, tool, args) {
+            if (tool === 'list_sessions') {
+              // Target earlyTargetSid is deliberately NOT in recent list_sessions!
+              return { structuredContent: { sessions: [{ id: leadSid, title: `普通长任务${totalMsgs}`, status: 'active', userSendAt: new Date(baseMs).toISOString() }] } };
+            }
+            if (tool === 'get_task_digest') {
+              return { structuredContent: { phase: args.session_id === earlyTargetSid ? 'running' : 'idle', title: args.session_id === earlyTargetSid ? '早期离线目标单' : `普通长任务${totalMsgs}` } };
+            }
+            if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+              const desc = [...allAsc].reverse();
+              const offset = args.cursor ? Number(args.cursor) : 0;
+              const lim = Number(args.limit || 120);
+              const slice = desc.slice(offset, offset + lim);
+              const nextOff = offset + slice.length;
+              return {
+                structuredContent: {
+                  messages: slice,
+                  hasMore: nextOff < desc.length,
+                  ...(nextOff < desc.length ? { nextCursor: String(nextOff) } : {}),
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          },
+        },
+      },
+    });
+
+    const expectedInitialRounds = totalMsgs - 2; // 723 or 358
+    const s1 = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+    assert.equal(s1.lead.roundCount, expectedInitialRounds, `${totalMsgs}-msg cold start must compute exact ${expectedInitialRounds} rounds`);
+    assert.equal(s1.lead.roundCountAtLeast, false);
+    assert.ok(s1.workers.some((w) => w.sessionId === earlyTargetSid), `${totalMsgs}-msg cold start must recover early msg 3/4 dispatch`);
+
+    // Append 1 new user message + fire did-message-created -> regular incremental refresh (forceRefresh=false)
+    allAsc.push({ id: `m-${totalMsgs + 1}`, role: 'user', createdAt: new Date(baseMs + (totalMsgs + 10) * 1000).toISOString(), content: '追加一条最新消息' });
+    engine.handleHostEvent({ name: 'did-message-created', data: { sessionId: leadSid, role: 'user' } });
+
+    const s2 = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: s1.revision, locale: 'zh-CN' })).payload;
+    assert.equal(s2.changed, true);
+    assert.equal(s2.lead.roundCount, expectedInitialRounds + 1, `${totalMsgs}-msg incremental refresh must compute exact ${expectedInitialRounds + 1} rounds`);
+    assert.equal(s2.lead.roundCountAtLeast, false, `${totalMsgs}-msg incremental refresh MUST NOT flip to roundCountAtLeast=true`);
+    assert.ok(s2.workers.some((w) => w.sessionId === earlyTargetSid), `${totalMsgs}-msg incremental refresh MUST NOT drop early msg 3/4 dispatch`);
+  }
+}
+
+// 41. QA3 Defect 2: 25,000-msg companion root cold start when list_sessions throws MUST stay strictly 1 page (120 msgs) & mark degraded=true
+{
+  const comp25kSid = 'eb000000-0000-4000-8000-000000000001';
+  let histCalls = 0;
+  const page120 = Array.from({ length: 120 }, (_, i) => ({
+    id: `c25k-${i}`,
+    role: 'user',
+    createdAt: new Date(Date.parse('2026-12-30T11:00:00Z') + i * 1000).toISOString(),
+    content: `伙伴消息 ${i}`,
+  })).reverse();
+
+  const engine = createFlowEngine({
+    now: () => Date.parse('2026-12-30T12:00:00Z'),
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') throw new Error('INDEX_TIMEOUT');
+          if (tool === 'get_task_digest') {
+            return { structuredContent: { phase: 'idle', title: '2.5万条主伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-25k-fail' } } };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === comp25kSid) {
+            histCalls += 1;
+            const nextIdx = args.cursor ? Number(args.cursor) + 120 : 120;
+            return { structuredContent: { messages: page120, hasMore: true, nextCursor: String(nextIdx) } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: comp25kSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.degraded, true, 'Failed list_sessions must set degraded=true');
+  assert.equal(histCalls, 1, 'Companion root with failed list_sessions MUST strictly fetch ONLY 1 history page (never 16/17 pages)');
+}
+
+// 42. QA3 Defect 3: 1950-msg and 2000-msg standalone tasks paginate cleanly to page 17 (<=2000 msgs) and recover msg 3/4 dispatch with roundCountAtLeast=false
+{
+  for (const totalMsgs of [1950, 2000]) {
+    const leadSid = `ec000000-0000-4000-8000-${String(totalMsgs).padStart(12, '0')}`;
+    const earlyTargetSid = `ec000000-1111-4000-8000-${String(totalMsgs).padStart(12, '0')}`;
+    const baseMs = Date.parse('2026-12-30T08:00:00Z');
+    const allAsc = [];
+    for (let i = 1; i <= totalMsgs; i++) {
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      if (i === 3) {
+        allAsc.push({ id: `m-${i}`, role: 'tool_use', toolUseId: 'tu-2k', createdAt: ts, content: { name: 'send_to_session', input: { title: `极限派单${totalMsgs}`, message: '早期任务' } } });
+      } else if (i === 4) {
+        allAsc.push({ id: `m-${i}`, role: 'tool_result', toolUseId: 'tu-2k', createdAt: ts, content: JSON.stringify({ target_session_id: earlyTargetSid, target_title: `极限派单${totalMsgs}`, wake_kind: 'created' }) });
+      } else {
+        allAsc.push({ id: `m-${i}`, role: 'user', createdAt: ts, content: `第 ${i} 条消息` });
+      }
+    }
+    const desc = [...allAsc].reverse();
+    const pageLimits = [];
+
+    const engine = createFlowEngine({
+      now: () => baseMs + (totalMsgs + 60) * 1000,
+      cindy: {
+        host: {
+          async call(_, tool, args) {
+            if (tool === 'list_sessions') {
+              return { structuredContent: { sessions: [{ id: leadSid, title: `极限长任务${totalMsgs}`, status: 'active', userSendAt: new Date(baseMs).toISOString() }] } };
+            }
+            if (tool === 'get_task_digest') {
+              return { structuredContent: { phase: args.session_id === earlyTargetSid ? 'running' : 'idle', title: args.session_id === earlyTargetSid ? `极限派单${totalMsgs}` : `极限长任务${totalMsgs}` } };
+            }
+            if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+              const offset = args.cursor ? Number(args.cursor) : 0;
+              const lim = Number(args.limit || 120);
+              pageLimits.push(lim);
+              const slice = desc.slice(offset, offset + lim);
+              const nextOff = offset + slice.length;
+              return {
+                structuredContent: {
+                  messages: slice,
+                  hasMore: nextOff < desc.length,
+                  ...(nextOff < desc.length ? { nextCursor: String(nextOff) } : {}),
+                },
+              };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          },
+        },
+      },
+    });
+
+    const snap = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+    assert.equal(pageLimits.length, 17, `${totalMsgs}-msg standalone task must reach page 17`);
+    assert.equal(pageLimits[16], 80, 'Page 17 limit must be clamped to remaining 80 (16*120 + 80 = 2000)');
+    assert.equal(snap.lead.roundCount, totalMsgs - 2, `${totalMsgs}-msg task must compute exact ${totalMsgs - 2} rounds`);
+    assert.equal(snap.lead.roundCountAtLeast, false, `${totalMsgs}-msg task within 2000 cap must have roundCountAtLeast=false`);
+    assert.ok(snap.workers.some((w) => w.sessionId === earlyTargetSid), `${totalMsgs}-msg task must recover early msg 3/4 dispatch`);
+  }
+}
+
+// 43. QA3 Defect 4: Ordinary non-collab ticket dispatched 26h ago, explicitly done in index & digest (25h ago), NO text receipt -> MUST auto-wrap into wrappedWorkers
+{
+  const compSid = 'ed000000-0000-4000-8000-000000000001';
+  const staleDoneNoReceiptSid = 'ed000000-0000-4000-8000-000000000002';
+  const recentDoneNoReceiptSid = 'ed000000-0000-4000-8000-000000000003';
+  const nowMs = Date.parse('2026-12-30T18:00:00Z');
+  const isoAgo = (h) => new Date(nowMs - h * 3600 * 1000).toISOString();
+
+  const engine = createFlowEngine({
+    now: () => nowMs,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: compSid, title: '主伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-p2' }, status: 'active', lastActivityAt: isoAgo(1) },
+                  { id: staleDoneNoReceiptSid, title: '25h明确done无回执旧单', parentSessionId: compSid, status: 'active', phase: 'done', lastActivityAt: isoAgo(25) },
+                  { id: recentDoneNoReceiptSid, title: '2h明确done无回执近单', parentSessionId: compSid, status: 'active', phase: 'done', lastActivityAt: isoAgo(2) },
+                ],
+              },
+            };
+          }
+          if (tool === 'get_task_digest') {
+            if (args.session_id === staleDoneNoReceiptSid) return { structuredContent: { phase: 'done', status: 'active', title: '25h明确done无回执旧单', lastActivityAt: isoAgo(25) } };
+            if (args.session_id === recentDoneNoReceiptSid) return { structuredContent: { phase: 'done', status: 'active', title: '2h明确done无回执近单', lastActivityAt: isoAgo(2) } };
+            return { structuredContent: { phase: 'idle', title: '主伙伴' } };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === compSid) {
+            return {
+              structuredContent: {
+                messages: [
+                  { id: 'd2-tr', role: 'tool_result', toolUseId: 'tu-d2', createdAt: isoAgo(3), content: JSON.stringify({ target_session_id: recentDoneNoReceiptSid, target_title: '2h明确done无回执近单', wake_kind: 'created' }) },
+                  { id: 'd2-tu', role: 'tool_use', toolUseId: 'tu-d2', createdAt: isoAgo(3.01), content: { name: 'send_to_session', input: { title: '2h明确done无回执近单', message: '近单' } } },
+                  { id: 'd1-tr', role: 'tool_result', toolUseId: 'tu-d1', createdAt: isoAgo(26), content: JSON.stringify({ target_session_id: staleDoneNoReceiptSid, target_title: '25h明确done无回执旧单', wake_kind: 'created' }) },
+                  { id: 'd1-tu', role: 'tool_use', toolUseId: 'tu-d1', createdAt: isoAgo(26.01), content: { name: 'send_to_session', input: { title: '25h明确done无回执旧单', message: '旧单' } } },
+                ],
+                hasMore: false,
+              },
+            };
+          }
+          return { structuredContent: { messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: compSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.workers.some((w) => w.sessionId === staleDoneNoReceiptSid), false, '25h explicitly done ordinary ticket without text receipt MUST NOT linger on main canvas');
+  assert.equal(snap.wrappedWorkers.some((w) => w.sessionId === staleDoneNoReceiptSid), true, '25h explicitly done ordinary ticket without text receipt MUST move into wrappedWorkers');
+  assert.equal(snap.workers.some((w) => w.sessionId === recentDoneNoReceiptSid), true, 'Recent (<24h) done ticket stays visible on main canvas');
+}
+
+console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (43/43)');
 
 await import('../tests/companion-follow.mjs');
 
