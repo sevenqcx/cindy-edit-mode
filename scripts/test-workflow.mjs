@@ -1319,18 +1319,18 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
   assert.ok(builtHtml.includes('flow-pop-empty'), 'Built UI must include clean empty state for task switcher');
   const flowViewSrc = fs.readFileSync(new URL('../src/ui/flowView.js', import.meta.url), 'utf8');
   // Verify renderMemberCard removes card-face wf-doc-link-btn and ALWAYS displays roundBadge
-  const memberCardBlock = flowViewSrc.slice(flowViewSrc.indexOf('function renderMemberCard('), flowViewSrc.indexOf('function renderLeadCard('));
+  const memberCardBlock = flowViewSrc.slice(flowViewSrc.indexOf('function renderMemberCard('), flowViewSrc.indexOf('function computeLeadViewProps('));
   assert.equal(memberCardBlock.includes('wf-doc-link-btn'), false, 'Card face must NOT render doc link button (must never block round badge)');
-  assert.ok(memberCardBlock.includes('<span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>'), 'Card face must unconditionally display 第 N 轮 across all states');
+  assert.ok(memberCardBlock.includes('<span class="wf-meta-pill">${esc(roundText)}</span>') && memberCardBlock.includes('formatRoundLabel('), 'Card face must unconditionally display round badge (第 N 轮 / 至少 N 轮) across all states');
   const catchBlock = flowViewSrc.slice(flowViewSrc.indexOf('async function refreshFeedModal'), flowViewSrc.indexOf('function openFeedModal'));
   assert.match(catchBlock, /catch \(err\) \{[^}]*state\.feedLoading = false;[^}]*render\(\);/);
   assert.ok(flowViewSrc.includes('来自主会话：'), 'Flow view must use human-friendly upstream label');
   assert.ok(flowViewSrc.includes('已回到主会话全局 · 直达主会话'), 'Flow view must use human-friendly parent-view label');
   assert.ok(flowViewSrc.includes('协同中 · '), 'Flow view must display activeChildCount badge');
   assert.ok(flowViewSrc.includes('单击看详情，双击实时看对话'), 'Flow view must provide double-click live progress tooltip');
-  assert.ok(flowViewSrc.includes('}, 700);'), 'Flow view polling cadence must be 700ms for sub-second sync');
+  assert.ok(flowViewSrc.includes('const POLL_BACKOFF_MS = [700, 1500, 3000, 6000, 10000];'), 'Flow view must use adaptive idle backoff starting at 700ms up to 10000ms');
   assert.ok(flowViewSrc.includes('}, 1500);'), 'Modal feed polling cadence must be 1500ms with pure-memory revision short-circuit');
-  assert.ok(flowViewSrc.includes('if (force) setRefreshSpinning(true);'), 'Background silent refresh must NEVER spin the manual refresh button');
+  assert.ok(flowViewSrc.includes('if (force) {') && flowViewSrc.includes('setRefreshSpinning(true);'), 'Background silent refresh must NEVER spin the manual refresh button');
   assert.ok(flowViewSrc.includes('pendingRefresh') && flowViewSrc.includes('visibilitychange'), 'Flow view must queue pending refresh and refresh on focus/visibility');
   assert.ok(builtHtml.includes('"Escape"') || builtHtml.includes("'Escape'"), 'Built UI must include Esc key overlay close handler');
   assert.ok(builtHtml.includes('data-started-at'), 'Built UI must wire startedAt attribute for live elapsed timer');
@@ -1455,7 +1455,937 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
   assert.equal(writes,2);
   assert.equal(kv.existing,1);
 }
-console.log('ALL V3.10.1 WORKFLOW TESTS PASSED (19/19)');
+// 20. P1-11: Decoupled runtimeState / outcome / reviewStatus — live idle never overwrites failed; needs_fix/rejected excluded from done & needsWrapUp
+{
+  const leadSid = '11110000-1111-4111-8111-000000000001';
+  const failTicketSid = '11110000-1111-4111-8111-000000000002';
+  const needsFixSid = '11110000-1111-4111-8111-000000000003';
+  const rejectedSid = '11110000-1111-4111-8111-000000000004';
+  const liveErrSid = '11110000-1111-4111-8111-000000000005';
+  let curNow = Date.parse('2026-12-30T03:00:00Z');
+
+  let leadMsgs = [
+    { id: 'p1', role: 'user', createdAt: '2026-12-30T02:50:00Z', content: '启动三路独立任务' },
+    { id: 'p2', role: 'tool_use', toolUseId: 'tu-f1', createdAt: '2026-12-30T02:50:05Z', content: { name: 'send_to_session', input: { title: '打包部署工单', message: '构建并验证产物' } } },
+    { id: 'p3', role: 'tool_result', toolUseId: 'tu-f1', createdAt: '2026-12-30T02:50:06Z', content: JSON.stringify({ target_session_id: failTicketSid, target_title: '打包部署工单', wake_kind: 'created' }) },
+    { id: 'p4', role: 'user', createdAt: '2026-12-30T02:52:00Z', agentMeta: { origin: { kind: 'session', senderSessionId: failTicketSid, senderSessionTitle: '打包部署工单' }, dispatchReceipt: { status: 'failed' } }, content: 'receipt_status: "failed"\n构建阶段依赖校验失败，请检查配置。' },
+
+    { id: 'p5', role: 'tool_use', toolUseId: 'tu-nf', createdAt: '2026-12-30T02:50:10Z', content: { name: 'send_to_session', input: { title: '代码审查工单', message: '复核核心实现' } } },
+    { id: 'p6', role: 'tool_result', toolUseId: 'tu-nf', createdAt: '2026-12-30T02:50:11Z', content: JSON.stringify({ target_session_id: needsFixSid, target_title: '代码审查工单', wake_kind: 'created' }) },
+    { id: 'p7', role: 'user', createdAt: '2026-12-30T02:53:00Z', agentMeta: { origin: { kind: 'session', senderSessionId: needsFixSid, senderSessionTitle: '代码审查工单' }, dispatchReceipt: { status: 'done' } }, content: '审查结论：需修复\n发现两处边界未处理，请返修后复验。' },
+
+    { id: 'p8', role: 'tool_use', toolUseId: 'tu-rj', createdAt: '2026-12-30T02:50:15Z', content: { name: 'send_to_session', input: { title: '终审验收工单', message: '独立验收发布包' } } },
+    { id: 'p9', role: 'tool_result', toolUseId: 'tu-rj', createdAt: '2026-12-30T02:50:16Z', content: JSON.stringify({ target_session_id: rejectedSid, target_title: '终审验收工单', wake_kind: 'created' }) },
+    { id: 'p10', role: 'user', createdAt: '2026-12-30T02:54:00Z', agentMeta: { origin: { kind: 'session', senderSessionId: rejectedSid, senderSessionTitle: '终审验收工单' }, dispatchReceipt: { status: 'done' } }, content: '验收结论：驳回\n核心回归用例未通过，不予放行。' },
+
+    { id: 'p11', role: 'tool_use', toolUseId: 'tu-le', createdAt: '2026-12-30T02:50:20Z', content: { name: 'send_to_session', input: { title: '实时报错工单', message: '执行脚本' } } },
+    { id: 'p12', role: 'tool_result', toolUseId: 'tu-le', createdAt: '2026-12-30T02:50:21Z', content: JSON.stringify({ target_session_id: liveErrSid, target_title: '实时报错工单', wake_kind: 'created' }) },
+  ];
+
+  const engine = createFlowEngine({
+    now: () => curNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: leadSid, title: '发版总控', status: 'active' },
+                  { id: failTicketSid, title: '打包部署工单', status: 'active', phase: 'idle' },
+                  { id: needsFixSid, title: '代码审查工单', status: 'active', phase: 'done' },
+                  { id: rejectedSid, title: '终审验收工单', status: 'active', phase: 'idle' },
+                  { id: liveErrSid, title: '实时报错工单', status: 'active', phase: 'idle' },
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+            return { structuredContent: { messages: [...leadMsgs].reverse(), hasMore: false } };
+          }
+          if (tool === 'get_task_digest') {
+            if (args.session_id === needsFixSid) return { structuredContent: { phase: 'done', title: '代码审查工单' } };
+            return { structuredContent: { phase: 'idle', title: '工单' } };
+          }
+          return { structuredContent: { messages: [] } };
+        },
+      },
+    },
+  });
+
+  // Live idle event arrives AFTER failed report on failTicketSid -> MUST NOT overwrite error!
+  engine.handleHostEvent({ name: 'did-task-state-changed', data: { sessionId: failTicketSid, state: { phase: 'idle' } } });
+  // Live error followed by live idle on liveErrSid -> MUST retain sticky failed outcome!
+  engine.handleHostEvent({ name: 'did-task-state-changed', data: { sessionId: liveErrSid, state: { phase: 'error' } } });
+  curNow += 1000;
+  engine.handleHostEvent({ name: 'did-task-state-changed', data: { sessionId: liveErrSid, state: { phase: 'idle' } } });
+
+  const snap1 = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const failNode = snap1.workers.find((w) => w.sessionId === failTicketSid);
+  const nfNode = snap1.workers.find((w) => w.sessionId === needsFixSid);
+  const rjNode = snap1.workers.find((w) => w.sessionId === rejectedSid);
+  const liveErrNode = snap1.workers.find((w) => w.sessionId === liveErrSid);
+
+  assert.equal(failNode.phase, 'error', 'Live idle must NEVER overwrite failed report');
+  assert.equal(failNode.runtimeState, 'idle');
+  assert.equal(failNode.outcome, 'failed');
+  assert.equal(failNode.needsWrapUp, false, 'Failed ticket must NEVER show 待收尾');
+
+  assert.equal(liveErrNode.phase, 'error', 'Live idle following live error must preserve error state');
+  assert.equal(liveErrNode.runtimeState, 'idle');
+  assert.equal(liveErrNode.outcome, 'failed');
+
+  assert.equal(nfNode.phase, 'needs_fix', 'needs_fix report must show distinct needs_fix phase');
+  assert.equal(nfNode.reviewStatus, 'needs_fix');
+  assert.equal(nfNode.needsWrapUp, false, 'needs_fix ticket must NEVER show 待收尾');
+  assert.equal(nfNode.shortStatus, '待返修');
+
+  assert.equal(rjNode.phase, 'needs_fix');
+  assert.equal(rjNode.reviewStatus, 'rejected');
+  assert.equal(rjNode.needsWrapUp, false);
+  assert.equal(rjNode.shortStatus, '验收未通过');
+
+  assert.equal(snap1.stats.doneWorkers, 0, 'failed / needs_fix / rejected MUST NEVER be counted as 已交付');
+  assert.equal(snap1.stats.needsFixWorkers, 2);
+  assert.equal(snap1.stats.failedWorkers, 2);
+  assert.ok(snap1.lead.shortStatus.includes('待返修') && !snap1.lead.shortStatus.includes('已交付'));
+
+  // Starting a genuinely new round clears the sticky failure
+  curNow += 2000;
+  engine.handleHostEvent({ name: 'did-task-state-changed', data: { sessionId: liveErrSid, state: { phase: 'running' } } });
+  const snap2 = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const recoveredRunning = snap2.workers.find((w) => w.sessionId === liveErrSid);
+  assert.equal(recoveredRunning.phase, 'running');
+  assert.equal(recoveredRunning.runtimeState, 'running');
+  assert.equal(recoveredRunning.outcome, null);
+
+  curNow += 2000;
+  leadMsgs = [
+    ...leadMsgs,
+    { id: 'p13', role: 'user', createdAt: '2026-12-30T03:00:05Z', agentMeta: { origin: { kind: 'session', senderSessionId: failTicketSid, senderSessionTitle: '打包部署工单' }, dispatchReceipt: { status: 'done' } }, content: '已修复配置并完成打包验收。' },
+  ];
+  engine.handleHostEvent({ name: 'did-message-created', data: { sessionId: leadSid } });
+  const snap3 = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const recoveredDone = snap3.workers.find((w) => w.sessionId === failTicketSid);
+  assert.equal(recoveredDone.phase, 'done');
+  assert.equal(recoveredDone.outcome, 'succeeded');
+  assert.equal(snap3.stats.doneWorkers, 1);
+}
+
+// 21. P1-12: interrupt_worker does not inflate roundCount; stopped/interrupted/queued/running distinct; terminal states outrank no-receipt inference
+{
+  const leadSid = '22220000-1111-4111-8111-000000000001';
+  const wIntSid = '22220000-1111-4111-8111-000000000002';
+  const wStopSid = '22220000-1111-4111-8111-000000000003';
+  const wQueueSid = '22220000-1111-4111-8111-000000000004';
+  const wDoneTermSid = '22220000-1111-4111-8111-000000000005';
+
+  const msgs = [
+    {
+      id: 'i1', role: 'tool_use', toolUseId: 'tu-cw', createdAt: '2026-12-30T04:00:00Z',
+      content: {
+        name: 'mcp_cindy_orca_create_workers',
+        input: {
+          workers: [
+            { role: '中断测试成员', label: 'w-int', initial_task: '执行长任务' },
+            { role: '停止测试成员', label: 'w-stop', initial_task: '执行分析' },
+            { role: '排队测试成员', label: 'w-queue', initial_task: '待排队执行' },
+            { role: '终态完成成员', label: 'w-done', initial_task: '首轮任务' },
+          ],
+        },
+      },
+    },
+    {
+      id: 'i2', role: 'tool_result', toolUseId: 'tu-cw', createdAt: '2026-12-30T04:00:01Z',
+      content: {
+        structuredContent: {
+          workers: [
+            { session_id: wIntSid, worker_id: 'wk-int', role: '中断测试成员', label: 'w-int' },
+            { session_id: wStopSid, worker_id: 'wk-stop', role: '停止测试成员', label: 'w-stop' },
+            { session_id: wQueueSid, worker_id: 'wk-queue', role: '排队测试成员', label: 'w-queue' },
+            { session_id: wDoneTermSid, worker_id: 'wk-done', role: '终态完成成员', label: 'w-done' },
+          ],
+        },
+      },
+    },
+    // interrupt_worker on wIntSid -> MUST NOT increment roundCount!
+    {
+      id: 'i3', role: 'tool_use', toolUseId: 'tu-int', createdAt: '2026-12-30T04:01:00Z',
+      content: { name: 'mcp_cindy_orca_run_tool', input: { name: 'interrupt_worker', arguments: { worker_id: 'wk-int', reason: '需求变更，立即停止旧任务' } } },
+    },
+    { id: 'i4', role: 'tool_result', toolUseId: 'tu-int', createdAt: '2026-12-30T04:01:01Z', content: JSON.stringify({ ok: true, worker_id: 'wk-int', session_id: wIntSid }) },
+    // wStopSid had round 1 report + round 2 dispatch (unacknowledged), then stopped!
+    { id: 'i5', role: 'user', createdAt: '2026-12-30T04:01:10Z', agentMeta: { origin: { kind: 'orca', senderSessionId: wStopSid, senderLabel: '停止测试成员' } }, content: '第一轮完成。' },
+    { id: 'i6', role: 'tool_use', toolUseId: 'tu-s2', createdAt: '2026-12-30T04:01:20Z', content: { name: 'send_to_worker', input: { target_session_id: wStopSid, message: '第二轮补充任务' } } },
+    { id: 'i7', role: 'tool_result', toolUseId: 'tu-s2', createdAt: '2026-12-30T04:01:21Z', content: JSON.stringify({ ok: true, session_id: wStopSid }) },
+    // wDoneTermSid had round 1 report + round 2 dispatch (no report in lead history), but digest explicitly says phase: 'done'!
+    { id: 'i8', role: 'user', createdAt: '2026-12-30T04:01:15Z', agentMeta: { origin: { kind: 'orca', senderSessionId: wDoneTermSid, senderLabel: '终态完成成员' } }, content: '第一轮完成。' },
+    { id: 'i9', role: 'tool_use', toolUseId: 'tu-d2', createdAt: '2026-12-30T04:01:25Z', content: { name: 'send_to_worker', input: { target_session_id: wDoneTermSid, message: '第二轮小改' } } },
+    { id: 'i10', role: 'tool_result', toolUseId: 'tu-d2', createdAt: '2026-12-30T04:01:26Z', content: JSON.stringify({ ok: true, session_id: wDoneTermSid }) },
+  ];
+
+  const engine = createFlowEngine({
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: leadSid, title: '控制流测试主控', orcaRole: 'lead', status: 'active' },
+                  { id: wIntSid, title: 'Worker · 中断测试成员', orcaRole: 'worker', status: 'active', phase: 'idle' },
+                  { id: wStopSid, title: 'Worker · 停止测试成员', orcaRole: 'worker', status: 'active', phase: 'stopped' },
+                  { id: wQueueSid, title: 'Worker · 排队测试成员', orcaRole: 'worker', status: 'active', phase: 'idle', queuedCount: 2 },
+                  { id: wDoneTermSid, title: 'Worker · 终态完成成员', orcaRole: 'worker', status: 'active', phase: 'done' },
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+            return { structuredContent: { messages: [...msgs].reverse(), hasMore: false } };
+          }
+          if (tool === 'get_task_digest') {
+            if (args.session_id === wStopSid) return { structuredContent: { phase: 'stopped', title: 'Worker · 停止测试成员' } };
+            if (args.session_id === wQueueSid) return { structuredContent: { phase: 'queued', queuedCount: 2, title: 'Worker · 排队测试成员' } };
+            if (args.session_id === wDoneTermSid) return { structuredContent: { phase: 'done', title: 'Worker · 终态完成成员' } };
+            return { structuredContent: { phase: 'idle', title: 'Worker' } };
+          }
+          return { structuredContent: { messages: [] } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const intNode = snap.workers.find((w) => w.sessionId === wIntSid);
+  const stopNode = snap.workers.find((w) => w.sessionId === wStopSid);
+  const queueNode = snap.workers.find((w) => w.sessionId === wQueueSid);
+  const doneTermNode = snap.workers.find((w) => w.sessionId === wDoneTermSid);
+
+  assert.equal(intNode.roundCount, 1, 'interrupt_worker MUST NOT increment roundCount');
+  assert.equal(intNode.phase, 'interrupted');
+  assert.equal(intNode.runtimeState, 'interrupted');
+  assert.equal(intNode.outcome, 'interrupted');
+  assert.equal(intNode.shortStatus, '已中断');
+
+  assert.equal(stopNode.phase, 'stopped', 'stopped MUST NOT map to idle or be inferred back to running');
+  assert.equal(stopNode.runtimeState, 'stopped');
+  assert.equal(stopNode.shortStatus, '已停止');
+
+  assert.equal(queueNode.phase, 'queued', 'queued worker must show queued distinct from running/idle');
+  assert.equal(queueNode.runtimeState, 'queued');
+  assert.equal(queueNode.shortStatus, '排队等待中');
+
+  assert.equal(doneTermNode.phase, 'done', 'Explicit terminal done must outrank no-receipt active inference');
+  assert.equal(snap.stats.runningWorkers, 0);
+  assert.equal(snap.stats.interruptedWorkers, 2);
+  assert.equal(snap.stats.queuedWorkers, 1);
+}
+
+// 22. P1-13: list_sessions failure marks degraded, preserves last valid canvas, and auto-retries with 2s->4s->8s->15s backoff until recovery
+{
+  const leadSid = '33330000-1111-4111-8111-000000000001';
+  const w1Sid = '33330000-1111-4111-8111-000000000002';
+  const w2Sid = '33330000-1111-4111-8111-000000000003';
+  let curNow = 100_000;
+  let failListSessions = false;
+  let listCalls = 0;
+  let includeW2 = false;
+
+  const engine = createFlowEngine({
+    now: () => curNow,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            listCalls += 1;
+            if (failListSessions) throw new Error('index temporarily unavailable');
+            const sessions = [
+              { id: leadSid, title: '主控', orcaRole: 'lead', status: 'active' },
+              { id: w1Sid, title: 'Worker · 原有成员', orcaRole: 'worker', parentSessionId: leadSid, status: 'active', phase: 'running' },
+            ];
+            if (includeW2) {
+              sessions.push({ id: w2Sid, title: 'Worker · 恢复后新成员', orcaRole: 'worker', parentSessionId: leadSid, status: 'active', phase: 'running' });
+            }
+            return { structuredContent: { sessions } };
+          }
+          if (tool === 'get_chat_history') return { structuredContent: { messages: [], hasMore: false } };
+          return { structuredContent: { phase: 'running' } };
+        },
+      },
+    },
+  });
+
+  // Initial healthy load discovers w1 via session index
+  const healthy = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true })).payload;
+  assert.equal(healthy.degraded, false);
+  assert.equal(healthy.indexRetryPending, false);
+  assert.equal(healthy.workers.length, 1);
+  assert.equal(healthy.workers[0].sessionId, w1Sid);
+  assert.equal(listCalls, 1);
+
+  // Expire index TTL (>12s), simulate list_sessions outage + an event trigger
+  curNow += 15_000;
+  failListSessions = true;
+  engine.handleHostEvent({ name: 'did-session-updated', data: { sessionId: leadSid } });
+  const deg1 = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: healthy.revision })).payload;
+  assert.equal(listCalls, 2);
+  assert.equal(deg1.degraded, true, 'list_sessions failure must mark snapshot degraded');
+  assert.equal(deg1.indexRetryPending, true);
+  assert.equal(deg1.indexRetryAt, curNow + 2000, 'First failure backoff must be 2000ms');
+  assert.equal(deg1.workers.length, 1, 'Degraded refresh must preserve last valid canvas workers (no blanking)');
+
+  // Before 2s backoff expires, normal refresh MUST NOT hammer list_sessions
+  curNow += 1000;
+  const skipRetry = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: deg1.revision })).payload;
+  assert.equal(skipRetry.changed, false);
+  assert.equal(listCalls, 2);
+
+  // At +2s -> normal refresh auto-retries (fail #2 -> 4s backoff)
+  curNow += 1000;
+  const deg2 = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: deg1.revision })).payload;
+  assert.equal(listCalls, 3);
+  assert.equal(deg2.degraded, true);
+  assert.equal(deg2.indexRetryAt, curNow + 4000, 'Second failure backoff must be 4000ms');
+
+  // At +4s -> fail #3 -> 8s backoff
+  curNow += 4000;
+  const deg3 = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: deg2.revision })).payload;
+  assert.equal(listCalls, 4);
+  assert.equal(deg3.indexRetryAt, curNow + 8000, 'Third failure backoff must be 8000ms');
+
+  // At +8s -> fail #4 -> 15s backoff
+  curNow += 8000;
+  const deg4 = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: deg3.revision })).payload;
+  assert.equal(listCalls, 5);
+  assert.equal(deg4.indexRetryAt, curNow + 15000, 'Fourth failure backoff must cap at 15000ms');
+
+  // At +15s -> list_sessions recovers with w2! Normal refresh (forceRefresh=false) auto-recovers!
+  curNow += 15000;
+  failListSessions = false;
+  includeW2 = true;
+  const recovered = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: deg4.revision })).payload;
+  assert.equal(listCalls, 6);
+  assert.equal(recovered.changed, true);
+  assert.equal(recovered.degraded, false, 'Recovery must automatically clear degraded flag');
+  assert.equal(recovered.indexRetryPending, false);
+  assert.equal(recovered.workers.length, 2, 'Recovery must immediately discover w2 without manual forceRefresh');
+}
+
+// 23. P1-14: Bounded concurrency queue (<=6) enriches ALL 10 team members including #7..#10 waiting/summary states
+{
+  const leadSid = '44440000-1111-4111-8111-000000000001';
+  const workerIds = Array.from({ length: 10 }, (_, i) => `44440000-2222-4222-8222-${String(i + 1).padStart(12, '0')}`);
+  let activeDigest = 0, maxDigestConc = 0;
+  let activeHist = 0, maxHistConc = 0;
+  const digestSeen = new Set();
+  const histSeen = new Set();
+
+  const engine = createFlowEngine({
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: leadSid, title: '十人协同大团', orcaRole: 'lead', status: 'active' },
+                  ...workerIds.map((id, idx) => ({
+                    id,
+                    title: `Worker · 成员${idx + 1}`,
+                    orcaRole: 'worker',
+                    parentSessionId: leadSid,
+                    status: 'active',
+                  })),
+                ],
+              },
+            };
+          }
+          if (tool === 'get_task_digest') {
+            const sid = args.session_id;
+            if (sid === leadSid) return { structuredContent: { phase: 'running', title: '十人协同大团' } };
+            digestSeen.add(sid);
+            activeDigest += 1;
+            maxDigestConc = Math.max(maxDigestConc, activeDigest);
+            await new Promise((r) => setTimeout(r, 8));
+            activeDigest -= 1;
+            const idx = workerIds.indexOf(sid);
+            if (idx >= 6) {
+              return { structuredContent: { phase: 'waiting-permission', title: `Worker · 成员${idx + 1}`, pendingQuestion: `第 ${idx + 1} 位成员等你确认方案` } };
+            }
+            return { structuredContent: { phase: 'running', title: `Worker · 成员${idx + 1}` } };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === leadSid) return { structuredContent: { messages: [], hasMore: false } };
+            histSeen.add(sid);
+            activeHist += 1;
+            maxHistConc = Math.max(maxHistConc, activeHist);
+            await new Promise((r) => setTimeout(r, 8));
+            activeHist -= 1;
+            const idx = workerIds.indexOf(sid);
+            return {
+              structuredContent: {
+                messages: [{ id: `a-${idx}`, role: 'assistant', createdAt: '2026-12-30T05:00:00Z', content: `成员 ${idx + 1} 已完成第 ${idx + 1} 路专项核验。` }],
+                hasMore: false,
+              },
+            };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snap.workers.length, 10, 'All 10 team members must be present');
+  assert.equal(digestSeen.size, 10, 'All 10 members (including #7-#10) must be enriched via get_task_digest');
+  assert.equal(histSeen.size, 10, 'All 10 members (including #7-#10) must be enriched via get_chat_history');
+  assert.ok(maxDigestConc <= 6, `Digest concurrency must stay <= 6, got ${maxDigestConc}`);
+  assert.ok(maxHistConc <= 6, `History concurrency must stay <= 6, got ${maxHistConc}`);
+  for (let i = 6; i < 10; i++) {
+    const w = snap.workers.find((n) => n.sessionId === workerIds[i]);
+    assert.equal(w.phase, 'waiting', `Member #${i + 1} must show waiting (待确认), not truncated`);
+    assert.ok(w.pendingQuestion.includes(`第 ${i + 1} 位成员`), `Member #${i + 1} must carry pendingQuestion`);
+    assert.ok(w.cardSummary.includes(`第 ${i + 1} 路专项核验`), `Member #${i + 1} must carry enriched summary`);
+  }
+  assert.equal(snap.stats.waitingWorkers, 4, 'All 4 waiting members (#7-#10) must be counted in stats.waitingWorkers');
+}
+
+// 24. P2-1: Archived node clears stale waiting / approval seal / pendingInteractions across snapshot, detail & feed
+{
+  const leadSid = '55550000-1111-4111-8111-000000000001';
+  const archivedWaitSid = '55550000-1111-4111-8111-000000000002';
+  const fixedNow = Date.parse('2026-12-30T06:01:00Z');
+
+  const engine = createFlowEngine({
+    now: () => fixedNow,
+    cindy: {
+      companions: {
+        async watch() { return { subscriptionId: 'sub-p21' }; },
+        async list() {
+          return {
+            companions: [{
+              id: 'comp-lead',
+              name: '总控伙伴',
+              status: 'awaiting',
+              activity: { phase: 'waiting' },
+              interactions: [{ ref: 'stale-ref', kind: 'permission', title: '残留审批项' }],
+            }],
+          };
+        },
+      },
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: leadSid, title: '总控伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-lead' }, status: 'active' },
+                  { id: archivedWaitSid, title: '残留等待归档工单', status: 'archived', archived: true, phase: 'waiting', lastActivityAt: '2026-12-30T06:00:30Z' },
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) {
+            return {
+              structuredContent: {
+                messages: [
+                  { id: 'u0', role: 'user', createdAt: '2026-12-30T06:00:00Z', content: '派单处理' },
+                  { id: 't1', role: 'tool_use', toolUseId: 'tu-a', createdAt: '2026-12-30T06:00:05Z', content: { name: 'send_to_session', input: { title: '残留等待归档工单', message: '执行审批测试' } } },
+                  { id: 'tr1', role: 'tool_result', toolUseId: 'tu-a', createdAt: '2026-12-30T06:00:06Z', content: JSON.stringify({ target_session_id: archivedWaitSid, target_title: '残留等待归档工单', wake_kind: 'created' }) },
+                  { id: 'rep1', role: 'user', createdAt: '2026-12-30T06:00:20Z', agentMeta: { origin: { kind: 'session', senderSessionId: archivedWaitSid }, dispatchReceipt: { status: 'blocked' } }, content: 'receipt_status: "blocked"\n等待确认写入。' },
+                ],
+                hasMore: false,
+              },
+            };
+          }
+          if (tool === 'get_task_digest') {
+            if (args.session_id === archivedWaitSid) {
+              return { structuredContent: { status: 'archived', archived: true, phase: 'waiting-permission', pendingQuestion: '残留待确认问题', title: '残留等待归档工单' } };
+            }
+            return { structuredContent: { phase: 'idle', title: '总控伙伴' } };
+          }
+          return { structuredContent: { messages: [{ id: 'm1', role: 'assistant', createdAt: '2026-12-30T06:00:25Z', content: '已收口完成并归档。' }] } };
+        },
+      },
+    },
+  });
+
+  const snap = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const node = snap.workers.find((w) => w.sessionId === archivedWaitSid);
+  assert.ok(node, 'Recently archived ticket within 3-min window stays briefly on canvas');
+  assert.equal(node.archived, true);
+  assert.equal(node.phase, 'done', 'Archived node MUST clear stale waiting phase to done');
+  assert.equal(node.pendingQuestion, '', 'Archived node MUST clear stale pendingQuestion');
+  assert.deepEqual(node.pendingInteractions, [], 'Archived node MUST clear stale pendingInteractions');
+  assert.equal(snap.stats.waitingWorkers, 0, 'Archived node MUST NOT count toward waitingWorkers');
+  assert.equal(snap.lead.waitingWorkerCount, 0);
+
+  const detail = (await engine.handleFlowWorkerDetail({ sessionId: archivedWaitSid, locale: 'zh-CN' })).payload;
+  assert.equal(detail.archived, true);
+  assert.equal(detail.phase, 'done');
+  assert.equal(detail.pendingQuestion, '');
+  assert.deepEqual(detail.pendingInteractions, []);
+
+  const feed = (await engine.handleFlowNodeFeed({ sessionId: archivedWaitSid, locale: 'zh-CN' })).payload;
+  assert.equal(feed.archived, true);
+  assert.equal(feed.phase, 'done');
+  assert.equal(feed.pendingQuestion, '');
+  assert.deepEqual(feed.pendingInteractions, []);
+}
+
+// 25. P2-2: Long session (>120 messages) roundCount never regresses and sets roundCountAtLeast=true when truncated
+{
+  const leadSid = '66660000-1111-4111-8111-000000000001';
+  const makeHuman = (n) => ({ id: `h-${n}`, role: 'user', createdAt: new Date(Date.parse('2026-12-30T07:00:00Z') + n * 1000).toISOString(), content: `第 ${n} 轮用户需求` });
+  const makeTool = (n) => ({ id: `t-${n}`, role: 'tool_use', toolUseId: `tu-${n}`, createdAt: new Date(Date.parse('2026-12-30T07:05:00Z') + n * 1000).toISOString(), content: { name: 'read_file', input: { path: `f${n}.md` } } });
+
+  let pageResponse = {
+    messages: Array.from({ length: 15 }, (_, i) => makeHuman(i + 1)).reverse(),
+    hasMore: false,
+  };
+
+  const engine = createFlowEngine({
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions: [{ id: leadSid, title: '超长会话测试', status: 'active' }] } };
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === leadSid) return { structuredContent: pageResponse };
+          return { structuredContent: { phase: 'idle', title: '超长会话测试' } };
+        },
+      },
+    },
+  });
+
+  // Page 1: complete history with 15 human rounds -> exact 15, roundCountAtLeast=false
+  const r1 = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true })).payload;
+  assert.equal(r1.lead.roundCount, 15);
+  assert.equal(r1.lead.roundCountAtLeast, false);
+
+  // Page 2: 110 tool messages + 1 new human turn (#16) push h-1..h-6 off the 120-message tail -> only 10 human msgs in tail, hasMore=true
+  pageResponse = {
+    messages: [
+      ...Array.from({ length: 110 }, (_, i) => makeTool(i + 1)),
+      ...Array.from({ length: 10 }, (_, i) => makeHuman(i + 7)),
+    ].reverse(),
+    hasMore: true,
+  };
+  engine.handleHostEvent({ name: 'did-message-created', data: { sessionId: leadSid, role: 'user' } });
+  const r2 = (await engine.handleFlowSnapshot({ sessionId: leadSid, knownRevision: r1.revision })).payload;
+  assert.equal(r2.lead.roundCount, 16, 'Long session must accumulate new human round (15+1=16) and NEVER regress to 10');
+  assert.equal(r2.lead.roundCountAtLeast, true, 'Truncated session (hasMore=true) must set roundCountAtLeast=true');
+
+  // Page 3: forceRefresh with only 4 human messages left in tail -> STILL monotonically preserves 16 & roundCountAtLeast=true!
+  pageResponse = {
+    messages: [
+      ...Array.from({ length: 116 }, (_, i) => makeTool(i + 200)),
+      ...Array.from({ length: 4 }, (_, i) => makeHuman(i + 13)),
+    ].reverse(),
+    hasMore: true,
+  };
+  const r3 = (await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true })).payload;
+  assert.equal(r3.lead.roundCount, 16, 'forceRefresh on truncated tail must NEVER regress roundCount');
+  assert.equal(r3.lead.roundCountAtLeast, true);
+}
+
+// 26. Optimization-1: Idle poll backoff (700 -> 1500 -> 3000 -> 6000 -> 10000), wake reset & in-flight dedupe
+{
+  const { createFlowViewController } = await import('../src/ui/flowView.js');
+  const timers = [];
+  let nextTimerId = 1;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const makeTarget = (map) => ({
+    hidden: false,
+    head: null,
+    activeElement: null,
+    getElementById: () => null,
+    addEventListener(type, fn) {
+      if (!map.has(type)) map.set(type, new Set());
+      map.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { map.get(type)?.delete(fn); },
+    dispatch(type, ev = {}) { for (const fn of map.get(type) || []) fn(ev); },
+  });
+  const mockDoc = makeTarget(docListeners);
+  const mockWin = makeTarget(winListeners);
+  const stageStub = {
+    hidden: false,
+    clientWidth: 420,
+    innerHTML: '',
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  globalThis.document = mockDoc;
+  globalThis.window = mockWin;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const t = timers.find((x) => x.id === id);
+    if (t) t.cleared = true;
+  };
+
+  try {
+    let snapshotCalls = 0;
+    let nextResp = { changed: true, revision: 1, sessionId: 's-poll', lead: null, workers: [], wrappedWorkers: [], stats: {} };
+    let deferred = null;
+
+    const ctrl = createFlowViewController({
+      stageEl: stageStub,
+      callTool: async (name) => {
+        if (name === 'flow_snapshot') {
+          snapshotCalls += 1;
+          if (deferred) return deferred.promise;
+          return nextResp;
+        }
+        return {};
+      },
+      openLink: async () => ({}),
+      onOpenDoc: () => {},
+      onToast: () => {},
+      getLocale: () => 'zh-CN',
+    });
+
+    ctrl.setContext('s-poll', '/tmp/ws');
+    ctrl.setActive(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(snapshotCalls, 1);
+    assert.equal(ctrl.getPollStateForTest().delayMs, 700, 'Initial active poll delay must be 700ms');
+
+    // Consecutive changed:false polls step cleanly: 1500 -> 3000 -> 6000 -> 10000
+    nextResp = { changed: false, revision: 1 };
+    const expectedDelays = [1500, 3000, 6000, 10000, 10000];
+    for (const exp of expectedDelays) {
+      const pending = timers.filter((t) => !t.cleared);
+      const latest = pending[pending.length - 1];
+      assert.ok(latest, 'A poll timer must be scheduled');
+      latest.cleared = true;
+      latest.fn();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(ctrl.getPollStateForTest().delayMs, exp, `Expected idle backoff delay ${exp}ms`);
+    }
+
+    // Waking via tab visibilitychange resets immediately to 700ms and triggers refresh!
+    const callsBeforeWake = snapshotCalls;
+    mockDoc.dispatch('visibilitychange');
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(snapshotCalls, callsBeforeWake + 1, 'visibilitychange wake must immediately trigger flow_snapshot');
+    assert.equal(ctrl.getPollStateForTest().delayMs, 700, 'Wake must reset poll delay back to 700ms');
+
+    // In-flight dedupe: 3 concurrent non-force refreshes share 1 single flow_snapshot RPC!
+    let resolveDeferred;
+    deferred = { promise: new Promise((r) => { resolveDeferred = r; }) };
+    const callsBeforeDedupe = snapshotCalls;
+    const p1 = ctrl.refresh(false);
+    const p2 = ctrl.refresh(false);
+    const p3 = ctrl.refresh(false);
+    assert.equal(snapshotCalls, callsBeforeDedupe + 1, 'Concurrent flow_snapshot calls MUST be deduped to 1 in-flight RPC');
+    resolveDeferred({ changed: true, revision: 2, sessionId: 's-poll', lead: null, workers: [], wrappedWorkers: [], stats: {} });
+    await Promise.all([p1, p2, p3]);
+    assert.equal(ctrl.getPollStateForTest().delayMs, 700, 'Snapshot change must reset backoff to 700ms');
+
+    ctrl.dispose();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+}
+
+// 27. Optimization-3: Incremental DOM update reuses node refs, preserves viewport scrollTop & focus, avoids redundant SVG wire repaints
+{
+  const { createFlowViewController } = await import('../src/ui/flowView.js');
+  const origWindow = globalThis.window;
+  const origDocument = globalThis.document;
+
+  class MiniElement {
+    constructor(tag) {
+      this.tagName = String(tag || 'div').toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.attributes = new Map();
+      this.dataset = new Proxy({}, {
+        get: (_, prop) => this.attributes.get(`data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`),
+        set: (_, prop, val) => {
+          this.attributes.set(`data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`, String(val));
+          return true;
+        },
+      });
+      this._textContent = '';
+      this._innerHTML = '';
+      this.scrollTop = 0;
+      this.scrollLeft = 0;
+      this.clientWidth = 420;
+      this.offsetLeft = 0;
+      this.offsetTop = 0;
+      this.offsetWidth = 180;
+      this.offsetHeight = 110;
+      this.scrollWidth = 420;
+      this.scrollHeight = 420;
+      this.hidden = false;
+      this.style = {
+        _props: new Map(),
+        transform: '',
+        setProperty(k, v) { this._props.set(k, String(v)); },
+        getPropertyValue(k) { return this._props.get(k) || ''; },
+      };
+      this.classList = {
+        toggle: (cls, force) => {
+          const set = new Set((this.className || '').split(/\s+/).filter(Boolean));
+          if (force === undefined ? !set.has(cls) : force) set.add(cls);
+          else set.delete(cls);
+          this.className = [...set].join(' ');
+        },
+        add: (...cs) => cs.forEach((c) => this.classList.toggle(c, true)),
+        remove: (...cs) => cs.forEach((c) => this.classList.toggle(c, false)),
+      };
+    }
+    get className() { return this.attributes.get('class') || ''; }
+    set className(v) { this.attributes.set('class', String(v || '')); }
+    get childNodes() { return this.children; }
+    get firstChild() { return this.children[0] || null; }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    get offsetParent() { return this.parentElement; }
+    get textContent() { return this._textContent || this.children.map((c) => c.textContent).join(''); }
+    set textContent(v) { this._textContent = String(v ?? ''); this.children = []; }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(html) {
+      this._innerHTML = String(html || '');
+      this._textContent = '';
+      this.children = [];
+      parseInto(this, this._innerHTML);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    hasAttribute(k) { return this.attributes.has(k); }
+    removeAttribute(k) { this.attributes.delete(k); }
+    addEventListener() {}
+    removeEventListener() {}
+    appendChild(child) {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (child.parentElement) child.remove();
+      child.parentElement = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const i = this.parentElement.children.indexOf(this);
+      if (i >= 0) this.parentElement.children.splice(i, 1);
+      this.parentElement = null;
+    }
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some((c) => c.contains(node));
+    }
+    focus() { mockDoc.activeElement = this; }
+    matchesSimple(sel) {
+      const m = sel.trim();
+      const clsMatches = [...m.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map((x) => x[1]);
+      const attrMatches = [...m.matchAll(/\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g)];
+      const tagMatch = m.match(/^([a-zA-Z][a-zA-Z0-9]*)/);
+      if (tagMatch && this.tagName !== tagMatch[1].toUpperCase()) return false;
+      const clsSet = new Set(this.className.split(/\s+/).filter(Boolean));
+      for (const c of clsMatches) if (!clsSet.has(c)) return false;
+      for (const [, k, v] of attrMatches) {
+        if (!this.hasAttribute(k)) return false;
+        if (v !== undefined && this.getAttribute(k) !== v) return false;
+      }
+      return clsMatches.length > 0 || attrMatches.length > 0 || Boolean(tagMatch);
+    }
+    querySelectorAll(selector) {
+      const parts = selector.trim().split(/\s*>\s*/);
+      if (parts[0] === ':scope') {
+        let cur = [this];
+        for (let i = 1; i < parts.length; i++) {
+          const next = [];
+          for (const el of cur) {
+            for (const ch of el.children) {
+              if (ch.matchesSimple(parts[i])) next.push(ch);
+            }
+          }
+          cur = next;
+        }
+        return cur;
+      }
+      if (parts.length > 1) {
+        const heads = this.querySelectorAll(parts[0]);
+        let cur = heads;
+        for (let i = 1; i < parts.length; i++) {
+          const next = [];
+          for (const el of cur) {
+            for (const ch of el.children) {
+              if (ch.matchesSimple(parts[i])) next.push(ch);
+            }
+          }
+          cur = next;
+        }
+        return cur;
+      }
+      const out = [];
+      const walk = (el) => {
+        for (const ch of el.children) {
+          if (ch.matchesSimple(selector)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  function parseInto(root, html) {
+    const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>|([^<]+)/g;
+    const stack = [root];
+    const voidTags = new Set(['input', 'br', 'hr', 'img', 'path', 'circle', 'mpath']);
+    let m;
+    while ((m = tokenRe.exec(html)) !== null) {
+      if (m[4] !== undefined) {
+        const txt = m[4].replace(/\s+/g, ' ');
+        if (txt.trim() && stack[stack.length - 1]) {
+          stack[stack.length - 1]._textContent = (stack[stack.length - 1]._textContent || '') + m[4];
+        }
+        continue;
+      }
+      const closing = m[1] === '/';
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || '';
+      const selfClose = /\/\s*$/.test(attrStr) || voidTags.has(tag);
+      if (closing) {
+        for (let i = stack.length - 1; i > 0; i--) {
+          if (stack[i].tagName === tag.toUpperCase()) { stack.length = i; break; }
+        }
+        continue;
+      }
+      const el = new MiniElement(tag);
+      const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr)) !== null) {
+        if (am[1] === '/') continue;
+        el.setAttribute(am[1], am[2] ?? '');
+      }
+      stack[stack.length - 1].appendChild(el);
+      if (!selfClose) stack.push(el);
+    }
+  }
+
+  const mockDoc = {
+    hidden: false,
+    head: null,
+    activeElement: null,
+    getElementById: () => null,
+    createElement(tag) {
+      const el = new MiniElement(tag);
+      if (tag === 'template') {
+        el.content = el;
+      }
+      return el;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const mockWin = { addEventListener() {}, removeEventListener() {} };
+  globalThis.document = mockDoc;
+  globalThis.window = mockWin;
+
+  try {
+    const stageEl = new MiniElement('div');
+    const ctrl = createFlowViewController({
+      stageEl,
+      callTool: async () => ({ changed: false }),
+      openLink: async () => ({}),
+      onOpenDoc: () => {},
+      onToast: () => {},
+      getLocale: () => 'zh-CN',
+    });
+
+    const snap1 = {
+      sessionId: 'inc-lead',
+      revision: 1,
+      lead: { id: 'inc-lead', kind: 'lead', role: '主控', title: '增量测试', phase: 'running', roundCount: 2 },
+      workers: [
+        { id: 'w1', sessionId: 'w1', kind: 'worker', stage: 1, role: '成员一', phase: 'done', roundCount: 1, cardSummary: '首版摘要。', lastActivityAt: Date.now() - 5000 },
+        { id: 'w2', sessionId: 'w2', kind: 'worker', stage: 1, role: '成员二', phase: 'needs_fix', reviewStatus: 'needs_fix', roundCount: 1, cardSummary: '需返修细节。', lastActivityAt: Date.now() - 4000 },
+      ],
+      wrappedWorkers: [],
+      stats: { workerCount: 2, wrappedCount: 0, waitingWorkers: 0, needsFixWorkers: 1, doneWorkers: 1 },
+    };
+
+    ctrl.injectSnapshotForTest(snap1);
+    const vp = stageEl.querySelector('.wf-viewport');
+    const card1 = stageEl.querySelector('[data-node-id="w1"]');
+    const card2 = stageEl.querySelector('[data-node-id="w2"]');
+    assert.ok(vp && card1 && card2, 'Initial incremental canvas must mount viewport and cards');
+
+    vp.scrollTop = 128;
+    card2.focus();
+    const paintsBefore = ctrl.getRenderStatsForTest().wirePaintCount;
+
+    // Update w1 summary & roundCount with same geometry & wire tone -> reuse exact DOM refs, keep scrollTop & focus, skip SVG repaint!
+    const snap2 = {
+      ...snap1,
+      revision: 2,
+      workers: [
+        { ...snap1.workers[0], roundCount: 2, cardSummary: '二版增量摘要。' },
+        snap1.workers[1],
+      ],
+    };
+    ctrl.injectSnapshotForTest(snap2);
+
+    assert.equal(stageEl.querySelector('[data-node-id="w1"]'), card1, 'Card 1 DOM node reference must be reused in place');
+    assert.equal(stageEl.querySelector('[data-node-id="w2"]'), card2, 'Card 2 DOM node reference must be reused in place');
+    assert.equal(stageEl.querySelector('.wf-viewport').scrollTop, 128, 'Viewport scrollTop must be preserved');
+    assert.equal(mockDoc.activeElement, card2, 'Keyboard focus must be preserved on untouched card');
+    assert.equal(card1.querySelector('.wf-card-summary').textContent, '二版增量摘要。');
+    assert.equal(card1.querySelector('.wf-meta-pill').textContent, '第 2 轮');
+    assert.equal(ctrl.getRenderStatsForTest().wirePaintCount, paintsBefore, 'SVG wires must NOT repaint when geometry/topology/tone are unchanged');
+
+    // Add a 3rd worker -> MUST repaint SVG wires while still reusing w1 & w2 DOM nodes!
+    const snap3 = {
+      ...snap2,
+      revision: 3,
+      workers: [
+        ...snap2.workers,
+        { id: 'w3', sessionId: 'w3', kind: 'worker', stage: 1, role: '成员三', phase: 'running', roundCount: 1, cardSummary: '新增并行成员。', lastActivityAt: Date.now() },
+      ],
+    };
+    ctrl.injectSnapshotForTest(snap3);
+    assert.equal(stageEl.querySelector('[data-node-id="w1"]'), card1, 'Adding worker must still reuse existing Card 1 DOM node');
+    assert.ok(ctrl.getRenderStatsForTest().wirePaintCount > paintsBefore, 'Adding a worker MUST trigger SVG wire recalculation and repaint');
+
+    ctrl.dispose();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDocument;
+  }
+}
+
+console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (27/27)');
 
 await import('../tests/companion-follow.mjs');
 

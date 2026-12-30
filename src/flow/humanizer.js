@@ -273,30 +273,59 @@ export function humanizeToolAction(rawToolName, inputObj = {}, locale = 'zh-CN')
 export function buildNodeShortStatus(node, locale = 'zh-CN') {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const phase = String(node?.phase || 'idle').toLowerCase();
+  const runtimeState = String(node?.runtimeState || '').toLowerCase();
+  const outcome = String(node?.outcome || '').toLowerCase();
+  const reviewStatus = String(node?.reviewStatus || '').toLowerCase();
+  const archived = Boolean(node?.archived);
 
   if (node?.kind === 'lead') {
     const total = Number(node?.workerCount || 0);
     const active = Number(node?.runningWorkerCount || 0);
+    const queued = Number(node?.queuedWorkerCount || 0);
     const waiting = Number(node?.waitingWorkerCount || 0);
+    const needsFix = Number(node?.needsFixWorkerCount || 0);
+    const failed = Number(node?.failedWorkerCount || 0);
+    const interrupted = Number(node?.interruptedWorkerCount || 0);
     const done = Number(node?.doneWorkerCount || 0);
     if (total === 0) return isEn ? 'Ready to coordinate' : '等待发起协同';
-    if (active === 0 && waiting === 0 && done === total) {
+    if (active === 0 && queued === 0 && waiting === 0 && needsFix === 0 && failed === 0 && interrupted === 0 && done === total) {
       return isEn ? `${total} members · All delivered` : `${total} 位成员 · 全部已交付`;
     }
     const parts = [];
     if (active > 0) parts.push(isEn ? `${active} active` : `${active} 进行中`);
+    if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} 排队中`);
     if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} 待确认`);
+    if (needsFix > 0) parts.push(isEn ? `${needsFix} needs fix` : `${needsFix} 待返修`);
+    if (failed > 0) parts.push(isEn ? `${failed} failed` : `${failed} 失败`);
+    if (interrupted > 0) parts.push(isEn ? `${interrupted} stopped` : `${interrupted} 已中断`);
     if (done > 0) parts.push(isEn ? `${done} delivered` : `${done} 已交付`);
     return parts.join(' · ') || (isEn ? `${total} members` : `共 ${total} 位成员`);
   }
 
-  if (phase === 'error') return isEn ? 'Needs attention' : '遇到卡点待看';
-  if (phase === 'waiting') return isEn ? 'Needs sign-off' : '等你确认拍板';
-  if (phase === 'running') {
+  if (!archived && (phase === 'waiting' || runtimeState === 'waiting')) {
+    return isEn ? 'Needs sign-off' : '等你确认拍板';
+  }
+  if (!archived && (phase === 'running' || runtimeState === 'running')) {
     if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
     return isEn ? 'In progress' : '正在推进任务';
   }
-  if (phase === 'done' || Number(node?.reportCount || 0) > 0) {
+  if (phase === 'interrupted' || runtimeState === 'interrupted' || outcome === 'interrupted' || outcome === 'cancelled') {
+    return outcome === 'cancelled'
+      ? (isEn ? 'Cancelled' : '已取消')
+      : (isEn ? 'Interrupted' : '已中断');
+  }
+  if (phase === 'stopped' || runtimeState === 'stopped') {
+    if (outcome === 'failed') return isEn ? 'Needs attention' : '遇到卡点待看';
+    return isEn ? 'Stopped' : '已停止';
+  }
+  if (phase === 'error' || outcome === 'failed') return isEn ? 'Needs attention' : '遇到卡点待看';
+  if (!archived && (phase === 'queued' || runtimeState === 'queued')) return isEn ? 'Queued' : '排队等待中';
+  if (phase === 'needs_fix' || reviewStatus === 'needs_fix' || reviewStatus === 'rejected') {
+    return reviewStatus === 'rejected'
+      ? (isEn ? 'Rejected' : '验收未通过')
+      : (isEn ? 'Needs fix' : '待返修');
+  }
+  if (phase === 'done' || (Number(node?.reportCount || 0) > 0 && outcome !== 'failed')) {
     return isEn ? 'Delivered' : '已完成交付';
   }
   if (Number(node?.dispatchCount || 0) > 0) {
@@ -312,12 +341,16 @@ export function buildNodeShortStatus(node, locale = 'zh-CN') {
 export function buildNodeCardSummary(node, locale = 'zh-CN') {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const phase = String(node?.phase || 'idle').toLowerCase();
+  const runtimeState = String(node?.runtimeState || '').toLowerCase();
+  const outcome = String(node?.outcome || '').toLowerCase();
+  const reviewStatus = String(node?.reviewStatus || '').toLowerCase();
+  const archived = Boolean(node?.archived);
 
   if (node?.kind === 'lead') {
     return buildNodeShortStatus(node, locale);
   }
 
-  if (phase === 'running') {
+  if (!archived && (phase === 'running' || runtimeState === 'running')) {
     const goal = extractSubstantiveSummary(node?.latestDispatchRaw || '', '', 40, locale);
     if (node?.liveToolHuman?.short && goal) {
       return clipChars(isEn ? `${node.liveToolHuman.short} · ${goal}` : `${node.liveToolHuman.short}，${goal}`, 48);
@@ -327,21 +360,54 @@ export function buildNodeCardSummary(node, locale = 'zh-CN') {
     return isEn ? 'Working on assigned deliverables.' : '正在按分工目标推进当前产出。';
   }
 
-  if (phase === 'waiting') {
+  if (!archived && (phase === 'waiting' || runtimeState === 'waiting')) {
     const out = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 48, locale);
     if (out) return out;
     return isEn ? 'Paused and waiting for your confirmation.' : '阶段成果已整理好，正在等你确认拍板。';
   }
 
-  if (phase === 'error') {
+  if (phase === 'interrupted' || runtimeState === 'interrupted' || outcome === 'interrupted' || outcome === 'cancelled') {
+    const reason = extractSubstantiveSummary(node?.interruptReasonRaw || node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 48, locale);
+    if (reason) return reason;
+    return outcome === 'cancelled'
+      ? (isEn ? 'Task was cancelled before completion.' : '任务已取消，尚未继续执行。')
+      : (isEn ? 'Execution was interrupted by Lead.' : '执行已被主控中断，等待进一步指令。');
+  }
+
+  if (phase === 'stopped' || runtimeState === 'stopped') {
+    if (outcome === 'failed') {
+      const err = sanitizeHumanText(node?.errorText || node?.latestOutputRaw || '', 48);
+      if (err) return err;
+      return isEn ? 'Stopped after an execution error.' : '执行失败并已停止，建议查看会话。';
+    }
+    const out = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 48, locale);
+    if (out) return out;
+    return isEn ? 'Stopped and not running.' : '当前已停止，不会继续推进。';
+  }
+
+  if (phase === 'error' || outcome === 'failed') {
     const err = sanitizeHumanText(node?.errorText || node?.latestOutputRaw || '', 48);
     if (err) return err;
     return isEn ? 'Execution hit a blocker; open chat to review.' : '执行遇到异常卡点，建议点进会话查看处理。';
   }
 
+  if (!archived && (phase === 'queued' || runtimeState === 'queued')) {
+    const goal = extractSubstantiveSummary(node?.latestDispatchRaw || '', '', 44, locale);
+    if (goal) return clipChars(isEn ? `Queued: ${goal}` : `排队中：${goal}`, 48);
+    return isEn ? 'Queued and waiting to start.' : '已进入任务队列，等待顺序执行。';
+  }
+
+  if (phase === 'needs_fix' || reviewStatus === 'needs_fix' || reviewStatus === 'rejected') {
+    const reviewNote = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 48, locale);
+    if (reviewNote) return reviewNote;
+    return reviewStatus === 'rejected'
+      ? (isEn ? 'Review did not pass; rework required.' : '验收未通过，需按意见调整后再复核。')
+      : (isEn ? 'Changes requested; pending rework.' : '存在待返修项，需修改后重新验收。');
+  }
+
   // Done or idle: extract real substantive deliverable outcome!
-  const outcome = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 48, locale);
-  if (outcome) return outcome;
+  const outcomeSummary = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 48, locale);
+  if (outcomeSummary) return outcomeSummary;
 
   if (node?.relatedDocPath) {
     const docName = String(node.relatedDocPath).split('/').pop();
@@ -356,6 +422,10 @@ export function buildNodeCardSummary(node, locale = 'zh-CN') {
 export function buildNodeHumanSummary(node, locale = 'zh-CN') {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const phase = String(node?.phase || 'idle').toLowerCase();
+  const runtimeState = String(node?.runtimeState || '').toLowerCase();
+  const outcome = String(node?.outcome || '').toLowerCase();
+  const reviewStatus = String(node?.reviewStatus || '').toLowerCase();
+  const archived = Boolean(node?.archived);
 
   if (node?.kind === 'lead') {
     const total = Number(node?.workerCount || 0);
@@ -369,17 +439,49 @@ export function buildNodeHumanSummary(node, locale = 'zh-CN') {
       : `当前统筹 ${total} 位协同成员，点击任意卡片可查看具体产出、文档或直达对应会话。`;
   }
 
-  if (phase === 'running' && node?.liveToolHuman?.detail) {
+  if (!archived && (phase === 'running' || runtimeState === 'running') && node?.liveToolHuman?.detail) {
     const goal = extractSubstantiveSummary(node?.latestDispatchRaw || '', '', 64, locale);
     return goal ? `${node.liveToolHuman.detail}（当前目标：${goal}）` : node.liveToolHuman.detail;
   }
 
+  if (phase === 'interrupted' || runtimeState === 'interrupted' || outcome === 'interrupted' || outcome === 'cancelled') {
+    const reason = extractSubstantiveSummary(node?.interruptReasonRaw || node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 110, locale);
+    if (reason) return reason;
+    return outcome === 'cancelled'
+      ? (isEn ? 'Task was cancelled before finishing.' : '任务已取消，未继续推进。')
+      : (isEn ? 'Task execution was interrupted by Lead.' : '当前执行已被中断，等待主控进一步指示。');
+  }
+
+  if (phase === 'stopped' || runtimeState === 'stopped') {
+    if (outcome === 'failed') {
+      return sanitizeHumanText(node?.errorText || node?.latestOutputRaw || '', 100)
+        || (isEn ? 'Execution failed and stopped.' : '执行失败并已停止，建议直达会话排查。');
+    }
+    const substantiveStop = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 110, locale);
+    return substantiveStop || (isEn ? 'Member is currently stopped.' : '当前成员已停止执行。');
+  }
+
+  if (phase === 'error' || outcome === 'failed') {
+    return sanitizeHumanText(node?.errorText || node?.latestOutputRaw || '', 100) || (isEn ? 'Hit an execution issue.' : '执行遇到异常卡点，建议直达会话查看。');
+  }
+
+  if (phase === 'needs_fix' || reviewStatus === 'needs_fix' || reviewStatus === 'rejected') {
+    const substantiveRev = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 110, locale);
+    if (substantiveRev) return substantiveRev;
+    return reviewStatus === 'rejected'
+      ? (isEn ? 'Review rejected; requires revision before acceptance.' : '验收未通过，请按返修意见修改后重新提交。')
+      : (isEn ? 'Needs fix before final delivery.' : '存在待返修问题，修复完成前不计入已交付。');
+  }
+
+  if (!archived && (phase === 'queued' || runtimeState === 'queued')) {
+    const goal = extractSubstantiveSummary(node?.latestDispatchRaw || '', '', 100, locale);
+    return goal
+      ? (isEn ? `Queued task: ${goal}` : `排队待执行：${goal}`)
+      : (isEn ? 'Queued and waiting to start.' : '已进入执行队列，等待开始。');
+  }
+
   const substantive = extractSubstantiveSummary(node?.latestOutputRaw || '', node?.latestDispatchRaw || '', 110, locale);
   if (substantive) return substantive;
-
-  if (phase === 'error') {
-    return sanitizeHumanText(node?.errorText || '', 100) || (isEn ? 'Hit an execution issue.' : '执行遇到异常卡点，建议直达会话查看。');
-  }
 
   return isEn ? 'Standing by and ready for assignment.' : '已就位待命，随时可接收派单。';
 }
