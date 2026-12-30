@@ -110,7 +110,7 @@ with sync_playwright() as pw:
     enter()
     ordered(side)
     for sid in ['active','queued','ask','children','denied','live']:
-        if sid=='live':main.locator('[data-toggle-node-id=global-chief]').click()
+        if sid=='live':assert card(main,'live').count()==1
         hide(main,sid)
         assert host.evaluate('writes')==[],sid
     for sid in ['gone','arch']:
@@ -181,7 +181,8 @@ with sync_playwright() as pw:
         card(p,'rh').wait_for()
         assert '待处理' in card(p,'rh').inner_text()
         assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-zh'
-        assert not card(p,'quiet').count() and not card(p,'deliver').count()
+        assert not card(p,'quiet').count()
+        assert card(p,'deliver').count()==int(p is main)
         watch(p)
     host.evaluate("()=>{window.slow=true;find('rh').section='snoozed';for(let i=0;i<10;i++)invalidate()}")
     card(main,'rh').wait_for(state='detached',timeout=10000)
@@ -233,7 +234,6 @@ with sync_playwright() as pw:
     side.locator('#wf-scope button').last.click()
     host.evaluate("()=>meta.push({...find('rh'),id:'ancestor',title:'首派来源'},{...find('temp'),id:'nested',title:'追问后子单'})")
     refresh(main)
-    main.locator('[data-toggle-node-id=global-ancestor]').click()
     card(main,'nested').wait_for()
     hide(main,'ancestor')
     assert host.evaluate('writes')==[]
@@ -243,7 +243,6 @@ with sync_playwright() as pw:
     card(side,'rh').wait_for(state='detached',timeout=9000)
     assert host.evaluate('writes')==['rh']
     assert not main.locator('[data-flow-action=open-wrapped]').count()
-    main.locator('[data-toggle-node-id=global-zh]').click()
     hide(main,'deliver')
     assert host.evaluate('writes')==['rh','deliver']
     card(main,'zh').wait_for(state='detached')

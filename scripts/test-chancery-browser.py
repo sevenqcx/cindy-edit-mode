@@ -51,7 +51,7 @@ def run(browser, theme):
         return p.locator('.wf-global').evaluate('e=>[getComputedStyle(e).backgroundImage,getComputedStyle(e).backgroundColor,getComputedStyle(e.querySelector(".wf-card")).backgroundColor]')
     try:
         card('main').wait_for()
-        assert p.locator('.wf-card').count()==4
+        assert p.locator('.wf-card').count()==7
         assert p.locator('header button').count()==2
         assert not p.locator('#wf-scope,#studio-mode-switch,#flow-task-btn,#doc-popover').count()
         assert p.locator('h1').inner_text()=='中书省'
@@ -77,7 +77,7 @@ def run(browser, theme):
         card('second').locator('.wf-role-name').drag_to(card('film').locator('.wf-role-name'))
         assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-second'
         lock.click()
-        for sid in ['main','second','third','job','film']:toggle(sid)
+        assert p.locator('[data-toggle-node-id][aria-expanded=true]').count()==5
         qa=card('qa').locator('.wf-role-name')
         assert qa.inner_text()=='开发 · jianying' and qa.get_attribute('title')=='Worker · developer · jianying'
         seal=p.locator('.wf-approve-seal')
@@ -89,7 +89,7 @@ def run(browser, theme):
         p.locator('.wf-drawer-dismiss-btn').click()
         assert not qa.count()
         p.reload()
-        toggle('main')
+        card('job').wait_for()
         assert not qa.count()
         p.locator('[data-flow-action=open-wrapped]').click()
         p.locator('[data-restore-node-id=global-qa]').click()
@@ -105,7 +105,6 @@ def run(browser, theme):
         p.locator('[data-flow-action=merge-confirm]').click()
         resident.wait_for_function('writes.length===1 && queue.length===1',timeout=4000)
         close()
-        toggle('film')
         p.locator('.wf-approve-seal').click()
         p.locator('.wf-approval-opt').first.click()
         p.locator('[data-flow-action=interaction-submit-question]').click()

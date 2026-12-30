@@ -9,7 +9,7 @@
   "version": "3.17.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "中书省换用双色导航图标。两处全局画布按创建先后排列，保留手动顺序。总控卡显示完整名称和进度，点击同级协同和工单汇总可逐层展开。",
+  "releaseNotes": "中书省换用双色导航图标，默认展开全树并居中适配，刷新保留手动折叠。右侧全局仍默认只显示顶层。两处全局画布按创建先后排列，保留手动顺序。总控卡显示完整名称和进度，点击同级协同和工单汇总可逐层展开。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,

@@ -652,7 +652,7 @@
           const rows = queueRows(q, index);
           if (!rows) throw Error();
           const n = nodes.get(t.id);
-          if (q.current_action_summary && !n.cardSummary) n.cardSummary = q.current_action_summary;
+          if (!t.action?.trim() && q.current_action_summary?.trim()) n.cardSummary = q.current_action_summary.trim();
           if (!t.phase && !n.pendingInteractions.length) {
             n.phase = phase(q.phase) || n.phase;
             if (q.active && !live(n.phase)) n.phase = "running";

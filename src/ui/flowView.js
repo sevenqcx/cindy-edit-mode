@@ -1,6 +1,6 @@
 import { sharedCanvas } from './sharedCanvas.js';
 import { workerName } from '../flow/workerName.js';
-import { GLOBAL_KEY, globalCanvas, revealAncestors, branchSummary, mergeRootOrder } from '../flow/globalCanvas.js';
+import { GLOBAL_KEY, globalCanvas, revealAncestors, branchSummary, mergeRootOrder, expandedParents, fitForest } from '../flow/globalCanvas.js';
 import { summarizeFeed } from '../flow/feedText.js';
 import { createOverviewView, overviewWires } from './overviewView.js';
 // Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
@@ -655,6 +655,8 @@ export function createFlowViewController({
     globalOnly,
     global: globalOnly,
     globalExpanded: new Set(),
+    foldedParents: new Set(),
+    autoFit: globalOnly,
     active: false,
     sessionId: '',
     selectedSessionId: '',
@@ -2298,7 +2300,21 @@ export function createFlowViewController({
     return subEl;
   }
 
+  function fitChancery() {
+    if (!globalOnly || !state.autoFit) return;
+    const viewport=stageEl.querySelector('.wf-global .wf-viewport');
+    const forest=viewport?.querySelector('.wf-forest');
+    if (!forest || !forest.querySelector('.wf-card')) return;
+    const fit=fitForest(viewport.clientWidth,viewport.clientHeight,forest.offsetWidth,forest.offsetHeight,
+      !!stageEl.querySelector('.flow-dock'));
+    if (!fit) return;
+    Object.assign(state,fit);
+    applyWorldTransform();
+  }
+
   function applyWorldTransform() {
+    const reset=globalOnly && stageEl.querySelector('.wf-fit-reset');
+    if (reset) reset.hidden=state.autoFit;
     const world = stageEl.querySelector('.wf-world');
     if (world) {
       world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
@@ -2394,7 +2410,8 @@ export function createFlowViewController({
       }
       void syncCanvas({wake,dismissed,observed});
     }
-    for (const id of wokenIds) revealAncestors(id,raw.links,state.globalExpanded);
+    if (globalOnly) state.globalExpanded=expandedParents(raw?.links || [],state.foldedParents);
+    else for (const id of wokenIds) revealAncestors(id,raw.links,state.globalExpanded);
     const view=raw && globalCanvas(raw,snapshot.workers,state.globalExpanded,readSavedOrder(GLOBAL_KEY));
     const nodes=view?.nodes || [];
     if (view && state.selectedNodeId && !nodes.some(n=>n.id===state.selectedNodeId)) {
@@ -2406,6 +2423,15 @@ export function createFlowViewController({
       resetCanvasDomRefs();
       stageEl.innerHTML='<div class="flow-canvas-shell wf-global" data-flow-canvas="1"><div class="wf-viewport"><div class="wf-world"><svg class="wf-wires-svg" aria-hidden="true"></svg><div class="wf-forest"></div></div></div><div class="wf-overlays-host"></div></div>';
       shell=stageEl.querySelector('.wf-global');
+      if (globalOnly) {
+        const fit=document.createElement('button');
+        fit.className='flow-dock-btn wf-fit-reset';
+        fit.type='button';
+        fit.dataset.flowAction='fit-view';
+        fit.hidden=true;
+        fit.innerHTML=uiIcon('fit',14)+'<span>'+esc(tr().fitBtn)+'</span>';
+        shell.append(fit);
+      }
     }
     shell.classList.toggle('is-narrow',width<540);
     shell.classList.toggle('is-wide',width>=540);
@@ -2439,6 +2465,8 @@ export function createFlowViewController({
       host.innerHTML=overlay;
       restoreOverlayFocus(host,saved);
     }
+    if (globalOnly && !nodes.length) shell.querySelector('.wf-world').style.transform='';
+    else fitChancery();
     syncElapsedTicker(tiers);
   }
 
@@ -3019,6 +3047,7 @@ export function createFlowViewController({
         if (state.active) render();
       } else if (state.active && currentTiers && !currentTiers.empty) {
         paintWires(currentTiers, { topologyKey: currentTopologyKey });
+        fitChancery();
       }
     });
     resizeObserver.observe(stageEl);
@@ -3294,6 +3323,7 @@ export function createFlowViewController({
 
   listen(window, 'pointermove', (e) => {
     if (!dragging) return;
+    state.autoFit=false;
     state.panX = ox + (e.clientX - sx);
     state.panY = oy + (e.clientY - sy);
     applyWorldTransform();
@@ -3310,6 +3340,18 @@ export function createFlowViewController({
     if (!state.active || !e.target.closest('[data-flow-canvas="1"]')) return;
     if (e.target.closest('.flow-drawer, .wf-feed-modal')) return;
     e.preventDefault();
+    if (globalOnly) {
+      // Scale around the pointer so even a wide tree can be inspected in place.
+      const viewport=stageEl.querySelector('.wf-viewport').getBoundingClientRect();
+      const scale=Math.max(0.01,Math.min(2,state.scale*(e.deltaY<0?1.14:1/1.14)));
+      const ratio=scale/state.scale;
+      state.panX+=(e.clientX-viewport.left-state.panX)*(1-ratio);
+      state.panY+=(e.clientY-viewport.top-state.panY)*(1-ratio);
+      state.scale=scale;
+      state.autoFit=false;
+      applyWorldTransform();
+      return;
+    }
     const step = e.deltaY < 0 ? 0.08 : -0.08;
     state.scale = Math.max(0.68, Math.min(1.45, Number((state.scale + step).toFixed(2))));
     applyWorldTransform();
@@ -3420,7 +3462,9 @@ export function createFlowViewController({
       if (node && Array.isArray(node.children) && node.children.length > 0) {
         if (state.global) {
           const focused=document.activeElement===el;
-          if (!state.globalExpanded.delete(nid)) state.globalExpanded.add(nid);
+          if (globalOnly) {
+            if (!state.foldedParents.delete(nid)) state.foldedParents.add(nid);
+          } else if (!state.globalExpanded.delete(nid)) state.globalExpanded.add(nid);
           render();
           if (focused) stageEl.querySelector('[data-toggle-node-id="'+CSS.escape(nid)+'"]')?.focus({preventScroll:true});
           return;
@@ -3526,7 +3570,7 @@ export function createFlowViewController({
         const archived=dismissStore.readMap(GLOBAL_KEY)[nid]?.card?.archived;
         if (dismissStore.restoreNode(GLOBAL_KEY,nid)) {
           void syncCanvas({dismissed:{[nid]:dismissStore.readMap(GLOBAL_KEY)[nid]}});
-          revealAncestors(nid,state.overview?.links || [],state.globalExpanded);
+          if (!globalOnly) revealAncestors(nid,state.overview?.links || [],state.globalExpanded);
           state.wrappedDrawerOpen=false;
           render();
           onToast(archived ? txt.restoredArchived : txt.restoredToast,1700);
@@ -3792,6 +3836,11 @@ export function createFlowViewController({
     }
 
     if (act === 'fit-view') {
+      if (globalOnly) {
+        state.autoFit=true;
+        fitChancery();
+        return;
+      }
       state.panX = 0;
       state.panY = 0;
       state.scale = 1;

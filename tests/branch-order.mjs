@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {globalCanvas,branchSummary,mergeRootOrder} from '../src/flow/globalCanvas.js';
+import {globalCanvas,branchSummary,mergeRootOrder,expandedParents,fitForest} from '../src/flow/globalCanvas.js';
 const row=(id,createdAt,kind='ticket',phase='running')=>({id,sessionId:id,kind,phase,createdAt});
 const nodes=[row('z',1,'session'),row('partner',2,'partner'),row('a',3,'session'),
   row('t2',6),row('t1',4),row('w2',7,'worker'),row('w1',5,'worker'),
@@ -25,3 +25,17 @@ assert.deepEqual(mergeRootOrder(['a','hidden','z'],['z','a','partner']),['z','hi
 assert.equal(branchSummary({children:nodes.slice(3,5)}).label,'2 个工单正在运行中');
 assert.equal(branchSummary({children:nodes.slice(5,7)}).label,'2 个协同正在运行中');
 console.log('Creation order, hidden slots, direct counts and deeper alerts PASS');
+
+const folded=new Set(['t1']);
+assert.deepEqual([...expandedParents(links,folded)],['z']);
+assert.deepEqual([...expandedParents([...links,['w1','extra']],folded)],['z','w1']);
+assert.equal(globalCanvas({links,merges:[]},nodes,new Set()).nodes.length,3);
+assert.equal(globalCanvas({links,merges:[]},nodes,expandedParents(links,new Set())).nodes.length,nodes.length);
+assert.deepEqual(fitForest(0,0,100,100),null);
+for(const [width,height,w,h] of [[1300,840,4536,946],[1400,850,682,2120],[1024,768,244,215]]) {
+  const {scale,panX,panY}=fitForest(width,height,w,h);
+  assert(scale>0 && scale<=1 && panX>=23 && panY>=23);
+  assert(Math.abs(2*panX+scale*w-width)<0.01 && Math.abs(2*panY+scale*h-height)<0.01);
+}
+assert.match(branchSummary({children:[{...row('work',1,'ticket','done'),section:'working'}]}).detail,/进行中/);
+console.log('Chancery full expansion, manual folds, sidebar isolation, fit bounds and working badge PASS');

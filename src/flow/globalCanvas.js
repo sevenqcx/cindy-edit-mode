@@ -92,7 +92,7 @@ export function branchSummary(node,en=false) {
   for (const n of children) {
     const phase=approvalCount(n)?'waiting':n.phase==='running' && n.isCoordinating?'coordinating':
       ['done','idle'].includes(n.phase) && (n.inbox || n.attention || n.unread || n.hasPendingTasks)?'pending':
-      n.phase==='idle' && n.section==='working'?'working':n.phase;
+      ['idle','done'].includes(n.phase) && n.section==='working'?'working':n.phase;
     counts.set(phase,(counts.get(phase)||0)+1);
   }
   const labels=[
@@ -120,4 +120,18 @@ export function branchSummary(node,en=false) {
   const suffix=running ? (en?' running':'正在运行中') : '';
   return {label:kinds+suffix,kinds,suffix,
     detail:[...alerts,detail].filter(Boolean).join(' · '),live:running || counts.has('queued') || counts.has('running')};
+}
+
+// Chancery tracks the exceptions to full expansion, never a snapshot of
+// today's parents. New branches therefore open without disturbing a fold.
+export function expandedParents(links,folded) {
+  return new Set(links.map(([from])=>from).filter(id=>!folded.has(id)));
+}
+
+export function fitForest(width,height,contentWidth,contentHeight,dock=false) {
+  if (![width,height,contentWidth,contentHeight].every(n=>Number.isFinite(n) && n>0)) return null;
+  const pad=Math.min(24,width/12,height/12);
+  const usable=height-(dock?Math.min(52,height/5):0);
+  const scale=Math.min(1,(width-2*pad)/contentWidth,(usable-2*pad)/contentHeight);
+  return {scale,panX:(width-contentWidth*scale)/2,panY:(usable-contentHeight*scale)/2};
 }
