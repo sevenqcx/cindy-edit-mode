@@ -185,28 +185,53 @@
   function buildNodeShortStatus(node, locale = "zh-CN") {
     const isEn = String(locale || "").toLowerCase().startsWith("en");
     const phase = String(node?.phase || "idle").toLowerCase();
+    const runtimeState = String(node?.runtimeState || "").toLowerCase();
+    const outcome = String(node?.outcome || "").toLowerCase();
+    const reviewStatus = String(node?.reviewStatus || "").toLowerCase();
+    const archived = Boolean(node?.archived);
     if (node?.kind === "lead") {
       const total = Number(node?.workerCount || 0);
       const active = Number(node?.runningWorkerCount || 0);
+      const queued = Number(node?.queuedWorkerCount || 0);
       const waiting = Number(node?.waitingWorkerCount || 0);
+      const needsFix = Number(node?.needsFixWorkerCount || 0);
+      const failed = Number(node?.failedWorkerCount || 0);
+      const interrupted = Number(node?.interruptedWorkerCount || 0);
       const done = Number(node?.doneWorkerCount || 0);
       if (total === 0) return isEn ? "Ready to coordinate" : "\u7B49\u5F85\u53D1\u8D77\u534F\u540C";
-      if (active === 0 && waiting === 0 && done === total) {
+      if (active === 0 && queued === 0 && waiting === 0 && needsFix === 0 && failed === 0 && interrupted === 0 && done === total) {
         return isEn ? `${total} members \xB7 All delivered` : `${total} \u4F4D\u6210\u5458 \xB7 \u5168\u90E8\u5DF2\u4EA4\u4ED8`;
       }
       const parts = [];
       if (active > 0) parts.push(isEn ? `${active} active` : `${active} \u8FDB\u884C\u4E2D`);
+      if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} \u6392\u961F\u4E2D`);
       if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} \u5F85\u786E\u8BA4`);
+      if (needsFix > 0) parts.push(isEn ? `${needsFix} needs fix` : `${needsFix} \u5F85\u8FD4\u4FEE`);
+      if (failed > 0) parts.push(isEn ? `${failed} failed` : `${failed} \u5931\u8D25`);
+      if (interrupted > 0) parts.push(isEn ? `${interrupted} stopped` : `${interrupted} \u5DF2\u4E2D\u65AD`);
       if (done > 0) parts.push(isEn ? `${done} delivered` : `${done} \u5DF2\u4EA4\u4ED8`);
       return parts.join(" \xB7 ") || (isEn ? `${total} members` : `\u5171 ${total} \u4F4D\u6210\u5458`);
     }
-    if (phase === "error") return isEn ? "Needs attention" : "\u9047\u5230\u5361\u70B9\u5F85\u770B";
-    if (phase === "waiting") return isEn ? "Needs sign-off" : "\u7B49\u4F60\u786E\u8BA4\u62CD\u677F";
-    if (phase === "running") {
+    if (!archived && (phase === "waiting" || runtimeState === "waiting")) {
+      return isEn ? "Needs sign-off" : "\u7B49\u4F60\u786E\u8BA4\u62CD\u677F";
+    }
+    if (!archived && (phase === "running" || runtimeState === "running")) {
       if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
       return isEn ? "In progress" : "\u6B63\u5728\u63A8\u8FDB\u4EFB\u52A1";
     }
-    if (phase === "done" || Number(node?.reportCount || 0) > 0) {
+    if (phase === "interrupted" || runtimeState === "interrupted" || outcome === "interrupted" || outcome === "cancelled") {
+      return outcome === "cancelled" ? isEn ? "Cancelled" : "\u5DF2\u53D6\u6D88" : isEn ? "Interrupted" : "\u5DF2\u4E2D\u65AD";
+    }
+    if (phase === "stopped" || runtimeState === "stopped") {
+      if (outcome === "failed") return isEn ? "Needs attention" : "\u9047\u5230\u5361\u70B9\u5F85\u770B";
+      return isEn ? "Stopped" : "\u5DF2\u505C\u6B62";
+    }
+    if (phase === "error" || outcome === "failed") return isEn ? "Needs attention" : "\u9047\u5230\u5361\u70B9\u5F85\u770B";
+    if (!archived && (phase === "queued" || runtimeState === "queued")) return isEn ? "Queued" : "\u6392\u961F\u7B49\u5F85\u4E2D";
+    if (phase === "needs_fix" || reviewStatus === "needs_fix" || reviewStatus === "rejected") {
+      return reviewStatus === "rejected" ? isEn ? "Rejected" : "\u9A8C\u6536\u672A\u901A\u8FC7" : isEn ? "Needs fix" : "\u5F85\u8FD4\u4FEE";
+    }
+    if (phase === "done" || Number(node?.reportCount || 0) > 0 && outcome !== "failed") {
       return isEn ? "Delivered" : "\u5DF2\u5B8C\u6210\u4EA4\u4ED8";
     }
     if (Number(node?.dispatchCount || 0) > 0) {
@@ -217,10 +242,14 @@
   function buildNodeCardSummary(node, locale = "zh-CN") {
     const isEn = String(locale || "").toLowerCase().startsWith("en");
     const phase = String(node?.phase || "idle").toLowerCase();
+    const runtimeState = String(node?.runtimeState || "").toLowerCase();
+    const outcome = String(node?.outcome || "").toLowerCase();
+    const reviewStatus = String(node?.reviewStatus || "").toLowerCase();
+    const archived = Boolean(node?.archived);
     if (node?.kind === "lead") {
       return buildNodeShortStatus(node, locale);
     }
-    if (phase === "running") {
+    if (!archived && (phase === "running" || runtimeState === "running")) {
       const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 40, locale);
       if (node?.liveToolHuman?.short && goal) {
         return clipChars(isEn ? `${node.liveToolHuman.short} \xB7 ${goal}` : `${node.liveToolHuman.short}\uFF0C${goal}`, 48);
@@ -229,18 +258,43 @@
       if (goal) return clipChars(isEn ? `Working on: ${goal}` : `\u6B63\u5728\u63A8\u8FDB\uFF1A${goal}`, 48);
       return isEn ? "Working on assigned deliverables." : "\u6B63\u5728\u6309\u5206\u5DE5\u76EE\u6807\u63A8\u8FDB\u5F53\u524D\u4EA7\u51FA\u3002";
     }
-    if (phase === "waiting") {
+    if (!archived && (phase === "waiting" || runtimeState === "waiting")) {
       const out = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
       if (out) return out;
       return isEn ? "Paused and waiting for your confirmation." : "\u9636\u6BB5\u6210\u679C\u5DF2\u6574\u7406\u597D\uFF0C\u6B63\u5728\u7B49\u4F60\u786E\u8BA4\u62CD\u677F\u3002";
     }
-    if (phase === "error") {
+    if (phase === "interrupted" || runtimeState === "interrupted" || outcome === "interrupted" || outcome === "cancelled") {
+      const reason = extractSubstantiveSummary(node?.interruptReasonRaw || node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
+      if (reason) return reason;
+      return outcome === "cancelled" ? isEn ? "Task was cancelled before completion." : "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u5C1A\u672A\u7EE7\u7EED\u6267\u884C\u3002" : isEn ? "Execution was interrupted by Lead." : "\u6267\u884C\u5DF2\u88AB\u4E3B\u63A7\u4E2D\u65AD\uFF0C\u7B49\u5F85\u8FDB\u4E00\u6B65\u6307\u4EE4\u3002";
+    }
+    if (phase === "stopped" || runtimeState === "stopped") {
+      if (outcome === "failed") {
+        const err = sanitizeHumanText(node?.errorText || node?.latestOutputRaw || "", 48);
+        if (err) return err;
+        return isEn ? "Stopped after an execution error." : "\u6267\u884C\u5931\u8D25\u5E76\u5DF2\u505C\u6B62\uFF0C\u5EFA\u8BAE\u67E5\u770B\u4F1A\u8BDD\u3002";
+      }
+      const out = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
+      if (out) return out;
+      return isEn ? "Stopped and not running." : "\u5F53\u524D\u5DF2\u505C\u6B62\uFF0C\u4E0D\u4F1A\u7EE7\u7EED\u63A8\u8FDB\u3002";
+    }
+    if (phase === "error" || outcome === "failed") {
       const err = sanitizeHumanText(node?.errorText || node?.latestOutputRaw || "", 48);
       if (err) return err;
       return isEn ? "Execution hit a blocker; open chat to review." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\u5361\u70B9\uFF0C\u5EFA\u8BAE\u70B9\u8FDB\u4F1A\u8BDD\u67E5\u770B\u5904\u7406\u3002";
     }
-    const outcome = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
-    if (outcome) return outcome;
+    if (!archived && (phase === "queued" || runtimeState === "queued")) {
+      const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 44, locale);
+      if (goal) return clipChars(isEn ? `Queued: ${goal}` : `\u6392\u961F\u4E2D\uFF1A${goal}`, 48);
+      return isEn ? "Queued and waiting to start." : "\u5DF2\u8FDB\u5165\u4EFB\u52A1\u961F\u5217\uFF0C\u7B49\u5F85\u987A\u5E8F\u6267\u884C\u3002";
+    }
+    if (phase === "needs_fix" || reviewStatus === "needs_fix" || reviewStatus === "rejected") {
+      const reviewNote = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
+      if (reviewNote) return reviewNote;
+      return reviewStatus === "rejected" ? isEn ? "Review did not pass; rework required." : "\u9A8C\u6536\u672A\u901A\u8FC7\uFF0C\u9700\u6309\u610F\u89C1\u8C03\u6574\u540E\u518D\u590D\u6838\u3002" : isEn ? "Changes requested; pending rework." : "\u5B58\u5728\u5F85\u8FD4\u4FEE\u9879\uFF0C\u9700\u4FEE\u6539\u540E\u91CD\u65B0\u9A8C\u6536\u3002";
+    }
+    const outcomeSummary = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
+    if (outcomeSummary) return outcomeSummary;
     if (node?.relatedDocPath) {
       const docName = String(node.relatedDocPath).split("/").pop();
       return isEn ? `Delivered document ${docName}` : `\u5DF2\u6574\u7406\u5E76\u4EA7\u51FA\u6587\u7A3F\u300A${docName}\u300B`;
@@ -250,6 +304,10 @@
   function buildNodeHumanSummary(node, locale = "zh-CN") {
     const isEn = String(locale || "").toLowerCase().startsWith("en");
     const phase = String(node?.phase || "idle").toLowerCase();
+    const runtimeState = String(node?.runtimeState || "").toLowerCase();
+    const outcome = String(node?.outcome || "").toLowerCase();
+    const reviewStatus = String(node?.reviewStatus || "").toLowerCase();
+    const archived = Boolean(node?.archived);
     if (node?.kind === "lead") {
       const total = Number(node?.workerCount || 0);
       if (total === 0) {
@@ -257,15 +315,36 @@
       }
       return isEn ? `Coordinating ${total} team member(s). Select any card to inspect deliverables or jump to its chat.` : `\u5F53\u524D\u7EDF\u7B79 ${total} \u4F4D\u534F\u540C\u6210\u5458\uFF0C\u70B9\u51FB\u4EFB\u610F\u5361\u7247\u53EF\u67E5\u770B\u5177\u4F53\u4EA7\u51FA\u3001\u6587\u6863\u6216\u76F4\u8FBE\u5BF9\u5E94\u4F1A\u8BDD\u3002`;
     }
-    if (phase === "running" && node?.liveToolHuman?.detail) {
+    if (!archived && (phase === "running" || runtimeState === "running") && node?.liveToolHuman?.detail) {
       const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 64, locale);
       return goal ? `${node.liveToolHuman.detail}\uFF08\u5F53\u524D\u76EE\u6807\uFF1A${goal}\uFF09` : node.liveToolHuman.detail;
     }
+    if (phase === "interrupted" || runtimeState === "interrupted" || outcome === "interrupted" || outcome === "cancelled") {
+      const reason = extractSubstantiveSummary(node?.interruptReasonRaw || node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 110, locale);
+      if (reason) return reason;
+      return outcome === "cancelled" ? isEn ? "Task was cancelled before finishing." : "\u4EFB\u52A1\u5DF2\u53D6\u6D88\uFF0C\u672A\u7EE7\u7EED\u63A8\u8FDB\u3002" : isEn ? "Task execution was interrupted by Lead." : "\u5F53\u524D\u6267\u884C\u5DF2\u88AB\u4E2D\u65AD\uFF0C\u7B49\u5F85\u4E3B\u63A7\u8FDB\u4E00\u6B65\u6307\u793A\u3002";
+    }
+    if (phase === "stopped" || runtimeState === "stopped") {
+      if (outcome === "failed") {
+        return sanitizeHumanText(node?.errorText || node?.latestOutputRaw || "", 100) || (isEn ? "Execution failed and stopped." : "\u6267\u884C\u5931\u8D25\u5E76\u5DF2\u505C\u6B62\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u6392\u67E5\u3002");
+      }
+      const substantiveStop = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 110, locale);
+      return substantiveStop || (isEn ? "Member is currently stopped." : "\u5F53\u524D\u6210\u5458\u5DF2\u505C\u6B62\u6267\u884C\u3002");
+    }
+    if (phase === "error" || outcome === "failed") {
+      return sanitizeHumanText(node?.errorText || node?.latestOutputRaw || "", 100) || (isEn ? "Hit an execution issue." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\u5361\u70B9\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u67E5\u770B\u3002");
+    }
+    if (phase === "needs_fix" || reviewStatus === "needs_fix" || reviewStatus === "rejected") {
+      const substantiveRev = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 110, locale);
+      if (substantiveRev) return substantiveRev;
+      return reviewStatus === "rejected" ? isEn ? "Review rejected; requires revision before acceptance." : "\u9A8C\u6536\u672A\u901A\u8FC7\uFF0C\u8BF7\u6309\u8FD4\u4FEE\u610F\u89C1\u4FEE\u6539\u540E\u91CD\u65B0\u63D0\u4EA4\u3002" : isEn ? "Needs fix before final delivery." : "\u5B58\u5728\u5F85\u8FD4\u4FEE\u95EE\u9898\uFF0C\u4FEE\u590D\u5B8C\u6210\u524D\u4E0D\u8BA1\u5165\u5DF2\u4EA4\u4ED8\u3002";
+    }
+    if (!archived && (phase === "queued" || runtimeState === "queued")) {
+      const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 100, locale);
+      return goal ? isEn ? `Queued task: ${goal}` : `\u6392\u961F\u5F85\u6267\u884C\uFF1A${goal}` : isEn ? "Queued and waiting to start." : "\u5DF2\u8FDB\u5165\u6267\u884C\u961F\u5217\uFF0C\u7B49\u5F85\u5F00\u59CB\u3002";
+    }
     const substantive = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 110, locale);
     if (substantive) return substantive;
-    if (phase === "error") {
-      return sanitizeHumanText(node?.errorText || "", 100) || (isEn ? "Hit an execution issue." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\u5361\u70B9\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u67E5\u770B\u3002");
-    }
     return isEn ? "Standing by and ready for assignment." : "\u5DF2\u5C31\u4F4D\u5F85\u547D\uFF0C\u968F\u65F6\u53EF\u63A5\u6536\u6D3E\u5355\u3002";
   }
   function classifyNodeStage(node) {
@@ -380,6 +459,9 @@
     "create_workers",
     "send_to_worker",
     "interrupt_worker",
+    "stop_worker",
+    "cancel_worker",
+    "kill_worker",
     "list_workers",
     "read_worker",
     "worker_status",
@@ -413,6 +495,8 @@
   var RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1e3;
   var CROSS_SESSION_GRACE_MS = 15 * 60 * 1e3;
   var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
+  var INDEX_BACKOFF_STEPS_MS = [2e3, 4e3, 8e3, 15e3];
+  var MAX_TURN_COUNT_PAGES = 12;
   var DEFAULT_FLOW_PRESETS = [
     {
       id: "agile-trio",
@@ -530,23 +614,65 @@
     return { role: trimmed, label: "" };
   }
   function mapPhaseString(phase) {
-    const p = String(phase || "").toLowerCase();
+    const p = String(phase || "").toLowerCase().trim();
     if (p === "running" || p === "working" || p === "streaming" || p === "active" || p === "provisioning") return "running";
-    if (p === "waiting-permission" || p === "waiting-answer" || p === "waiting" || p === "approval" || p === "needs-interaction") return "waiting";
+    if (p === "queued" || p === "pending" || p === "enqueued") return "queued";
+    if (p === "waiting-permission" || p === "waiting-answer" || p === "waiting" || p === "approval" || p === "needs-interaction" || p === "awaiting") return "waiting";
+    if (p === "interrupted" || p === "cancelled" || p === "canceled" || p === "aborted") return "interrupted";
+    if (p === "stopped" || p === "halted" || p === "terminated" || p === "paused") return "stopped";
     if (p === "error" || p === "failed" || p === "errored" || p === "usage-limit") return "error";
-    if (p === "done" || p === "completed" || p === "finished") return "done";
-    if (p === "idle" || p === "stopped") return "idle";
+    if (p === "done" || p === "completed" || p === "finished" || p === "succeeded") return "done";
+    if (p === "idle" || p === "ready") return "idle";
+    return "";
+  }
+  function extractExplicitPhaseFromRecord(rec) {
+    if (!rec || typeof rec !== "object") return "";
+    const act = rec.activity && typeof rec.activity === "object" ? rec.activity : null;
+    const fromAct = mapPhaseString(act?.phase || act?.status || "");
+    if (fromAct) return fromAct;
+    const fromPhase = mapPhaseString(rec.phase || "");
+    if (fromPhase) return fromPhase;
+    const st = String(rec.status || "").toLowerCase().trim();
+    if (st && st !== "active") {
+      return mapPhaseString(st);
+    }
     return "";
   }
   function normalizePhase(rawPhase, liveStateEntry) {
     if (liveStateEntry && liveStateEntry.state) {
-      const s = liveStateEntry.state;
-      const act = s.activity && typeof s.activity === "object" ? s.activity : null;
-      const cand = act && (act.phase || act.status) || s.phase || s.status || "";
-      const norm = mapPhaseString(cand);
+      const norm = extractExplicitPhaseFromRecord(liveStateEntry.state);
       if (norm) return norm;
     }
     return mapPhaseString(rawPhase) || "idle";
+  }
+  function normalizeExplicitOutcome(raw) {
+    const s = String(raw || "").toLowerCase().trim();
+    if (s === "failed" || s === "error" || s === "errored") return "failed";
+    if (s === "cancelled" || s === "canceled" || s === "aborted") return "cancelled";
+    if (s === "interrupted") return "interrupted";
+    if (s === "succeeded" || s === "done" || s === "completed" || s === "finished" || s === "ok" || s === "passed") return "succeeded";
+    return null;
+  }
+  function classifyReportReview(text, receiptStatus = "", explicitReview = "") {
+    const rev = String(explicitReview || "").toLowerCase().trim();
+    if (rev === "passed" || rev === "approved") return "passed";
+    if (rev === "needs_fix" || rev === "changes_requested") return "needs_fix";
+    if (rev === "rejected") return "rejected";
+    const st = String(receiptStatus || "").toLowerCase().trim();
+    if (st === "rejected") return "rejected";
+    if (st === "needs_fix" || st === "changes_requested") return "needs_fix";
+    if (st === "passed" || st === "approved") return "passed";
+    const head = String(text || "").slice(0, 500);
+    if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:驳回|拒绝|否决|REJECTED\b)/i.test(head)) {
+      return "rejected";
+    }
+    if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:需修复|待修复|待返修|不通过|未通过|打回)|^[^\n]{0,48}(?:需修复|待修复|待返修|不通过|未通过|打回返修|REJECTED\b|CHANGES_REQUESTED\b)/im.test(head)) {
+      return "needs_fix";
+    }
+    if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:通过|验收通过|审查通过|批准|PASSED\b|APPROVED\b|LGTM\b)/i.test(head)) {
+      return "passed";
+    }
+    return null;
   }
   function extractNormalizedToolCall(content) {
     if (!content || typeof content !== "object") return null;
@@ -695,16 +821,26 @@
       const workerId = headerMatch?.[2]?.trim() || origin?.workerId || contentObj?.workerId || "";
       const senderSessionId = parseScopedSessionId(rawSenderSid).rawSessionId;
       const senderLabel = origin && typeof origin.senderLabel === "string" && origin.senderLabel.trim() || (headerMatch?.[1] ? headerMatch[1].trim() : "");
-      const failed = Boolean(msg.isError || contentObj?.isError) || [origin?.outcome, contentObj?.outcome, msg.agentMeta?.outcome].some((v) => v === "failed" || v === "error");
+      const explicitStatus = String(
+        structuredReceiptStatus(msg) || origin?.outcome || contentObj?.outcome || msg.agentMeta?.outcome || origin?.status || ""
+      ).toLowerCase();
+      const explicitReview = String(
+        origin?.reviewStatus || origin?.review_status || contentObj?.reviewStatus || contentObj?.review_status || msg.agentMeta?.reviewStatus || msg.agentMeta?.review_status || ""
+      ).toLowerCase();
+      const failed = Boolean(msg.isError || contentObj?.isError) || ["failed", "error"].includes(explicitStatus);
+      const interrupted = ["interrupted", "cancelled", "canceled"].includes(explicitStatus);
+      const blocked = explicitStatus === "blocked";
       return [{
         senderSessionId,
         workerId,
         senderLabel,
         text: text || wireText,
         failed,
-        blocked: false,
+        interrupted,
+        blocked,
         hasReceipt: true,
-        receiptStatus: failed ? "failed" : "done",
+        receiptStatus: explicitStatus || (failed ? "failed" : "done"),
+        reviewStatus: explicitReview || "",
         reportKind: "worker",
         stamp: flowStamp(text) || flowStamp(wireText)
       }];
@@ -722,7 +858,11 @@
       const receiptStatus = String(
         receipt?.status || statusField || origin?.status || receiptTextMatch?.[1] || ""
       ).toLowerCase();
+      const explicitReview = String(
+        receipt?.reviewStatus || receipt?.review_status || origin?.reviewStatus || origin?.review_status || msg.agentMeta?.reviewStatus || msg.agentMeta?.review_status || ""
+      ).toLowerCase();
       const failed = Boolean(msg.isError || contentObj?.isError) || receiptStatus === "failed" || receiptStatus === "error";
+      const interrupted = ["interrupted", "cancelled", "canceled"].includes(receiptStatus);
       const blocked = receiptStatus === "blocked";
       const displayText = typeof msg.agentMeta?.displayText === "string" && msg.agentMeta.displayText.trim() ? msg.agentMeta.displayText.trim() : typeof contentObj?.displayText === "string" && contentObj.displayText.trim() ? contentObj.displayText.trim() : combinedText;
       return [{
@@ -731,10 +871,12 @@
         senderLabel,
         text: displayText,
         failed,
+        interrupted,
         blocked,
         hasReceipt: Boolean(receipt || receiptTextMatch || statusField),
         hasPartnerTag: Boolean(partnerMatch),
         receiptStatus: receiptStatus || (failed ? "failed" : "done"),
+        reviewStatus: explicitReview || "",
         reportKind: "session",
         stamp: flowStamp(displayText)
       }];
@@ -800,12 +942,13 @@
   }
   function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = {}) {
     if (!node || node.kind === "lead") return false;
-    if (!node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)) {
+    const hasNewerActiveDispatch = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0) && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0) && !["stopped", "interrupted", "error"].includes(node.phase);
+    if (hasNewerActiveDispatch) {
       return false;
     }
-    if (node.phase === "running" || !node.archived && Number(node.queuedCount || 0) > 0) return false;
-    if (Array.isArray(node.pendingInteractions) && node.pendingInteractions.length > 0) return false;
-    if (node.phase === "waiting" || node.phase === "error" || node.lastReportStatus === "blocked" || node.lastReportStatus === "needs_fix") {
+    if (!node.archived && (node.phase === "running" || node.phase === "queued" || Number(node.queuedCount || 0) > 0)) return false;
+    if (!node.archived && Array.isArray(node.pendingInteractions) && node.pendingInteractions.length > 0) return false;
+    if (!node.archived && node.phase === "waiting" || node.phase === "error" || node.phase === "needs_fix" || !node.archived && (node.phase === "interrupted" || node.phase === "stopped") || node.outcome === "failed" || node.reviewStatus === "needs_fix" || node.reviewStatus === "rejected" || !node.archived && node.lastReportStatus === "blocked" || node.lastReportStatus === "needs_fix" || node.lastReportStatus === "rejected") {
       return false;
     }
     if (node.isCurrentSession) return false;
@@ -840,7 +983,7 @@
     return String(text || "").match(/^\s*〔来自伙伴「([^」\n]+)」〕/);
   }
   function receiptHeader(text) {
-    return String(text || "").match(/^\s*(?:〔来自伙伴「[^」\n]+」〕\s*)?receipt_status\s*[:=]\s*["']?(done|failed|blocked|error)\b/i);
+    return String(text || "").match(/^\s*(?:〔来自伙伴「[^」\n]+」〕\s*)?receipt_status\s*[:=]\s*["']?(done|failed|blocked|error|needs_fix|rejected|cancelled|interrupted|passed)\b/i);
   }
   function companionKey(name) {
     return String(name || "").normalize("NFKC").replace(/[\s\uFE0F]/g, "").toLowerCase();
@@ -940,13 +1083,17 @@
     const partner = partnerOfMessage(first, index, scope);
     return inferred(partner && parent(partner.id, label || partner.title) || creatorHit);
   }
-  function classifyReportStatus(text, isError) {
-    if (isError) return "error";
+  function classifyReportStatus(text, isError, receiptStatus = "", explicitReview = "") {
+    const st = String(receiptStatus || "").toLowerCase().trim();
+    if (isError || st === "failed" || st === "error") return "error";
+    if (st === "cancelled" || st === "canceled") return "cancelled";
+    if (st === "interrupted") return "interrupted";
+    if (st === "blocked") return "blocked";
     const head = String(text || "").slice(0, 400);
     if (/\[Auto-bridged:\s*worker\s*异常终止\]|FAILED_PRECONDITION|status is now error/i.test(head)) return "error";
-    if (/(?:复审|最终|审查|复查)?结论[：:]\s*(?:需修复|不通过|打回)|^[^\n]{0,40}(?:需修复|待修复|不通过|打回返修|REJECTED|CHANGES_REQUESTED)/i.test(head)) {
-      return "needs_fix";
-    }
+    const review = classifyReportReview(text, st, explicitReview);
+    if (review === "rejected") return "rejected";
+    if (review === "needs_fix") return "needs_fix";
     return "ok";
   }
   function normalizeRoleKey(value) {
@@ -995,11 +1142,18 @@
       return this;
     }
   };
-  async function mapLimited(items, fn) {
+  async function mapLimited(items, fn, concurrency = MAX_ACTIVE_ENRICH_CONCURRENCY) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const results = new Array(items.length);
     let cursor = 0;
-    await Promise.all(Array.from({ length: Math.min(items.length, MAX_ACTIVE_ENRICH_CONCURRENCY) }, async () => {
-      while (cursor < items.length) await fn(items[cursor++]);
+    const width = Math.max(1, Math.min(items.length, concurrency));
+    await Promise.all(Array.from({ length: width }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await fn(items[idx], idx);
+      }
     }));
+    return results;
   }
   function createFlowEngine(deps = {}) {
     const getCindy = () => deps.cindy || (typeof cindy !== "undefined" ? cindy : null);
@@ -1011,6 +1165,7 @@
     const childToParentMap = new BoundedMap();
     const openingBySession = new BoundedMap();
     const roundsBySession = new BoundedMap();
+    const roundsAtLeastBySession = new BoundedMap();
     const reads = new BoundedMap(128);
     let serial = getNow();
     let droppedAt = ++serial;
@@ -1023,11 +1178,20 @@
     const liveTaskState = new BoundedMap();
     const liveWorkerTrail = new BoundedMap();
     let indexGeneration = 0;
+    let sessionIndexCache = {
+      map: /* @__PURE__ */ new Map(),
+      fetchedAt: 0,
+      hasEverSucceeded: false,
+      degraded: false,
+      failCount: 0,
+      nextRetryAt: 0,
+      lastError: ""
+    };
     function invalidateIndex() {
       indexGeneration++;
       sessionIndexCache.fetchedAt = 0;
+      sessionIndexCache.nextRetryAt = 0;
     }
-    let sessionIndexCache = { map: /* @__PURE__ */ new Map(), fetchedAt: 0 };
     let foregroundSession = { sessionId: "", workingDir: "", seq: deps.foregroundSeqBase ?? 0, updatedAt: 0 };
     let kvWriteChain = Promise.resolve();
     function bumpFeedRevision(rawSid) {
@@ -1062,6 +1226,10 @@
           dirty: true,
           hasInitialLoad: false,
           historyHasMore: false,
+          leadHistoryPruned: false,
+          observedHumanMsgIds: /* @__PURE__ */ new Set(),
+          maxObservedLeadRounds: 0,
+          indexDegraded: false,
           lastLiveRefreshAt: 0,
           messagesById: /* @__PURE__ */ new Map(),
           lastSnapshot: null
@@ -1480,12 +1648,28 @@
       }
       return cached || null;
     }
-    async function fetchSessionIndexMap(force = false) {
+    async function fetchSessionIndexResult(force = false) {
       const now = getNow();
       const generation = indexGeneration;
-      if (!force && sessionIndexCache.fetchedAt > 0 && now - sessionIndexCache.fetchedAt < SESSION_INDEX_TTL_MS) {
-        return sessionIndexCache.map;
+      if (!force && !sessionIndexCache.degraded && sessionIndexCache.fetchedAt > 0 && now - sessionIndexCache.fetchedAt < SESSION_INDEX_TTL_MS) {
+        return {
+          map: sessionIndexCache.map,
+          degraded: false,
+          indexRetryPending: false,
+          nextRetryAt: 0,
+          error: ""
+        };
       }
+      if (!force && sessionIndexCache.degraded && sessionIndexCache.nextRetryAt > now) {
+        return {
+          map: sessionIndexCache.map,
+          degraded: true,
+          indexRetryPending: true,
+          nextRetryAt: sessionIndexCache.nextRetryAt,
+          error: sessionIndexCache.lastError || "list_sessions failed"
+        };
+      }
+      let lastErr = "";
       try {
         const res = await hostCall("cindy_helper", "list_sessions", {
           include_deleted: false,
@@ -1494,53 +1678,97 @@
           limit: 80
         });
         if (res.ok && res.data) {
-          const nextMap = /* @__PURE__ */ new Map();
-          const groups = Array.isArray(res.data.groups) ? res.data.groups : Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: "local", sessions: res.data.sessions }] : [];
-          for (const grp of groups) {
-            if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
-            if (grp.local && grp.deviceId && grp.deviceId !== "local") localDeviceId = grp.deviceId;
-            const devId = grp.local || grp.deviceId === "local" ? null : grp.deviceId || null;
-            for (const s of grp.sessions) {
-              if (!s || !s.id) continue;
-              const parsed = parseScopedSessionId(s.id);
-              const rawId = parsed.rawSessionId;
-              if (!rawId) continue;
-              const status = String(s.status || "").toLowerCase();
-              const liveCompName = resolveCompanionDisplayName(s);
-              const entry = {
-                id: scopeSessionId(devId, rawId),
-                queuedCount: Number(s.queuedCount || s.queued_count || 0),
-                rawId,
-                rawTitle: s.title || "",
-                title: liveCompName || s.title || "",
-                status,
-                archived: status === "archived" || s.archived === true,
-                phase: s.phase || "",
-                source: s.source || "",
-                companion: s.companion || null,
-                companionId: s.companionId || s.botId || "",
-                companionName: liveCompName || s.companionName || s.botName || s.companion?.name || "",
-                creatorBotId: s.creator_bot_id || s.creatorBotId || "",
-                orcaRole: s.orcaRole || "",
-                taskKind: s.task_kind || s.taskKind || "",
-                parentSessionId: s.parentSessionId || s.parent_session_id || s.leadSessionId || "",
-                sessionUrl: buildSessionUrl(s.id, devId, s.sessionUrl),
-                model: s.model || s.currentModel || s.current_route?.model || s.route?.model || "",
-                workingDir: s.workingDir || s.workdir || "",
-                userSendAt: s.userSendAt || s.user_send_at || "",
-                isLocal: !devId,
-                deviceId: devId,
-                lastActivityAt: s.lastActivityAt || s.updatedAt || s.createdAt || ""
-              };
-              nextMap.set(entry.id, entry);
+          const rawGroups = Array.isArray(res.data.groups) ? res.data.groups : null;
+          const allGroupsFailed = Boolean(rawGroups && rawGroups.length > 0 && rawGroups.every((g) => !g || g.ok === false));
+          if (!allGroupsFailed) {
+            const nextMap = /* @__PURE__ */ new Map();
+            const groups = rawGroups ? rawGroups : Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: "local", sessions: res.data.sessions }] : [];
+            for (const grp of groups) {
+              if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+              if (grp.local && grp.deviceId && grp.deviceId !== "local") localDeviceId = grp.deviceId;
+              const devId = grp.local || grp.deviceId === "local" ? null : grp.deviceId || null;
+              for (const s of grp.sessions) {
+                if (!s || !s.id) continue;
+                const parsed = parseScopedSessionId(s.id);
+                const rawId = parsed.rawSessionId;
+                if (!rawId) continue;
+                const status = String(s.status || "").toLowerCase();
+                const liveCompName = resolveCompanionDisplayName(s);
+                const entry = {
+                  id: scopeSessionId(devId, rawId),
+                  queuedCount: Number(s.queuedCount || s.queued_count || 0),
+                  rawId,
+                  rawTitle: s.title || "",
+                  title: liveCompName || s.title || "",
+                  status,
+                  archived: status === "archived" || s.archived === true,
+                  phase: s.phase || "",
+                  source: s.source || "",
+                  companion: s.companion || null,
+                  companionId: s.companionId || s.botId || "",
+                  companionName: liveCompName || s.companionName || s.botName || s.companion?.name || "",
+                  creatorBotId: s.creator_bot_id || s.creatorBotId || "",
+                  orcaRole: s.orcaRole || "",
+                  taskKind: s.task_kind || s.taskKind || "",
+                  parentSessionId: s.parentSessionId || s.parent_session_id || s.leadSessionId || "",
+                  sessionUrl: buildSessionUrl(s.id, devId, s.sessionUrl),
+                  model: s.model || s.currentModel || s.current_route?.model || s.route?.model || "",
+                  workingDir: s.workingDir || s.workdir || "",
+                  userSendAt: s.userSendAt || s.user_send_at || "",
+                  isLocal: !devId,
+                  deviceId: devId,
+                  lastActivityAt: s.lastActivityAt || s.updatedAt || s.createdAt || ""
+                };
+                nextMap.set(entry.id, entry);
+              }
             }
+            if (indexGeneration === generation) {
+              sessionIndexCache = {
+                map: nextMap,
+                fetchedAt: now,
+                hasEverSucceeded: true,
+                degraded: false,
+                failCount: 0,
+                nextRetryAt: 0,
+                lastError: ""
+              };
+            }
+            return {
+              map: nextMap,
+              degraded: false,
+              indexRetryPending: false,
+              nextRetryAt: 0,
+              error: ""
+            };
           }
-          if (indexGeneration === generation) sessionIndexCache = { map: nextMap, fetchedAt: now };
-          return nextMap;
+          lastErr = "All session index groups unavailable";
+        } else {
+          lastErr = res?.error || "list_sessions unavailable";
         }
-      } catch {
+      } catch (err) {
+        lastErr = err?.message || "list_sessions failed";
       }
-      return sessionIndexCache.map;
+      const failCount = sessionIndexCache.failCount + 1;
+      const delayMs = INDEX_BACKOFF_STEPS_MS[Math.min(failCount - 1, INDEX_BACKOFF_STEPS_MS.length - 1)];
+      const nextRetryAt = now + delayMs;
+      sessionIndexCache = {
+        ...sessionIndexCache,
+        degraded: true,
+        failCount,
+        nextRetryAt,
+        lastError: lastErr || "list_sessions failed"
+      };
+      return {
+        map: sessionIndexCache.map,
+        degraded: true,
+        indexRetryPending: true,
+        nextRetryAt,
+        error: sessionIndexCache.lastError
+      };
+    }
+    async function fetchSessionIndexMap(force = false) {
+      const res = await fetchSessionIndexResult(force);
+      return res.map;
     }
     async function syncLeadHistory(cache, forceRefresh) {
       const requestId = cache.requestId;
@@ -1565,9 +1793,14 @@
       if (forceRefresh) cache.messagesById.clear();
       if (res.ok) {
         const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
-        cache.historyHasMore = Boolean(res.data?.hasMore);
+        const pageHasMore = Boolean(res.data?.hasMore);
+        if (pageHasMore) cache.historyHasMore = true;
+        else if (forceRefresh || !cache.leadHistoryPruned) cache.historyHasMore = false;
         for (const row of rows) {
           if (!row || !row.id) continue;
+          if (isRealHumanUserMessage(row)) {
+            cache.observedHumanMsgIds.add(String(row.id));
+          }
           if (row.role === "tool_result") {
             if (row.toolUseId && !receipts.has(row.toolUseId)) receipts.set(row.toolUseId, row);
             continue;
@@ -1584,7 +1817,10 @@
       if (cache.messagesById.size > 600) {
         const recent = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, 480);
         cache.messagesById = new Map(recent.map((m) => [m.id, m]));
+        cache.leadHistoryPruned = true;
       }
+      const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
+      cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
       cache.hasInitialLoad = true;
       cache.revision = ++serial;
     }
@@ -1675,7 +1911,7 @@
       }
       return matched;
     }
-    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0) {
+    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0, leadRoundMeta = null) {
       const scopeInfo = parseScopedSessionId(scopedLeadId);
       const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
       const leadIndex = sessionIndexMap?.get(scopedLeadId) || null;
@@ -1824,15 +2060,22 @@
             title: title || meta?.title || cleanFinalRole,
             stage: 1,
             phase: "idle",
+            runtimeState: "idle",
+            outcome: null,
+            reviewStatus: null,
             syntheticPhase: "",
+            syntheticRuntimeState: "",
+            syntheticOutcome: null,
             queuedCount: 0,
             dispatchCount: 0,
             reportCount: 0,
             reworkCount: 0,
             lastReportStatus: "ok",
+            lastReviewStatus: null,
             latestDispatchRaw: "",
             latestOutputRaw: "",
             reworkReasonRaw: "",
+            interruptReasonRaw: "",
             errorText: "",
             docPaths: [],
             relatedDocPath: null,
@@ -1847,6 +2090,7 @@
             startedAt: 0,
             lastDispatchAt: 0,
             lastReportAt: 0,
+            lastInterruptAt: 0,
             lastActivityAt: 0
           };
           node.stage = classifyNodeStage(node);
@@ -1931,7 +2175,7 @@
                 leadNode.dispatchCount += 1;
                 events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(brief), text: brief });
               }
-            } else if (action === "send_to_worker" || action === "interrupt_worker") {
+            } else if (action === "send_to_worker") {
               const rec = extractWorkerRecordFields(payload || {}) || {};
               const rawTarget = input.target_session_id || payload?.target_session_id || "";
               const wid = rec.workerId || input.worker_id || "";
@@ -1961,8 +2205,52 @@
               }
               node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
               if (body) node.latestDispatchRaw = body;
+              if (resMsg?.isError || payload?.ok === false) {
+                node.syntheticPhase = "error";
+                node.syntheticOutcome = "failed";
+                node.errorText = extractResultText(payload) || "\u6D3E\u5355\u6267\u884C\u5931\u8D25";
+              } else {
+                node.syntheticPhase = "";
+                node.syntheticRuntimeState = "";
+                node.syntheticOutcome = null;
+                node.lastReviewStatus = null;
+              }
               leadNode.dispatchCount += 1;
               events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp, text: body });
+            } else if (action === "interrupt_worker" || action === "stop_worker" || action === "cancel_worker" || action === "kill_worker") {
+              const rec = extractWorkerRecordFields(payload || {}) || {};
+              const rawTarget = input.target_session_id || payload?.target_session_id || "";
+              const wid = rec.workerId || input.worker_id || "";
+              const sid = rec.sessionId || aliasToCanonical.get(wid) || (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : "");
+              if (!sid && !wid) continue;
+              const node = ensureWorker({
+                sessionId: sid,
+                workerId: wid,
+                role: rec.role || parseWorkerTitle(rec.title || payload?.target_title || "").role,
+                label: rec.label,
+                title: rec.title || payload?.target_title || ""
+              });
+              const reasonText = typeof input.reason === "string" ? input.reason : typeof input.message === "string" ? input.message : "";
+              if (tsMs > 0) {
+                node.lastInterruptAt = Math.max(node.lastInterruptAt || 0, tsMs);
+                node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+              }
+              if (reasonText) node.interruptReasonRaw = reasonText;
+              const isStopOnly = action === "stop_worker" || action === "kill_worker";
+              const isCancel = action === "cancel_worker";
+              node.syntheticRuntimeState = isStopOnly ? "stopped" : "interrupted";
+              node.syntheticOutcome = isCancel ? "cancelled" : "interrupted";
+              node.syntheticPhase = isStopOnly ? "stopped" : "interrupted";
+              events.push({ kind: "interrupt", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, text: reasonText });
+            } else if (action === "archive_worker" || action === "delete_worker" || action === "remove_worker") {
+              const rec = extractWorkerRecordFields(payload || {}) || {};
+              const rawTarget = input.target_session_id || payload?.target_session_id || "";
+              const wid = rec.workerId || input.worker_id || "";
+              const sid = rec.sessionId || aliasToCanonical.get(wid) || (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : "");
+              const existing = sid && nodesMap.get(aliasToCanonical.get(sid) || sid) || wid && nodesMap.get(aliasToCanonical.get(wid) || wid);
+              if (existing && !(resMsg?.isError || payload?.ok === false)) {
+                existing.archived = true;
+              }
             }
           } else if (channel === "session") {
             const sid = sessionTarget(input, payload, sessionIndexMap, scopeInfo);
@@ -1992,9 +2280,12 @@
             if (String(payload?.status || "").toLowerCase() === "archived") node.archived = true;
             if (resMsg?.isError || payload?.ok === false) {
               node.syntheticPhase = "error";
+              node.syntheticOutcome = "failed";
               node.errorText = extractResultText(payload) || "\u6D3E\u5355\u6267\u884C\u5931\u8D25";
             } else {
               node.syntheticPhase = "running";
+              node.syntheticOutcome = null;
+              node.lastReviewStatus = null;
             }
             leadNode.dispatchCount += 1;
             events.push({ kind: "dispatch", fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(dispatchBody), text: dispatchBody });
@@ -2026,13 +2317,16 @@
                 node.reportCount += 1;
                 if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
                 node.syntheticPhase = "error";
+                node.syntheticOutcome = "failed";
                 node.errorText = resText || "\u5DE5\u4F5C\u6D41\u6267\u884C\u5931\u8D25";
               } else if (payload?.background === true || st === "running" || st === "started") {
                 node.syntheticPhase = "running";
+                node.syntheticOutcome = null;
               } else {
                 node.reportCount += 1;
                 if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
                 node.syntheticPhase = "done";
+                node.syntheticOutcome = "succeeded";
                 if (resText) {
                   node.latestOutputRaw = resText;
                   for (const dp of extractDocPathsFromText(resText, workingDir)) {
@@ -2111,11 +2405,13 @@ ${String(tasks[i] || "")}`.trim() : brief;
                 node.reportCount += 1;
                 if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
                 node.syntheticPhase = "error";
+                node.syntheticOutcome = "failed";
                 node.errorText = resText || "\u5B50\u4EFB\u52A1\u6267\u884C\u5931\u8D25";
               } else if (!looksLikeLaunchAck) {
                 node.reportCount += 1;
                 if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
                 node.syntheticPhase = "done";
+                node.syntheticOutcome = "succeeded";
                 if (resText) {
                   node.latestOutputRaw = resText;
                   for (const dp of extractDocPathsFromText(resText, workingDir)) {
@@ -2149,28 +2445,47 @@ ${String(tasks[i] || "")}`.trim() : brief;
               role: rep.senderLabel || (rep.reportKind === "session" ? "\u72EC\u7ACB\u5DE5\u5355" : "\u6210\u5458"),
               kind: rep.reportKind || "worker"
             });
-            const rStatus = rep.blocked ? "blocked" : classifyReportStatus(rep.text, rep.failed);
+            const rStatus = rep.blocked ? "blocked" : classifyReportStatus(rep.text, rep.failed, rep.receiptStatus, rep.reviewStatus);
+            const revStatus = classifyReportReview(rep.text, rep.receiptStatus, rep.reviewStatus);
             node.reportCount += 1;
             node.lastReportStatus = rStatus;
+            node.lastReviewStatus = revStatus;
             node.latestOutputRaw = rep.text;
             if (tsMs > 0) node.lastReportAt = Math.max(node.lastReportAt, tsMs);
             node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
             if (rStatus === "error") {
               node.syntheticPhase = "error";
+              node.syntheticOutcome = "failed";
               node.errorText = rep.text;
+            } else if (rStatus === "cancelled") {
+              node.syntheticPhase = "interrupted";
+              node.syntheticRuntimeState = "interrupted";
+              node.syntheticOutcome = "cancelled";
+            } else if (rStatus === "interrupted") {
+              node.syntheticPhase = "interrupted";
+              node.syntheticRuntimeState = "interrupted";
+              node.syntheticOutcome = "interrupted";
             } else if (rStatus === "blocked") {
               node.syntheticPhase = "waiting";
+              node.syntheticOutcome = null;
+            } else if (rStatus === "needs_fix" || rStatus === "rejected") {
+              node.syntheticPhase = "needs_fix";
+              node.syntheticOutcome = "succeeded";
             } else {
               node.syntheticPhase = "done";
+              node.syntheticOutcome = "succeeded";
+              node.errorText = "";
             }
             for (const dp of extractDocPathsFromText(rep.text, workingDir)) {
               if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
             }
-            if (rStatus === "needs_fix") {
+            if (rStatus === "needs_fix" || rStatus === "rejected") {
               needsFixByWorker.set(node.id, rep.text);
+            } else if (rStatus === "ok") {
+              needsFixByWorker.delete(node.id);
             }
             leadNode.reportCount += 1;
-            events.push({ kind: "report", fromId: node.id, toId: leadNode.id, workerId: node.id, tsMs, stamp: rep.stamp, text: rep.text, status: rStatus });
+            events.push({ kind: "report", fromId: node.id, toId: leadNode.id, workerId: node.id, tsMs, stamp: rep.stamp, text: rep.text, status: rStatus, reviewStatus: revStatus });
           }
         }
       }
@@ -2286,34 +2601,141 @@ ${String(tasks[i] || "")}`.trim() : brief;
           node.stage = classifyNodeStage(node);
         }
         if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = "worker";
-        const rawStateSource = dg?.phase || idxMeta?.phase || "";
-        if (dg || liveSt || rawStateSource) {
-          node.phase = normalizePhase(rawStateSource, node.archived ? null : liveSt);
-          if (node.archived && (node.phase === "idle" || node.phase === "running")) {
-            node.phase = "done";
-          }
-          if (!node.archived && node.syntheticPhase === "waiting" && node.phase === "idle") {
-            node.phase = "waiting";
-          } else if (node.syntheticPhase === "error" && (node.phase === "idle" || node.phase === "done") && !liveSt) {
+        const liveRawPhase = !node.archived && liveSt?.state ? extractExplicitPhaseFromRecord(liveSt.state) : "";
+        const digestRawPhase = extractExplicitPhaseFromRecord(dg);
+        const indexRawPhase = extractExplicitPhaseFromRecord(idxMeta);
+        const recordedPhase = digestRawPhase || indexRawPhase;
+        const rawRuntime = liveRawPhase || recordedPhase;
+        const latestTerminalTs = Math.max(Number(node.lastReportAt || 0), Number(node.lastInterruptAt || 0));
+        const interruptedAfterDispatch = Number(node.lastInterruptAt || 0) > 0 && Number(node.lastInterruptAt || 0) >= Number(node.lastDispatchAt || 0) && Number(node.lastInterruptAt || 0) >= Number(node.lastReportAt || 0);
+        const awaitingFollowUp = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0) && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0);
+        const liveStartedNewTurn = Boolean(
+          !node.archived && (liveRawPhase === "running" || liveTool && liveTool.inFlight || liveSt?.lastRunStartedAt && liveSt.lastRunStartedAt > latestTerminalTs)
+        );
+        node.pendingQuestion = node.archived ? "" : extractPendingQuestion(dg, liveSt);
+        const nodeCompIds = extractCompanionIdsFromMeta(idxMeta, dg);
+        const nodeCompNames = [idxMeta?.companionName, idxMeta?.title, dg?.title, node.role, node.title].filter(Boolean);
+        const directComp = !node.archived && (node.isCanonicalCompanion || nodeCompIds.length > 0) ? findCompanionMatch(nodeCompIds, nodeCompNames) : null;
+        const leadComp = !node.archived ? findCompanionMatch(
+          extractCompanionIdsFromMeta(leadIndex, leadDigest),
+          [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
+        ) : null;
+        let outcome = null;
+        let reviewStatus = null;
+        let runtimeState = "idle";
+        if (interruptedAfterDispatch) {
+          outcome = node.syntheticOutcome || "interrupted";
+        } else if (awaitingFollowUp) {
+          outcome = node.syntheticOutcome === "failed" ? "failed" : null;
+        } else if (node.syntheticOutcome) {
+          outcome = node.syntheticOutcome;
+        } else if (node.lastReportStatus === "error") {
+          outcome = "failed";
+        } else if (node.lastReportStatus === "cancelled") {
+          outcome = "cancelled";
+        } else if (node.lastReportStatus === "interrupted") {
+          outcome = "interrupted";
+        } else if (node.reportCount > 0 && node.lastReportStatus !== "blocked") {
+          outcome = "succeeded";
+        }
+        if (!awaitingFollowUp && !liveStartedNewTurn && !interruptedAfterDispatch) {
+          reviewStatus = node.lastReviewStatus || null;
+        }
+        const explicitDigestOutcome = normalizeExplicitOutcome(dg?.outcome || dg?.resultStatus || (dg?.error ? "failed" : ""));
+        const liveStickyOutcome = !node.archived && liveSt?.stickyOutcome && !(Number(node.lastDispatchAt || 0) > Number(liveSt.stickyOutcomeAt || 0)) && !(Number(node.lastReportAt || 0) > Number(liveSt.stickyOutcomeAt || 0) && node.lastReportStatus === "ok") ? liveSt.stickyOutcome : null;
+        if (rawRuntime === "error" || liveStickyOutcome === "failed" || explicitDigestOutcome === "failed") {
+          outcome = "failed";
+        } else if (rawRuntime === "interrupted" || liveStickyOutcome === "interrupted" || liveStickyOutcome === "cancelled") {
+          outcome = liveStickyOutcome || explicitDigestOutcome || (outcome === "cancelled" ? "cancelled" : "interrupted");
+        } else if (liveStartedNewTurn && rawRuntime === "running") {
+          outcome = null;
+        } else if (rawRuntime === "done" && outcome !== "failed" && outcome !== "interrupted" && outcome !== "cancelled") {
+          outcome = "succeeded";
+        } else if (liveRawPhase === "done") {
+          outcome = "succeeded";
+        }
+        let nodePendingInteractions = [];
+        if (node.archived) {
+          node.queuedCount = 0;
+          node.liveToolHuman = null;
+          node.pendingQuestion = "";
+          nodePendingInteractions = [];
+          if (outcome === "failed") {
+            runtimeState = "stopped";
             node.phase = "error";
-          } else if (node.reportCount > 0 && node.phase === "idle") {
-            node.phase = "done";
+          } else if (outcome === "interrupted" || outcome === "cancelled") {
+            runtimeState = "interrupted";
+            node.phase = "interrupted";
+          } else {
+            outcome = outcome || "succeeded";
+            runtimeState = "idle";
+            node.phase = reviewStatus === "needs_fix" || reviewStatus === "rejected" ? "needs_fix" : "done";
           }
-        } else if (node.archived && (node.kind === "ticket" || node.kind === "session" || node.kind === "worker")) {
-          node.phase = node.syntheticPhase === "error" ? "error" : "done";
         } else {
-          node.phase = node.syntheticPhase || (node.reportCount > 0 ? "done" : "idle");
+          if (directComp && directComp.interactions.length > 0) {
+            nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
+          }
+          const isExplicitWaiting = rawRuntime === "waiting" || nodePendingInteractions.length > 0 && outcome !== "failed" && rawRuntime !== "stopped" && rawRuntime !== "interrupted" || (!rawRuntime || rawRuntime === "idle") && node.syntheticPhase === "waiting" && node.lastReportStatus === "blocked";
+          if (isExplicitWaiting) {
+            runtimeState = "waiting";
+            node.phase = "waiting";
+          } else if (rawRuntime === "running" || liveTool && liveTool.inFlight && !["stopped", "interrupted", "error"].includes(rawRuntime)) {
+            runtimeState = "running";
+            node.phase = "running";
+          } else if (rawRuntime === "interrupted" || interruptedAfterDispatch || outcome === "interrupted" || outcome === "cancelled") {
+            runtimeState = node.syntheticRuntimeState === "stopped" ? "stopped" : "interrupted";
+            outcome = outcome || "interrupted";
+            node.phase = runtimeState === "stopped" ? "stopped" : "interrupted";
+          } else if (rawRuntime === "stopped" || node.syntheticRuntimeState === "stopped" || node.syntheticPhase === "stopped") {
+            runtimeState = "stopped";
+            node.phase = outcome === "failed" ? "error" : "stopped";
+          } else if (rawRuntime === "error" || outcome === "failed") {
+            runtimeState = rawRuntime === "stopped" ? "stopped" : "idle";
+            outcome = "failed";
+            node.phase = "error";
+          } else if (rawRuntime === "queued" || Number(node.queuedCount || 0) > 0) {
+            runtimeState = "queued";
+            node.phase = "queued";
+          } else if (reviewStatus === "needs_fix" || reviewStatus === "rejected") {
+            runtimeState = "idle";
+            outcome = outcome || "succeeded";
+            node.phase = "needs_fix";
+          } else if (rawRuntime === "done") {
+            runtimeState = "idle";
+            outcome = "succeeded";
+            node.phase = "done";
+          } else if (awaitingFollowUp && (node.reportCount > 0 || node.syntheticPhase === "running")) {
+            runtimeState = "running";
+            outcome = null;
+            node.phase = "running";
+          } else if (node.reportCount > 0) {
+            runtimeState = "idle";
+            outcome = outcome || "succeeded";
+            node.phase = "done";
+          } else if (!rawRuntime && node.syntheticPhase) {
+            node.phase = node.syntheticPhase;
+            runtimeState = node.phase === "running" ? "running" : "idle";
+          } else {
+            runtimeState = "idle";
+            node.phase = "idle";
+          }
+          if (nodePendingInteractions.length === 0 && leadComp && leadComp.interactions.length > 0 && node.phase === "waiting") {
+            nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
+          }
+          if (nodePendingInteractions.length > 0 && node.phase !== "error" && node.phase !== "stopped" && node.phase !== "interrupted") {
+            runtimeState = "waiting";
+            node.phase = "waiting";
+          }
+          if (liveTool && liveTool.inFlight && node.phase === "running") {
+            node.liveToolHuman = liveTool.human;
+          } else if (histAct?.latestTool && node.phase === "running") {
+            node.liveToolHuman = histAct.latestTool.human;
+          }
         }
-        const awaitingFollowUp = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0);
-        if (awaitingFollowUp && node.reportCount && ["idle", "done"].includes(node.phase)) {
-          node.phase = "running";
-        }
-        if (!node.archived && liveTool && liveTool.inFlight) {
-          node.liveToolHuman = liveTool.human;
-          if (node.phase === "idle" || node.phase === "done") node.phase = "running";
-        } else if (!node.archived && histAct?.latestTool && node.phase === "running") {
-          node.liveToolHuman = histAct.latestTool.human;
-        }
+        node.runtimeState = runtimeState;
+        node.outcome = outcome;
+        node.reviewStatus = reviewStatus;
+        node.pendingInteractions = nodePendingInteractions;
         if (histAct) {
           if (!node.latestOutputRaw && histAct.latestAssistant) node.latestOutputRaw = histAct.latestAssistant;
           if (!node.errorText && histAct.latestError) node.errorText = histAct.latestError;
@@ -2333,35 +2755,18 @@ ${String(tasks[i] || "")}`.trim() : brief;
           node.rawLogs = [...node.rawLogs, ...recentTrail].slice(-8);
         }
         node.relatedDocPath = node.docPaths[0] || null;
-        node.pendingQuestion = extractPendingQuestion(dg, liveSt);
-        const nodeCompIds = extractCompanionIdsFromMeta(idxMeta, dg);
-        const nodeCompNames = [idxMeta?.companionName, idxMeta?.title, dg?.title, node.role, node.title].filter(Boolean);
-        const directComp = node.isCanonicalCompanion || nodeCompIds.length > 0 ? findCompanionMatch(nodeCompIds, nodeCompNames) : null;
-        const leadComp = findCompanionMatch(
-          extractCompanionIdsFromMeta(leadIndex, leadDigest),
-          [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
-        );
-        let nodePendingInteractions = [];
-        if (!node.archived) {
-          if (directComp && directComp.interactions.length > 0) {
-            nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
-          } else if (leadComp && leadComp.interactions.length > 0 && node.phase === "waiting") {
-            nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
-          }
-        }
-        node.pendingInteractions = nodePendingInteractions;
-        if (nodePendingInteractions.length > 0 && node.phase !== "error") {
-          node.phase = "waiting";
-        }
         node.shortStatus = buildNodeShortStatus(node, locale);
         node.cardSummary = buildNodeCardSummary(node, locale);
         node.humanSummary = buildNodeHumanSummary(node, locale);
         node.reworkSummary = node.reworkReasonRaw ? sanitizeHumanText(node.reworkReasonRaw, 88) : "";
         const histRounds = node.isCanonicalCompanion ? 0 : roundsBySession.get(node.sessionId) ?? histAct?.userTurnCount ?? 0;
         const roundCount = Math.max(1, node.dispatchCount || 0, histRounds);
+        const roundCountAtLeast = Boolean(
+          !node.isCanonicalCompanion && (roundsAtLeastBySession.get(node.sessionId) || histAct && !histAct.complete && !roundsBySession.has(node.sessionId))
+        );
         const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs });
         const isUnarchivedIndependent = !node.archived && (node.kind === "ticket" || node.kind === "session" && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion);
-        const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp && !node.queuedCount && node.phase === "done" && !["blocked", "needs_fix"].includes(node.lastReportStatus);
+        const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp && !node.queuedCount && node.phase === "done" && node.outcome !== "failed" && node.reviewStatus !== "needs_fix" && node.reviewStatus !== "rejected" && !["blocked", "needs_fix", "rejected", "error"].includes(node.lastReportStatus);
         const hasReportSummary = Boolean(node.latestOutputRaw && node.latestOutputRaw.trim().length >= 8);
         if (wrappedUp) {
           wrappedWorkers.push({
@@ -2371,8 +2776,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
             kind: node.kind,
             role: node.role,
             phase: node.phase,
+            runtimeState: node.runtimeState,
+            outcome: node.outcome,
+            reviewStatus: node.reviewStatus,
             archived: Boolean(node.archived),
             roundCount,
+            roundCountAtLeast,
             cardSummary: node.cardSummary,
             relatedDocPath: node.relatedDocPath,
             sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
@@ -2392,6 +2801,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
           role: node.role,
           label: node.label,
           phase: node.phase,
+          runtimeState: node.runtimeState,
+          outcome: node.outcome,
+          reviewStatus: node.reviewStatus,
           modelDisplay,
           archived: Boolean(node.archived),
           isCurrentSession: Boolean(node.isCurrentSession),
@@ -2399,6 +2811,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           hasReportSummary,
           wrappedUp: false,
           roundCount,
+          roundCountAtLeast,
           reworkCount: node.reworkCount,
           dispatchCount: node.dispatchCount,
           reportCount: node.reportCount,
@@ -2428,30 +2841,48 @@ ${String(tasks[i] || "")}`.trim() : brief;
       if (leadPendingInteractions.length > 0 && leadNode.phase !== "error") {
         leadNode.phase = "waiting";
       }
-      const runningWorkers = workers.filter((w) => w.phase === "running").length;
-      const waitingWorkers = workers.filter((w) => w.phase === "waiting").length;
+      const runningWorkers = workers.filter((w) => !w.archived && w.phase === "running").length;
+      const queuedWorkers = workers.filter((w) => !w.archived && w.phase === "queued").length;
+      const waitingWorkers = workers.filter((w) => !w.archived && w.phase === "waiting").length;
+      const needsFixWorkers = workers.filter((w) => w.phase === "needs_fix" || w.reviewStatus === "needs_fix" || w.reviewStatus === "rejected").length;
+      const failedWorkers = workers.filter((w) => w.phase === "error" || w.outcome === "failed").length;
+      const interruptedWorkers = workers.filter((w) => w.phase === "interrupted" || w.phase === "stopped").length;
       const needsWrapCount = workers.filter((w) => w.needsWrapUp).length;
-      const doneWorkers = workers.filter((w) => w.phase === "done" || w.phase === "idle" && Number(w.reportCount || 0) > 0).length;
-      const activeWorkers = runningWorkers + waitingWorkers;
+      const doneWorkers = workers.filter((w) => w.phase === "done" && w.outcome !== "failed" && w.outcome !== "cancelled" && w.outcome !== "interrupted" && w.reviewStatus !== "needs_fix" && w.reviewStatus !== "rejected").length;
+      const activeWorkers = runningWorkers + waitingWorkers + queuedWorkers;
       const reworkTotal = workers.reduce((sum, w) => sum + Number(w.reworkCount || 0), 0);
       leadNode.workerCount = workers.length;
       leadNode.activeWorkerCount = activeWorkers;
       leadNode.runningWorkerCount = runningWorkers;
+      leadNode.queuedWorkerCount = queuedWorkers;
       leadNode.waitingWorkerCount = waitingWorkers;
+      leadNode.needsFixWorkerCount = needsFixWorkers;
+      leadNode.failedWorkerCount = failedWorkers;
+      leadNode.interruptedWorkerCount = interruptedWorkers;
       leadNode.doneWorkerCount = doneWorkers;
+      leadNode.runtimeState = ["running", "waiting", "stopped", "interrupted", "queued"].includes(leadNode.phase) ? leadNode.phase : "idle";
+      leadNode.outcome = leadNode.phase === "error" ? "failed" : leadNode.phase === "interrupted" ? "interrupted" : leadNode.phase === "done" ? "succeeded" : null;
+      leadNode.reviewStatus = null;
       leadNode.shortStatus = buildNodeShortStatus(leadNode, locale);
       leadNode.cardSummary = leadNode.shortStatus;
       leadNode.humanSummary = buildNodeHumanSummary(leadNode, locale);
+      const windowHumanRounds = messages.filter(isRealHumanUserMessage).length;
+      const leadRoundCount = Math.max(1, windowHumanRounds, Number(leadRoundMeta?.minRounds || 0));
+      const leadRoundCountAtLeast = Boolean(leadRoundMeta?.atLeast);
       return {
         lead: {
           id: leadNode.id,
           sessionId: leadNode.sessionId,
           kind: "lead",
-          roundCount: Math.max(1, messages.filter(isRealHumanUserMessage).length),
+          roundCount: leadRoundCount,
+          roundCountAtLeast: leadRoundCountAtLeast,
           stage: 0,
           role: leadNode.role,
           title: leadNode.title,
           phase: leadNode.phase,
+          runtimeState: leadNode.runtimeState,
+          outcome: leadNode.outcome,
+          reviewStatus: leadNode.reviewStatus,
           modelDisplay: leadNode.modelDisplay || null,
           shortStatus: leadNode.shortStatus,
           cardSummary: leadNode.cardSummary,
@@ -2462,7 +2893,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
           workerCount: workers.length,
           activeWorkerCount: activeWorkers,
           runningWorkerCount: runningWorkers,
+          queuedWorkerCount: queuedWorkers,
           waitingWorkerCount: waitingWorkers,
+          needsFixWorkerCount: needsFixWorkers,
+          failedWorkerCount: failedWorkers,
+          interruptedWorkerCount: interruptedWorkers,
           doneWorkerCount: doneWorkers,
           wrappedCount: wrappedWorkers.length
         },
@@ -2476,7 +2911,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
           needsWrapCount,
           activeWorkers,
           runningWorkers,
+          queuedWorkers,
           waitingWorkers,
+          needsFixWorkers,
+          failedWorkers,
+          interruptedWorkers,
           doneWorkers,
           reworkTotal
         }
@@ -2491,6 +2930,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         digestCache.clear();
         workerActCache.clear();
         roundsBySession.clear();
+        roundsAtLeastBySession.clear();
         liveTaskState.clear();
         liveWorkerTrail.clear();
         invalidateIndex();
@@ -2575,26 +3015,55 @@ ${String(tasks[i] || "")}`.trim() : brief;
           data.state && typeof data.state === "object" && (data.state.archived === true || ["archived", "deleted"].includes(String(data.state.status || "").toLowerCase()))
         );
         if (data.state && typeof data.state === "object" && ("archived" in data.state || "status" in data.state || "deleted" in data.state)) invalidateIndex();
+        const now = getNow();
+        const ph = stateArchived ? "done" : normalizePhase("", { state: data.state });
         if (stateArchived) {
           liveTaskState.delete(sid);
           liveToolActivity.delete(sid);
         } else {
-          liveTaskState.set(sid, { state: data.state || null, updatedAt: getNow() });
+          const prevLive = liveTaskState.get(sid);
+          let stickyOutcome = prevLive?.stickyOutcome || null;
+          let stickyOutcomeAt = prevLive?.stickyOutcomeAt || 0;
+          let lastRunStartedAt = prevLive?.lastRunStartedAt || 0;
+          if (ph === "error") {
+            stickyOutcome = "failed";
+            stickyOutcomeAt = now;
+          } else if (ph === "interrupted") {
+            const rawP = String(data.state?.activity?.phase || data.state?.phase || data.state?.status || "").toLowerCase();
+            stickyOutcome = rawP === "cancelled" || rawP === "canceled" ? "cancelled" : "interrupted";
+            stickyOutcomeAt = now;
+          } else if (ph === "running") {
+            stickyOutcome = null;
+            stickyOutcomeAt = 0;
+            lastRunStartedAt = now;
+          } else if (ph === "done") {
+            stickyOutcome = null;
+            stickyOutcomeAt = 0;
+          }
+          liveTaskState.set(sid, {
+            state: data.state || null,
+            updatedAt: now,
+            stickyOutcome,
+            stickyOutcomeAt,
+            lastRunStartedAt
+          });
         }
         digestCache.delete(sid);
-        const ph = stateArchived ? "done" : normalizePhase("", { state: data.state });
         if (ph !== "running") {
           const prev = liveToolActivity.get(sid);
-          if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: getNow() });
+          if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: now });
         }
         bumpFeedRevision(sid);
-        bumpRelatedLeads(sid, ph === "done" || ph === "error");
+        bumpRelatedLeads(sid, ["done", "error", "interrupted", "stopped"].includes(ph));
         return;
       }
       if (msg.name === "did-message-created") {
         digestCache.delete(sid);
         workerActCache.delete(sid);
-        if (!data.role || data.role === "user") roundsBySession.delete(sid);
+        if (!data.role || data.role === "user") {
+          roundsBySession.delete(sid);
+          roundsAtLeastBySession.delete(sid);
+        }
         bumpFeedRevision(sid);
         bumpRelatedLeads(sid, true);
       }
@@ -2603,13 +3072,15 @@ ${String(tasks[i] || "")}`.trim() : brief;
       if (!force && !parseScopedSessionId(sid).isRemote && roundsBySession.has(sid)) return;
       const rev = revisionFor(sid);
       if (activity?.complete) {
-        roundsBySession.set(sid, activity.userTurnCount);
+        roundsBySession.set(sid, Math.max(roundsBySession.get(sid) || 0, activity.userTurnCount));
+        roundsAtLeastBySession.set(sid, false);
         return;
       }
       const seen = /* @__PURE__ */ new Set();
-      let count = 0, cursor;
+      let count = 0, cursor, pages = 0, truncated = false;
       try {
         do {
+          pages += 1;
           const r = await hostCall("cindy_helper", "get_chat_history", {
             session_ids: [sid],
             roles: ["user"],
@@ -2619,14 +3090,28 @@ ${String(tasks[i] || "")}`.trim() : brief;
             include_full_history: false,
             ...cursor ? { cursor } : {}
           });
-          if (!r.ok || !Array.isArray(r.data?.messages) || rev !== revisionFor(sid)) return;
+          if (!r.ok || !Array.isArray(r.data?.messages) || rev !== revisionFor(sid)) {
+            truncated = true;
+            break;
+          }
           count += r.data.messages.filter(isDispatchTurn).length;
-          cursor = r.data.hasMore === false ? null : r.data.nextCursor;
-          if (cursor && seen.has(cursor)) return;
-          seen.add(cursor);
+          const hasMore = r.data.hasMore !== false;
+          cursor = hasMore ? r.data.nextCursor || null : null;
+          if (hasMore && !cursor) {
+            truncated = true;
+            break;
+          }
+          if (cursor && (seen.has(cursor) || pages >= MAX_TURN_COUNT_PAGES)) {
+            truncated = true;
+            break;
+          }
+          if (cursor) seen.add(cursor);
         } while (cursor);
-        roundsBySession.set(sid, Math.max(count, activity?.userTurnCount || 0));
+        const prevMax = roundsBySession.get(sid) || 0;
+        roundsBySession.set(sid, Math.max(prevMax, count, activity?.userTurnCount || 0));
+        roundsAtLeastBySession.set(sid, truncated);
       } catch {
+        roundsAtLeastBySession.set(sid, true);
       }
     }
     async function handleFlowSnapshot(args = {}) {
@@ -2637,9 +3122,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
       if (!requestedSessionId && foregroundSession.sessionId) {
         requestedSessionId = foregroundSession.sessionId;
       }
+      let coldIndexRes = null;
       if (!requestedSessionId) {
-        const idxMap = await fetchSessionIndexMap(false);
-        for (const item of idxMap.values()) {
+        coldIndexRes = await fetchSessionIndexResult(Boolean(args.forceRefresh));
+        for (const item of coldIndexRes.map.values()) {
           if (!item.archived && item.source !== "scheduler" && item.source !== "plugin-page" && !isOrcaMember(item)) {
             requestedSessionId = item.id;
             break;
@@ -2647,7 +3133,24 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
       }
       if (!requestedSessionId) {
-        return { ok: true, payload: { changed: true, revision: 0, sessionId: "", foregroundSession: getForegroundSession(), lead: null, workers: [], wrappedWorkers: [], roleLinks: [], stats: { workerCount: 0, wrappedCount: 0, activeWorkers: 0, waitingWorkers: 0, reworkTotal: 0 } } };
+        return {
+          ok: true,
+          payload: {
+            changed: true,
+            revision: 0,
+            sessionId: "",
+            foregroundSession: getForegroundSession(),
+            degraded: Boolean(coldIndexRes?.degraded),
+            indexRetryPending: Boolean(coldIndexRes?.indexRetryPending),
+            indexRetryAt: coldIndexRes?.nextRetryAt || 0,
+            degradedReason: coldIndexRes?.error || "",
+            lead: null,
+            workers: [],
+            wrappedWorkers: [],
+            roleLinks: [],
+            stats: { workerCount: 0, wrappedCount: 0, activeWorkers: 0, waitingWorkers: 0, reworkTotal: 0 }
+          }
+        };
       }
       const scope = parseScopedSessionId(requestedSessionId);
       const cache = getOrCreateCache(scope.scopedId);
@@ -2660,9 +3163,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const now = getNow();
       const variant = JSON.stringify([workingDir, locale, viewerSessionId]);
       const needsLivePoll = scope.isRemote && now - cache.lastLiveRefreshAt >= REMOTE_LIVE_POLL_BYPASS_MS;
+      const indexRetryDue = Boolean((sessionIndexCache.degraded || cache.indexDegraded) && now >= sessionIndexCache.nextRetryAt);
       const parent = !noParentHop && cache.parentView && sessionCaches.get(cache.parentView);
       const source = parent || cache;
-      if (!forceRefresh && !cache.dirty && !source.dirty && cache.hasInitialLoad && !needsLivePoll && cache.variant === variant && cache.lastSnapshot && cache.renderedRevision === cache.revision && (!cache.parentView || parent && parent.revision === cache.lastSnapshot.revision)) {
+      if (!forceRefresh && !indexRetryDue && !cache.dirty && !source.dirty && cache.hasInitialLoad && !needsLivePoll && cache.variant === variant && cache.lastSnapshot && cache.renderedRevision === cache.revision && (!cache.parentView || parent && parent.revision === cache.lastSnapshot.revision)) {
         if (source.recompute && now >= source.nextExpiry) {
           const refreshed = source.recompute();
           delete refreshed._allDownstreamIds;
@@ -2678,27 +3182,34 @@ ${String(tasks[i] || "")}`.trim() : brief;
           generatedAt: now
         } };
       }
-      if (!forceRefresh && cache.retryAt > now) {
+      if (!forceRefresh && !indexRetryDue && cache.retryAt > now) {
         return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
       }
       const requestId = cache.requestId = ++serial;
       if (cache.variant !== variant) cache.revision = ++serial;
       const shouldSyncHist = forceRefresh || cache.dirty || !cache.hasInitialLoad || scope.isRemote && needsLivePoll;
       const indexAtStart = indexGeneration;
-      const [, sessionIndexMap] = await Promise.all([
+      const [, indexResult] = await Promise.all([
         shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
-        fetchSessionIndexMap(forceRefresh),
+        fetchSessionIndexResult(forceRefresh),
         ensureCompanionsWatch().catch(() => {
         })
       ]);
+      const sessionIndexMap = indexResult.map;
       syncCompanionNamesIntoIndex(sessionIndexMap);
       if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
-      if (!shouldSyncHist && needsLivePoll) {
+      const wasIndexDegraded = Boolean(cache.indexDegraded || cache.lastSnapshot?.degraded);
+      const isIndexDegraded = Boolean(indexResult.degraded);
+      if (!shouldSyncHist && needsLivePoll || wasIndexDegraded !== isIndexDegraded || isIndexDegraded && indexRetryDue) {
         cache.revision = ++serial;
       }
       const renderedRevision = cache.revision;
       if (!scope.isRemote && indexAtStart !== indexGeneration) cache.revision = ++serial;
       const orderedMessages = [...cache.messagesById.values()].sort((a, b) => parseTimestampMs(a.createdAt) - parseTimestampMs(b.createdAt) || String(a.id).localeCompare(String(b.id)));
+      const leadRoundMeta = {
+        minRounds: Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size),
+        atLeast: Boolean(cache.historyHasMore || cache.leadHistoryPruned)
+      };
       const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
       const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
       let upstream = detectUpstreamParent(
@@ -2728,7 +3239,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         sessionIndexMap,
         viewerSessionId,
         [],
-        upstream
+        upstream,
+        leadRoundMeta
       );
       for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
         const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
@@ -2752,7 +3264,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         sessionIndexMap,
         viewerSessionId,
         injectedChildren,
-        upstream
+        upstream,
+        leadRoundMeta
       ) : prelimFromHistory;
       const hasAnyOwnDownstream = prelim.workers.length > 0 || prelim.wrappedWorkers.length > 0;
       if (!noParentHop && !hasAnyOwnDownstream && upstream) {
@@ -2804,29 +3317,41 @@ ${String(tasks[i] || "")}`.trim() : brief;
       for (const w of prelim.workers) {
         if (w.sessionId) {
           if (!scope.isRemote) linkWorkerToLead(parseScopedSessionId(w.sessionId).rawSessionId, scope.scopedId);
-          if (canvasWorkersToEnrich.length < MAX_ACTIVE_ENRICH_CONCURRENCY) {
-            canvasWorkersToEnrich.push(w);
-            const needsDigest = w.phase === "running" || w.phase === "waiting" || !w.hasReportSummary || !sessionIndexMap.has(w.rawSessionId);
-            if (needsDigest) digestTargets.push(w.sessionId);
-          }
+          canvasWorkersToEnrich.push(w);
+          const idxEntry = sessionIndexMap.get(w.sessionId) || null;
+          const needsDigest = !w.archived && (w.phase === "running" || w.phase === "waiting" || w.phase === "queued" || !w.hasReportSummary || !idxEntry || !idxEntry.phase);
+          if (needsDigest) digestTargets.push(w.sessionId);
         }
       }
-      const digestEntries = await Promise.all(
-        digestTargets.map(async (sid) => [sid, await fetchDigest(sid, forceRefresh)])
+      const digestEntries = await mapLimited(
+        digestTargets,
+        async (sid) => [sid, await fetchDigest(sid, forceRefresh)],
+        MAX_ACTIVE_ENRICH_CONCURRENCY
       );
       const displayDigest = args._parentTitle && !selfDigest?.title && !selfIndexMeta?.title ? { ...selfDigest, title: args._parentTitle } : selfDigest;
       const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
       const actTargets = canvasWorkersToEnrich.filter((w) => {
+        if (w.archived) return false;
         const dg = digestsBySession.get(w.sessionId);
-        const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
-        return ph === "running" || ph === "waiting" || !w.hasReportSummary;
+        const ph = normalizePhase(
+          extractExplicitPhaseFromRecord(dg) || w.phase,
+          !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null
+        );
+        return ph === "running" || ph === "waiting" || ph === "queued" || !w.hasReportSummary;
       });
-      const actEntries = await Promise.all(actTargets.map(async (w) => {
-        const dg = digestsBySession.get(w.sessionId);
-        const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
-        const act = await fetchWorkerActivity(w.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir);
-        return [w.sessionId, act];
-      }));
+      const actEntries = await mapLimited(
+        actTargets,
+        async (w) => {
+          const dg = digestsBySession.get(w.sessionId);
+          const ph = normalizePhase(
+            extractExplicitPhaseFromRecord(dg) || w.phase,
+            !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null
+          );
+          const act = await fetchWorkerActivity(w.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir);
+          return [w.sessionId, act];
+        },
+        MAX_ACTIVE_ENRICH_CONCURRENCY
+      );
       const workerActBySession = new Map(actEntries);
       const residents = injectedChildren.filter((ch) => !prelimFromHistory._allDownstreamIds.has(ch.rawId) || cache.historyHasMore && workerActBySession.has(ch.id));
       await mapLimited(residents, (ch) => countTurns(ch.id, workerActBySession.get(ch.id), forceRefresh));
@@ -2841,7 +3366,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           sessionIndexMap,
           viewerSessionId,
           injectedChildren,
-          upstream
+          upstream,
+          leadRoundMeta
         );
         const t = getNow();
         const expiries = result.workers.flatMap((w) => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS].map((delay) => w.lastActivityAt + delay + 1));
@@ -2850,6 +3376,16 @@ ${String(tasks[i] || "")}`.trim() : brief;
       };
       const model = recompute();
       delete model._allDownstreamIds;
+      const preserveLastValid = Boolean(
+        isIndexDegraded && cache.lastSnapshot && (Array.isArray(cache.lastSnapshot.workers) && cache.lastSnapshot.workers.length > 0 && model.workers.length === 0 || Array.isArray(cache.lastSnapshot.wrappedWorkers) && cache.lastSnapshot.wrappedWorkers.length > 0 && model.workers.length === 0 && model.wrappedWorkers.length === 0)
+      );
+      const finalModel = preserveLastValid ? {
+        lead: cache.lastSnapshot.lead,
+        workers: cache.lastSnapshot.workers,
+        wrappedWorkers: cache.lastSnapshot.wrappedWorkers,
+        roleLinks: cache.lastSnapshot.roleLinks,
+        stats: cache.lastSnapshot.stats
+      } : model;
       let upstreamSession = null;
       if (upstream) {
         const pIdx = sessionIndexMap.get(upstream.parentScopedId) || null;
@@ -2861,7 +3397,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           sessionUrl: buildSessionUrl(upstream.parentScopedId, scope.deviceId, pIdx?.sessionUrl, pDg?.sessionUrl),
           mode: "middle-tier"
         };
-        if (model.lead) model.lead.upstreamSession = upstreamSession;
+        if (finalModel.lead) finalModel.lead.upstreamSession = upstreamSession;
       }
       cache.lastLiveRefreshAt = getNow();
       const payload = {
@@ -2871,16 +3407,21 @@ ${String(tasks[i] || "")}`.trim() : brief;
         foregroundSession: getForegroundSession(),
         isRemote: scope.isRemote,
         deviceId: scope.deviceId || "local",
+        degraded: isIndexDegraded,
+        indexRetryPending: Boolean(indexResult.indexRetryPending),
+        indexRetryAt: indexResult.nextRetryAt || 0,
+        degradedReason: isIndexDegraded ? indexResult.error || "" : "",
         generatedAt: getNow(),
         ...upstreamSession ? { upstreamSession } : {},
-        ...model
+        ...finalModel
       };
       if (cache.requestId === requestId) Object.assign(cache, {
         lastSnapshot: payload,
         renderedRevision,
         variant,
         recompute,
-        parentView: null
+        parentView: null,
+        indexDegraded: isIndexDegraded
       });
       return { ok: true, payload };
     }
@@ -2899,26 +3440,47 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const localRaw = !scope.isRemote ? scope.rawSessionId : null;
       const liveSt = localRaw ? liveTaskState.get(localRaw) : null;
       const liveTool = localRaw ? liveToolActivity.get(localRaw) : null;
-      let phase = normalizePhase(digest?.phase, isArchived ? null : liveSt);
-      if (isArchived && (phase === "running" || phase === "idle")) phase = "done";
-      const pseudoNode = {
-        kind: "worker",
-        phase,
-        liveToolHuman: isArchived ? null : liveTool?.inFlight ? liveTool.human : act?.latestTool?.human || null,
-        latestOutputRaw: act?.latestAssistant || "",
-        errorText: act?.latestError || (typeof digest?.error === "string" ? digest.error : "")
-      };
+      let phase = normalizePhase(extractExplicitPhaseFromRecord(digest) || extractExplicitPhaseFromRecord(idxMeta), isArchived ? null : liveSt);
+      let outcome = normalizeExplicitOutcome(digest?.outcome || (digest?.error ? "failed" : "") || (!isArchived && liveSt?.stickyOutcome ? liveSt.stickyOutcome : ""));
+      let runtimeState = ["running", "waiting", "queued", "stopped", "interrupted"].includes(phase) ? phase : "idle";
+      if (!isArchived && outcome === "failed" && (phase === "idle" || phase === "done")) {
+        phase = "error";
+      } else if (!isArchived && (outcome === "interrupted" || outcome === "cancelled") && phase === "idle") {
+        phase = "interrupted";
+        runtimeState = "interrupted";
+      }
+      if (isArchived && ["running", "idle", "waiting", "queued"].includes(phase)) {
+        phase = outcome === "failed" ? "error" : outcome === "interrupted" || outcome === "cancelled" ? "interrupted" : "done";
+        runtimeState = phase === "error" ? "stopped" : phase === "interrupted" ? "interrupted" : "idle";
+        if (phase === "done") outcome = "succeeded";
+      }
       const pendingQuestion = isArchived ? "" : extractPendingQuestion(digest, liveSt);
       const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, {
         role: digest?.title || "",
         title: digest?.title || ""
       });
+      const finalPhase = !isArchived && pendingInteractions.length > 0 && phase !== "error" && phase !== "stopped" && phase !== "interrupted" ? "waiting" : phase;
+      if (finalPhase === "waiting") runtimeState = "waiting";
+      const pseudoNode = {
+        kind: "worker",
+        archived: isArchived,
+        phase: finalPhase,
+        runtimeState,
+        outcome,
+        reviewStatus: null,
+        liveToolHuman: isArchived ? null : liveTool?.inFlight ? liveTool.human : act?.latestTool?.human || null,
+        latestOutputRaw: act?.latestAssistant || "",
+        errorText: act?.latestError || (typeof digest?.error === "string" ? digest.error : "")
+      };
       return {
         ok: true,
         payload: {
           sessionId: scope.scopedId,
           archived: isArchived,
-          phase: pendingInteractions.length > 0 && phase !== "error" ? "waiting" : phase,
+          phase: finalPhase,
+          runtimeState,
+          outcome,
+          reviewStatus: null,
           modelDisplay: formatModelDisplay(digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || ""),
           shortStatus: buildNodeShortStatus(pseudoNode, locale),
           humanSummary: buildNodeHumanSummary(pseudoNode, locale),
@@ -3101,9 +3663,14 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const localRaw = !scope.isRemote ? scope.rawSessionId : null;
       const liveSt = localRaw ? liveTaskState.get(localRaw) || null : null;
       const liveTool = localRaw ? liveToolActivity.get(localRaw) || null : null;
-      let phase = normalizePhase(digest?.phase || idxMeta?.phase, isArchived ? null : liveSt);
-      if (!isArchived && liveTool?.inFlight && (phase === "idle" || phase === "done")) phase = "running";
-      if (isArchived && (phase === "running" || phase === "idle")) phase = "done";
+      let phase = normalizePhase(extractExplicitPhaseFromRecord(digest) || extractExplicitPhaseFromRecord(idxMeta), isArchived ? null : liveSt);
+      let outcome = normalizeExplicitOutcome(digest?.outcome || (digest?.error ? "failed" : "") || (!isArchived && liveSt?.stickyOutcome ? liveSt.stickyOutcome : ""));
+      if (!isArchived && outcome === "failed" && (phase === "idle" || phase === "done")) phase = "error";
+      if (!isArchived && liveTool?.inFlight && (phase === "idle" || phase === "done") && outcome !== "failed") phase = "running";
+      if (isArchived && ["running", "idle", "waiting", "queued"].includes(phase)) {
+        phase = outcome === "failed" ? "error" : outcome === "interrupted" || outcome === "cancelled" ? "interrupted" : "done";
+        if (phase === "done") outcome = "succeeded";
+      }
       const liveCompName = resolveCompanionDisplayName(idxMeta, digest);
       const rawTitle = liveCompName || digest?.title || idxMeta?.title || "";
       const parsedT = parseWorkerTitle(rawTitle);
@@ -3186,13 +3753,20 @@ ${String(tasks[i] || "")}`.trim() : brief;
       for (const ch of JSON.stringify(items)) contentStamp = contentStamp * 31 + ch.charCodeAt(0) | 0;
       const pendingQuestion = isArchived ? "" : extractPendingQuestion(digest, liveSt);
       const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
-      const effectivePhase = pendingInteractions.length > 0 && phase !== "error" ? "waiting" : phase;
+      const effectivePhase = !isArchived && pendingInteractions.length > 0 && phase !== "error" && phase !== "stopped" && phase !== "interrupted" ? "waiting" : phase;
+      const effectiveRuntimeState = ["running", "waiting", "queued", "stopped", "interrupted"].includes(effectivePhase) ? effectivePhase : "idle";
+      const feedRoundCount = Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount);
+      const feedRoundCountAtLeast = Boolean(
+        roundsAtLeastBySession.get(scope.scopedId) || !roundsBySession.has(scope.scopedId) && histRes.data.hasMore === true
+      );
       const feedSignature = [
         role,
         modelDisplay?.name,
-        userRoundCount,
+        feedRoundCount,
+        feedRoundCountAtLeast ? "1" : "0",
         sessionUrl,
         effectivePhase,
+        outcome || "",
         liveAction,
         items.length,
         contentStamp,
@@ -3210,7 +3784,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
         role,
         kind: digest || idxMeta ? kind : "",
         phase: liveSt || liveTool?.inFlight || digest || idxMeta || pendingInteractions.length > 0 ? effectivePhase : "",
-        roundCount: Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount),
+        runtimeState: effectiveRuntimeState,
+        outcome,
+        reviewStatus: null,
+        roundCount: feedRoundCount,
+        roundCountAtLeast: feedRoundCountAtLeast,
         modelDisplay,
         startedAt,
         liveAction,
@@ -4189,6 +4767,43 @@ ${String(tasks[i] || "")}`.trim() : brief;
   }
   var ALLOWED_VIEW_MODES = /* @__PURE__ */ new Set(["word", "md", "txt", "srt", "html", "pdf"]);
   var ALLOWED_SUB_MODES = /* @__PURE__ */ new Set(["read", "source", "preview"]);
+  var EDITABLE_DOC_EXTS = /* @__PURE__ */ new Set([".docx", ".md", ".txt", ".srt", ".html", ".htm"]);
+  var EDITABLE_TEXT_EXTS = /* @__PURE__ */ new Set([".md", ".txt", ".srt", ".html", ".htm"]);
+  function getLowerFileExt(filePath = "") {
+    const raw = String(filePath || "").trim().replace(/\\/g, "/");
+    const base = raw.slice(raw.lastIndexOf("/") + 1);
+    const dotIdx = base.lastIndexOf(".");
+    if (dotIdx <= 0) return "";
+    return base.slice(dotIdx).toLowerCase();
+  }
+  function validateEditablePath(filePath, category = "any") {
+    const ext = getLowerFileExt(filePath);
+    if (ext === ".pdf") {
+      return "PDF \u4E3A\u53EA\u8BFB\u6587\u6863\uFF0C\u7981\u6B62\u76F4\u63A5\u5199\u5165\u4FEE\u6539";
+    }
+    if (category === "docx") {
+      if (ext !== ".docx") return `\u4EC5\u5141\u8BB8\u5411 .docx \u6587\u6863\u6267\u884C Word \u5199\u5165\uFF08\u5F53\u524D\u4E3A ${ext || "\u65E0\u6269\u5C55\u540D"}\uFF09`;
+      return null;
+    }
+    if (category === "html") {
+      if (ext !== ".html" && ext !== ".htm") return `\u4EC5\u5141\u8BB8\u5411 .html/.htm \u6587\u6863\u6267\u884C HTML \u5C40\u6539\uFF08\u5F53\u524D\u4E3A ${ext || "\u65E0\u6269\u5C55\u540D"}\uFF09`;
+      return null;
+    }
+    if (category === "srt") {
+      if (ext !== ".srt") return `\u4EC5\u5141\u8BB8\u5411 .srt \u6587\u6863\u6267\u884C\u5B57\u5E55\u5C40\u6539\uFF08\u5F53\u524D\u4E3A ${ext || "\u65E0\u6269\u5C55\u540D"}\uFF09`;
+      return null;
+    }
+    if (category === "text") {
+      if (!EDITABLE_TEXT_EXTS.has(ext)) {
+        return `\u4E0D\u652F\u6301\u4EE5\u6587\u672C\u65B9\u5F0F\u5199\u5165 ${ext || "\u65E0\u6269\u5C55\u540D"} \u6587\u4EF6\uFF1B\u4EC5\u5141\u8BB8\u7F16\u8F91 .docx/.md/.txt/.srt/.html/.htm`;
+      }
+      return null;
+    }
+    if (!EDITABLE_DOC_EXTS.has(ext)) {
+      return `\u4E0D\u652F\u6301\u5199\u5165 ${ext || "\u65E0\u6269\u5C55\u540D"} \u6587\u4EF6\uFF1B\u4EC5\u5141\u8BB8\u7F16\u8F91 .docx/.md/.txt/.srt/.html/.htm`;
+    }
+    return null;
+  }
   function sanitizeDocState(raw) {
     if (!raw || typeof raw !== "object") return null;
     const viewMode = ALLOWED_VIEW_MODES.has(raw.viewMode) ? raw.viewMode : "word";
@@ -4205,7 +4820,17 @@ ${String(tasks[i] || "")}`.trim() : brief;
       text: e.text
     })) : [];
     const mdDirty = Boolean(raw.mdDirty);
-    const mdUndoStack = Array.isArray(raw.mdUndoStack) ? raw.mdUndoStack.filter((s) => typeof s === "string").slice(-20) : [];
+    const mdUndoStack = Array.isArray(raw.mdUndoStack) ? raw.mdUndoStack.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object" && typeof item.content === "string") {
+        return {
+          content: item.content,
+          afterVersion: typeof item.afterVersion === "string" ? item.afterVersion : null,
+          afterHash: typeof item.afterHash === "string" ? item.afterHash : null
+        };
+      }
+      return null;
+    }).filter(Boolean).slice(-20) : [];
     const mdDraft = (mdDirty || mdUndoStack.length > 0) && typeof raw.mdDraft === "string" ? raw.mdDraft : null;
     const stash = Array.isArray(raw.stash) ? raw.stash.filter((s) => s && typeof s.text === "string" && s.text.length > 0).slice(0, 60).map((s) => ({
       id: typeof s.id === "string" ? s.id : `stash-${Date.now()}`,
@@ -4325,7 +4950,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }).slice(0, opts.maxDocs);
         for (const [docPath, d] of docEntries) {
           const keepDraft = opts.maxDraftLen > 0 && typeof d.mdDraft === "string" && d.mdDraft.length <= opts.maxDraftLen;
-          const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack) ? d.mdUndoStack.slice(-opts.maxUndo).filter((s) => s.length <= opts.maxDraftLen) : [];
+          const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack) ? d.mdUndoStack.slice(-opts.maxUndo).filter((item) => {
+            const str = typeof item === "string" ? item : item?.content;
+            return typeof str === "string" && str.length <= opts.maxDraftLen;
+          }) : [];
           docsOut[docPath] = {
             updatedAt: d.updatedAt,
             viewMode: d.viewMode,
@@ -4456,14 +5084,25 @@ ${String(tasks[i] || "")}`.trim() : brief;
           await replyErr(callId, "\u7F3A\u5C11\u6587\u6863\u8DEF\u5F84\u6216 patches \u66FF\u6362\u5217\u8868\u3002");
           return;
         }
-        const lowerPath = relPath.toLowerCase();
-        const workerMethod = lowerPath.endsWith(".docx") ? "fs/patchDocx" : lowerPath.endsWith(".html") || lowerPath.endsWith(".htm") ? "fs/patchHtml" : lowerPath.endsWith(".srt") ? "fs/patchSrt" : "fs/patchText";
+        const extErr = validateEditablePath(relPath, "any");
+        if (extErr) {
+          await replyErr(callId, extErr);
+          return;
+        }
+        const ext = getLowerFileExt(relPath);
+        const workerMethod = ext === ".docx" ? "fs/patchDocx" : ext === ".html" || ext === ".htm" ? "fs/patchHtml" : ext === ".srt" ? "fs/patchSrt" : "fs/patchText";
         const data = await callWorker(workerMethod, {
           workingDir: ctx.workdir,
           path: relPath,
           patches,
+          ...typeof args.expectedVersion === "string" ? { expectedVersion: args.expectedVersion } : {},
+          ...typeof args.expectedHash === "string" ? { expectedHash: args.expectedHash } : {},
           ...getAuthPayload(ctx.session_id || "", ctx.workdir)
         });
+        if (data?.conflict) {
+          await replyErr(callId, data.message || "\u68C0\u6D4B\u5230\u6587\u6863\u5DF2\u88AB\u5916\u90E8\u4FEE\u6539\uFF0C\u5DF2\u963B\u6B62\u9759\u9ED8\u8986\u76D6\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u6700\u65B0\u7248\u672C\u540E\u518D\u63D0\u4EA4\u4FEE\u6539\u3002");
+          return;
+        }
         if (!data?.ok) {
           await replyErr(callId, data?.message || "\u672A\u80FD\u5728\u6587\u6863\u4E2D\u5339\u914D\u5230\u9700\u8981\u66FF\u6362\u7684\u539F\u6587\u3002");
           return;
@@ -4817,17 +5456,34 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const sid = p.sessionId || args.session_context?.session_id || "";
         const scopeKey = resolveScopeKey(sid, p.workingDir);
         if (op === "saveText") {
+          const extErr = validateEditablePath(p.path, "text");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/saveText", {
             workingDir: p.workingDir,
             path: p.path,
             content: p.content,
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            readToken: p.readToken,
+            truncated: p.truncated,
+            readOnly: p.readOnly,
+            exclusive: Boolean(p.exclusive),
+            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
-          await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+          await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Saved ${data.path} (${data.bytes} bytes).`);
           return;
         }
         if (op === "saveDocx") {
+          const extErr = validateEditablePath(p.path, "docx");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/saveDocx", {
             workingDir: p.workingDir,
@@ -4835,73 +5491,134 @@ ${String(tasks[i] || "")}`.trim() : brief;
             paragraphEdits: p.paragraphEdits || [],
             tableEdits: p.tableEdits || [],
             appendParagraphs: p.appendParagraphs || [],
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
-          await replyOk(callId, data, `Saved ${data.path} (${data.bytes} bytes).`);
+          await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Saved ${data.path} (${data.bytes} bytes).`);
           return;
         }
         if (op === "patchDocx") {
+          const extErr = validateEditablePath(p.path, "docx");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/patchDocx", {
             workingDir: p.workingDir,
             path: p.path,
             patches: p.patches || [],
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
-          await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+          await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
           return;
         }
         if (op === "undoDocx") {
+          const extErr = validateEditablePath(p.path, "docx");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/undoDocx", {
             workingDir: p.workingDir,
             path: p.path,
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
             ...getAuthPayload(sid, p.workingDir)
           });
-          await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+          await replyOk(callId, data, data?.conflict ? data.message || "Undo conflict." : `Restored previous version of ${data.path}.`);
           return;
         }
         if (op === "patchText") {
+          const extErr = validateEditablePath(p.path, "text");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/patchText", {
             workingDir: p.workingDir,
             path: p.path,
             patches: p.patches || [],
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            readToken: p.readToken,
+            truncated: p.truncated,
+            readOnly: p.readOnly,
+            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
-          await replyOk(callId, data, `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
+          await replyOk(callId, data, data?.conflict ? data.message || "Conflict detected." : `Patched ${data.appliedCount || 0} span(s) in ${data.path}.`);
           return;
         }
         if (op === "patchHtml") {
+          const extErr = validateEditablePath(p.path, "html");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/patchHtml", {
             workingDir: p.workingDir,
             path: p.path,
             patches: p.patches || [],
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            readToken: p.readToken,
+            truncated: p.truncated,
+            readOnly: p.readOnly,
+            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} HTML text span(s) in ${data.path}.` : data.message || "HTML patch skipped.");
           return;
         }
         if (op === "patchSrt") {
+          const extErr = validateEditablePath(p.path, "srt");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/patchSrt", {
             workingDir: p.workingDir,
             path: p.path,
             patches: p.patches || [],
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            readToken: p.readToken,
+            truncated: p.truncated,
+            readOnly: p.readOnly,
+            forceOverwrite: Boolean(p.forceOverwrite),
             ...getAuthPayload(sid, p.workingDir)
           });
           await replyOk(callId, data, data.ok ? `Patched ${data.appliedCount || 0} subtitle cue(s) in ${data.path}.` : data.message || "SRT patch skipped.");
           return;
         }
         if (op === "undoText") {
+          const extErr = validateEditablePath(p.path, "text");
+          if (extErr) {
+            await replyErr(callId, extErr);
+            return;
+          }
           await hydrateSessionStoreFromKv();
           const data = await callWorker("fs/undoText", {
             workingDir: p.workingDir,
             path: p.path,
+            expectedVersion: p.expectedVersion,
+            expectedHash: p.expectedHash,
+            readToken: p.readToken,
+            truncated: p.truncated,
+            readOnly: p.readOnly,
             ...getAuthPayload(sid, p.workingDir)
           });
-          await replyOk(callId, data, `Restored previous version of ${data.path}.`);
+          await replyOk(callId, data, data?.conflict ? data.message || "Undo conflict." : `Restored previous version of ${data.path}.`);
           return;
         }
         if (op === "pickFolder") {
@@ -5175,13 +5892,14 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
           original: it.selectedText,
           replacement: editMap.get(String(it.id))
         }));
+        const missingIds = items.filter((it) => !editMap.has(String(it.id))).map((it) => String(it.id));
         if (edits.length === 0) {
           await replyErr(callId, "\u672A\u89E3\u6790\u5230\u6709\u6548\u7684\u5C40\u90E8\u4FEE\u6539\u7ED3\u679C\uFF0C\u8BF7\u91CD\u8BD5");
           return;
         }
         await replyOk(
           callId,
-          { edits, model: aiRes.model || null, usedChatContext: Boolean(chatContextBlock) },
+          { edits, missingIds, model: aiRes.model || null, usedChatContext: Boolean(chatContextBlock) },
           `Generated ${edits.length} inline edit(s).`
         );
         return;

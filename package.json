@@ -1,11 +1,11 @@
 {
   "name": "cindy-sidecar-studio",
-  "version": "3.10.1",
+  "version": "3.11.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node scripts/test-archive.mjs && node scripts/test-workflow.mjs"
+    "test": "node scripts/test-archive.mjs && node scripts/test-doc-safety.mjs && node scripts/test-workflow.mjs"
   },
   "dependencies": {
     "esbuild": "^0.25.0",

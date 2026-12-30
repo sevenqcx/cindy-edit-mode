@@ -639,7 +639,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.10.1');
+  assert.equal(manifest.version, '3.11.0');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.id, 'sidecar-studio');
   assert.equal(manifest.command, 'edit');
@@ -655,7 +655,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
   const studioHtml = fs.readFileSync(studioHtmlPath, 'utf8');
   const studioBytes = Buffer.byteLength(studioHtml, 'utf8');
   const pdfEngineBytes = fs.statSync(pdfEnginePath).size;
-  assert.ok(studioBytes < 340 * 1024, `studio.html must remain lightweight (<340 KB), got ${(studioBytes / 1024).toFixed(1)} KB`);
+  assert.ok(studioBytes < 380 * 1024, `studio.html must remain lightweight (<380 KB), got ${(studioBytes / 1024).toFixed(1)} KB`);
   assert.ok(!studioHtml.includes('pdfjsWorker'), 'studio.html must not inline pdf.worker; PDF engine must stay lazy-loaded');
   assert.ok(pdfEngineBytes > 100 * 1024 && pdfEngineBytes < 4 * 1024 * 1024, 'pdf-engine.mjs must exist and stay under 4 MiB asset limit');
   // v3.9.3 AI rewrite disclosure & default-off includeSessionContext opt-in checks

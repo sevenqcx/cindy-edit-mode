@@ -473,110 +473,6 @@ function kindBadgeLabel(kind, txt) {
   return txt.kindWorker;
 }
 
-const FLOW_EXTRA_STYLE_ID = 'sidecar-flow-v311-extra-styles';
-const FLOW_EXTRA_CSS = `
-.wf-card.state-needs_fix {
-  border-color: var(--flow-rev-stroke);
-  box-shadow: inset 0 2px 0 var(--flow-rev-stroke), var(--wf-card-shadow);
-}
-.wf-state-pill.state-needs_fix {
-  background: var(--flow-rev-soft);
-  color: var(--flow-rev);
-}
-.wf-role-icon.state-needs_fix {
-  background: var(--flow-rev-soft);
-  color: var(--flow-rev);
-}
-.wf-port.state-needs_fix {
-  border-color: var(--flow-rev-stroke);
-}
-.wf-lead-dot.state-needs_fix {
-  background: var(--flow-rev-stroke);
-  box-shadow: 0 0 0 3px var(--flow-rev-soft);
-}
-.wf-card.state-interrupted,
-.wf-card.state-stopped {
-  border-style: dashed;
-  opacity: 0.92;
-}
-.wf-state-pill.state-interrupted {
-  background: var(--flow-warn-soft);
-  color: var(--flow-warn);
-}
-.wf-role-icon.state-interrupted {
-  background: var(--flow-warn-soft);
-  color: var(--flow-warn);
-}
-.wf-state-pill.state-stopped {
-  background: rgba(100, 116, 139, 0.14);
-  color: var(--muted, #64748b);
-}
-.wf-role-icon.state-stopped {
-  background: rgba(100, 116, 139, 0.14);
-  color: var(--muted, #64748b);
-}
-.wf-port.state-interrupted,
-.wf-port.state-stopped {
-  border-color: #94a3b8;
-}
-.wf-card.state-queued {
-  border-style: dotted;
-}
-.wf-state-pill.state-queued,
-.wf-role-icon.state-queued {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.wf-port.state-queued {
-  border-color: var(--accent);
-}
-.wf-degraded-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  margin: 8px 10px 0;
-  border-radius: 8px;
-  background: var(--flow-warn-soft);
-  border: 1px solid var(--flow-warn-stroke);
-  color: var(--flow-warn);
-  font-size: 12px;
-  line-height: 1.35;
-  flex-shrink: 0;
-  z-index: 4;
-}
-.wf-degraded-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.wf-degraded-btn {
-  flex-shrink: 0;
-  padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--flow-warn-stroke);
-  background: transparent;
-  color: var(--flow-warn);
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.wf-degraded-btn:hover {
-  background: var(--flow-warn-soft);
-}
-`;
-
-function ensureFlowExtraStyles() {
-  if (typeof document === 'undefined' || !document.head) return;
-  if (document.getElementById(FLOW_EXTRA_STYLE_ID)) return;
-  const styleEl = document.createElement('style');
-  styleEl.id = FLOW_EXTRA_STYLE_ID;
-  styleEl.textContent = FLOW_EXTRA_CSS;
-  document.head.appendChild(styleEl);
-}
-
 const POLL_BACKOFF_MS = [700, 1500, 3000, 6000, 10000];
 
 function formatRoundLabel(count, atLeast, txt) {
@@ -669,7 +565,6 @@ export function createFlowViewController({
   onToast,
   getLocale,
 }) {
-  ensureFlowExtraStyles();
   const uid = `sfw_${Math.random().toString(36).slice(2, 6)}`;
   const snapshotCacheBySession = new Map();
   const feedCacheBySession = new Map();
