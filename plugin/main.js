@@ -560,7 +560,7 @@
   var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
   var INDEX_BACKOFF_STEPS_MS = [2e3, 4e3, 8e3, 15e3];
   var MAX_TURN_COUNT_PAGES = 12;
-  var MAX_TREE_DEPTH = 20;
+  var MAX_TREE_NODES = 2e3;
   var DEFAULT_FLOW_PRESETS = [
     {
       id: "agile-trio",
@@ -685,8 +685,31 @@
     if (p === "interrupted" || p === "cancelled" || p === "canceled" || p === "aborted") return "interrupted";
     if (p === "stopped" || p === "halted" || p === "terminated" || p === "paused") return "stopped";
     if (p === "error" || p === "failed" || p === "errored" || p === "usage-limit") return "error";
+    if (p === "needs_fix" || p === "needs-fix" || p === "rework" || p === "changes_requested" || p === "changes-requested" || p === "rejected") return "needs_fix";
     if (p === "done" || p === "completed" || p === "finished" || p === "succeeded") return "done";
     if (p === "idle" || p === "ready") return "idle";
+    return "";
+  }
+  function extractExplicitReviewStatusFromRecord(rec) {
+    if (!rec || typeof rec !== "object") return "";
+    const act = rec.activity && typeof rec.activity === "object" ? rec.activity : null;
+    const candidates = [
+      rec.reviewStatus,
+      rec.review_status,
+      act?.reviewStatus,
+      act?.review_status,
+      act?.phase,
+      act?.status,
+      rec.phase,
+      rec.status
+    ];
+    for (const raw of candidates) {
+      const s = String(raw || "").toLowerCase().trim();
+      if (!s) continue;
+      if (s === "rejected") return "rejected";
+      if (s === "needs_fix" || s === "needs-fix" || s === "rework" || s === "changes_requested" || s === "changes-requested") return "needs_fix";
+      if (s === "passed" || s === "approved") return "passed";
+    }
     return "";
   }
   function extractExplicitPhaseFromRecord(rec) {
@@ -1079,7 +1102,13 @@
     return findCanonical(index, scope, botId, name);
   }
   function isRootSession(meta) {
-    return isCompanionRoot(meta) || meta?.orcaRole === "lead" || meta?.source === "bot" && meta.companion?.role !== "clone" && !meta.parentSessionId;
+    if (!meta) return false;
+    if (isCompanionRoot(meta)) return true;
+    const hasExplicitParent = Boolean(meta.parentSessionId || meta.parent_session_id || meta.leadSessionId || meta.lead_session_id);
+    if (hasExplicitParent) return false;
+    const hasUserSend = Boolean(meta.userSendAt || meta.user_send_at);
+    if (meta.orcaRole === "lead" && hasUserSend) return true;
+    return meta.source === "bot" && meta.companion?.role !== "clone" && !hasExplicitParent;
   }
   function sessionTarget(input, payload, index, scope) {
     const sid = payload?.target_session_id || payload?.session_id || payload?.sessionId || input.target_session_id || input.session_id || input.sessionId;
@@ -1230,7 +1259,7 @@
     let localDeviceId = deps.localDeviceId || "";
     const sessionCaches = /* @__PURE__ */ new Map();
     const workerToLeads = new BoundedMap(512);
-    const childToParentMap = new BoundedMap(512);
+    const childToParentMap = new BoundedMap(2048);
     const openingBySession = new BoundedMap(512);
     const roundsBySession = new BoundedMap(512);
     const roundsAtLeastBySession = new BoundedMap(512);
@@ -1775,6 +1804,8 @@
                   status,
                   archived: status === "archived" || s.archived === true,
                   phase: s.phase || "",
+                  reviewStatus: s.reviewStatus || s.review_status || "",
+                  activity: s.activity || null,
                   source: s.source || "",
                   companion: s.companion || null,
                   companionId: s.companionId || s.botId || "",
@@ -1914,9 +1945,8 @@
     }
     async function probeChildParent(id, index) {
       const first = await openingMessage(id);
-      if (!first) return;
       const scope = parseScopedSessionId(id);
-      const parent = detectUpstreamParent([first], null, index.get(id), false, scope, index);
+      const parent = detectUpstreamParent(first ? [first] : [], null, index.get(id), false, scope, index);
       if (!parent) return;
       childToParentMap.set(id, parent.parentScopedId);
       if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, parent.parentScopedId);
@@ -1937,9 +1967,10 @@
         const isCanonicalCompanion = isCompanionRoot(item);
         const isOrcaLead = String(item.orcaRole || "").toLowerCase() === "lead";
         const hasExplicitParent = Boolean(item.parentSessionId);
-        const isNestedOrcaLead = isOrcaLead && (hasExplicitParent || childToParentMap.has(item.id));
-        const isActiveSecondaryTicket = !isOrcaWorker && !item.userSendAt && !isOrcaLead && !isCanonicalCompanion;
-        if (isCanonicalCompanion || isOrcaLead && !isNestedOrcaLead || !isOrcaWorker && !isActiveSecondaryTicket && !hasExplicitParent) continue;
+        const hasUserSend = Boolean(item.userSendAt || item.user_send_at);
+        const isPotentialNestedOrcaLead = isOrcaLead && !isCanonicalCompanion && (hasExplicitParent || childToParentMap.has(item.id) || !hasUserSend);
+        const isActiveSecondaryTicket = !isOrcaWorker && !hasUserSend && !isOrcaLead && !isCanonicalCompanion;
+        if (isCanonicalCompanion || isOrcaLead && !isPotentialNestedOrcaLead || !isOrcaWorker && !isActiveSecondaryTicket && !isPotentialNestedOrcaLead && !hasExplicitParent) continue;
         if (hasExplicitParent) {
           const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
           childToParentMap.set(item.id, pScoped);
@@ -2711,8 +2742,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
         } else if (node.reportCount > 0 && node.lastReportStatus !== "blocked") {
           outcome = "succeeded";
         }
+        const explicitRecordReview = (!node.archived ? extractExplicitReviewStatusFromRecord(liveSt?.state) : "") || extractExplicitReviewStatusFromRecord(dg) || extractExplicitReviewStatusFromRecord(idxMeta) || "";
+        const liveStickyReview = !node.archived && liveSt?.stickyReviewStatus && !(Number(node.lastDispatchAt || 0) > Number(liveSt.stickyReviewAt || 0)) && !(Number(node.lastReportAt || 0) > Number(liveSt.stickyReviewAt || 0) && node.lastReportStatus === "ok") ? liveSt.stickyReviewStatus : "";
         if (!awaitingFollowUp && !liveStartedNewTurn && !interruptedAfterDispatch) {
-          reviewStatus = node.lastReviewStatus || null;
+          reviewStatus = explicitRecordReview || liveStickyReview || node.lastReviewStatus || (rawRuntime === "needs_fix" ? "needs_fix" : null);
         }
         const explicitDigestOutcome = normalizeExplicitOutcome(dg?.outcome || dg?.resultStatus || (dg?.error ? "failed" : ""));
         const liveStickyOutcome = !node.archived && liveSt?.stickyOutcome && !(Number(node.lastDispatchAt || 0) > Number(liveSt.stickyOutcomeAt || 0)) && !(Number(node.lastReportAt || 0) > Number(liveSt.stickyOutcomeAt || 0) && node.lastReportStatus === "ok") ? liveSt.stickyOutcome : null;
@@ -2769,9 +2802,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
           } else if (rawRuntime === "queued" || Number(node.queuedCount || 0) > 0) {
             runtimeState = "queued";
             node.phase = "queued";
-          } else if (reviewStatus === "needs_fix" || reviewStatus === "rejected") {
+          } else if (rawRuntime === "needs_fix" || reviewStatus === "needs_fix" || reviewStatus === "rejected") {
             runtimeState = "idle";
             outcome = outcome || "succeeded";
+            reviewStatus = reviewStatus || "needs_fix";
             node.phase = "needs_fix";
           } else if (rawRuntime === "done") {
             runtimeState = "idle";
@@ -3102,6 +3136,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           const prevLive = liveTaskState.get(sid);
           let stickyOutcome = prevLive?.stickyOutcome || null;
           let stickyOutcomeAt = prevLive?.stickyOutcomeAt || 0;
+          let stickyReviewStatus = prevLive?.stickyReviewStatus || null;
+          let stickyReviewAt = prevLive?.stickyReviewAt || 0;
           let lastRunStartedAt = prevLive?.lastRunStartedAt || 0;
           if (ph === "error") {
             stickyOutcome = "failed";
@@ -3110,19 +3146,28 @@ ${String(tasks[i] || "")}`.trim() : brief;
             const rawP = String(data.state?.activity?.phase || data.state?.phase || data.state?.status || "").toLowerCase();
             stickyOutcome = rawP === "cancelled" || rawP === "canceled" ? "cancelled" : "interrupted";
             stickyOutcomeAt = now;
+          } else if (ph === "needs_fix") {
+            stickyReviewStatus = extractExplicitReviewStatusFromRecord(data.state) || "needs_fix";
+            stickyReviewAt = now;
           } else if (ph === "running") {
             stickyOutcome = null;
             stickyOutcomeAt = 0;
+            stickyReviewStatus = null;
+            stickyReviewAt = 0;
             lastRunStartedAt = now;
           } else if (ph === "done") {
             stickyOutcome = null;
             stickyOutcomeAt = 0;
+            stickyReviewStatus = null;
+            stickyReviewAt = 0;
           }
           liveTaskState.set(sid, {
             state: data.state || null,
             updatedAt: now,
             stickyOutcome,
             stickyOutcomeAt,
+            stickyReviewStatus,
+            stickyReviewAt,
             lastRunStartedAt
           });
         }
@@ -3132,7 +3177,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: now });
         }
         bumpFeedRevision(sid);
-        bumpRelatedLeads(sid, ["done", "error", "interrupted", "stopped"].includes(ph));
+        bumpRelatedLeads(sid, ["done", "error", "interrupted", "stopped", "needs_fix"].includes(ph));
         return;
       }
       if (msg.name === "did-message-created") {
@@ -3274,69 +3319,91 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
       return false;
     }
-    function finalizeNodeSubtree(node, depth, parentId, locale, treeIndex, seen = /* @__PURE__ */ new Set()) {
-      if (!node || seen.has(node.id)) return depth;
-      seen.add(node.id);
-      node.depth = depth;
-      node.parentId = parentId;
-      const rawChildren = Array.isArray(node.children) ? node.children : [];
-      const cleanChildren = [];
-      let maxDepth = depth;
-      const dc = emptyDescendantCounts();
-      for (const ch of rawChildren) {
-        if (!ch || seen.has(ch.id)) continue;
-        const subMax = finalizeNodeSubtree(ch, depth + 1, node.id, locale, treeIndex, seen);
-        if (subMax > maxDepth) maxDepth = subMax;
-        cleanChildren.push(ch);
-        addNodeToDescendantCounts(dc, ch);
-      }
-      node.children = cleanChildren;
-      node.hasChildren = cleanChildren.length > 0;
-      node.descendantCounts = dc;
-      const ownPhase = node.ownPhase || node.phase;
-      node.ownPhase = ownPhase;
-      const subtreePhase = resolveSubtreeAggregatePhase(dc);
-      const hasUnfinishedDescendants = Boolean(subtreePhase);
-      if (node.kind !== "lead" && node.hasChildren && !node.archived && hasUnfinishedDescendants) {
-        node.isCoordinating = true;
-        node.needsWrapUp = false;
-        const ownPrio = AGGREGATE_STATE_PRIORITY[ownPhase] ?? 0;
-        const subPrio = AGGREGATE_STATE_PRIORITY[subtreePhase] ?? 0;
-        if (subPrio > ownPrio) {
-          node.phase = subtreePhase;
-          if (["running", "queued", "waiting", "interrupted"].includes(subtreePhase)) {
-            node.runtimeState = subtreePhase;
+    function finalizeNodeSubtree(rootNode, rootDepth, rootParentId, locale, treeIndex, seen = /* @__PURE__ */ new Set()) {
+      if (!rootNode || seen.has(rootNode.id)) return rootDepth;
+      const stack = [{ node: rootNode, depth: rootDepth, parentId: rootParentId, visited: false }];
+      const subMaxByNode = /* @__PURE__ */ new Map();
+      seen.add(rootNode.id);
+      while (stack.length > 0) {
+        const frame = stack[stack.length - 1];
+        const { node, depth, parentId } = frame;
+        if (!frame.visited) {
+          frame.visited = true;
+          node.depth = depth;
+          node.parentId = parentId;
+          const rawChildren = Array.isArray(node.children) ? node.children : [];
+          const cleanChildren = [];
+          for (const ch of rawChildren) {
+            if (!ch || seen.has(ch.id)) continue;
+            seen.add(ch.id);
+            cleanChildren.push(ch);
           }
+          node.children = cleanChildren;
+          for (let i = cleanChildren.length - 1; i >= 0; i--) {
+            stack.push({ node: cleanChildren[i], depth: depth + 1, parentId: node.id, visited: false });
+          }
+          continue;
         }
-        node.shortStatus = buildNodeShortStatus(node, locale);
-        node.cardSummary = buildNodeCardSummary(node, locale);
-        node.humanSummary = buildNodeHumanSummary(node, locale);
-      } else {
-        node.isCoordinating = false;
+        stack.pop();
+        let maxDepth = depth;
+        const dc = emptyDescendantCounts();
+        for (const ch of node.children) {
+          const subMax = subMaxByNode.get(ch.id) ?? depth + 1;
+          if (subMax > maxDepth) maxDepth = subMax;
+          addNodeToDescendantCounts(dc, ch);
+        }
+        subMaxByNode.set(node.id, maxDepth);
+        node.hasChildren = node.children.length > 0;
+        node.descendantCounts = dc;
+        const ownPhase = node.ownPhase || node.phase;
+        node.ownPhase = ownPhase;
+        const subtreePhase = resolveSubtreeAggregatePhase(dc);
+        const hasUnfinishedDescendants = Boolean(subtreePhase);
+        if (node.kind !== "lead" && node.hasChildren && !node.archived && hasUnfinishedDescendants) {
+          node.isCoordinating = true;
+          node.needsWrapUp = false;
+          const ownPrio = AGGREGATE_STATE_PRIORITY[ownPhase] ?? 0;
+          const subPrio = AGGREGATE_STATE_PRIORITY[subtreePhase] ?? 0;
+          if (subPrio > ownPrio) {
+            node.phase = subtreePhase;
+            if (["running", "queued", "waiting", "interrupted"].includes(subtreePhase)) {
+              node.runtimeState = subtreePhase;
+            }
+          }
+          node.shortStatus = buildNodeShortStatus(node, locale);
+          node.cardSummary = buildNodeCardSummary(node, locale);
+          node.humanSummary = buildNodeHumanSummary(node, locale);
+        } else {
+          node.isCoordinating = false;
+        }
+        treeIndex[node.id] = {
+          id: node.id,
+          sessionId: node.sessionId || null,
+          rawSessionId: node.rawSessionId || null,
+          parentId: node.parentId,
+          depth: node.depth,
+          kind: node.kind,
+          role: node.role,
+          phase: node.phase,
+          ownPhase: node.ownPhase,
+          runtimeState: node.runtimeState || "idle",
+          outcome: node.outcome ?? null,
+          reviewStatus: node.reviewStatus ?? null,
+          archived: Boolean(node.archived),
+          hasChildren: node.hasChildren,
+          isCoordinating: Boolean(node.isCoordinating),
+          descendantCounts: dc
+        };
       }
-      treeIndex[node.id] = {
-        id: node.id,
-        sessionId: node.sessionId || null,
-        rawSessionId: node.rawSessionId || null,
-        parentId: node.parentId,
-        depth: node.depth,
-        kind: node.kind,
-        role: node.role,
-        phase: node.phase,
-        ownPhase: node.ownPhase,
-        runtimeState: node.runtimeState || "idle",
-        outcome: node.outcome ?? null,
-        reviewStatus: node.reviewStatus ?? null,
-        archived: Boolean(node.archived),
-        hasChildren: node.hasChildren,
-        isCoordinating: Boolean(node.isCoordinating),
-        descendantCounts: dc
-      };
-      return maxDepth;
+      return subMaxByNode.get(rootNode.id) ?? rootDepth;
     }
     function hasIndexChildrenCandidate(parentScopedId, sessionIndexMap, visitedSet) {
       if (!parentScopedId || !sessionIndexMap || sessionIndexMap.size === 0) return false;
       const pScope = parseScopedSessionId(parentScopedId);
+      const parentMeta = sessionIndexMap.get(pScope.scopedId);
+      if (parentMeta && !parentMeta.archived && String(parentMeta.orcaRole || "").toLowerCase() === "lead") {
+        return true;
+      }
       for (const item of sessionIndexMap.values()) {
         if (!item || item.archived || ["archived", "deleted"].includes(item.status)) continue;
         if (item.deviceId !== pScope.deviceId) continue;
@@ -3479,7 +3546,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
       for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
         const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
         const childMeta = sessionIndexMap.get(scopedChild);
-        if (isCompanionRoot(childMeta) || childMeta?.orcaRole === "lead") continue;
+        if (isCompanionRoot(childMeta)) continue;
+        if (childMeta?.orcaRole === "lead" && Boolean(childMeta.userSendAt || childMeta.user_send_at) && !childMeta.parentSessionId) continue;
         childToParentMap.set(scopedChild, scope.scopedId);
         if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
       }
@@ -3591,6 +3659,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       await mapLimited(residents, (ch) => countTurns(ch.id, workerActBySession.get(ch.id), forceRefresh));
       const discoveredByParent = /* @__PURE__ */ new Map();
       const visitedTreeKeys = /* @__PURE__ */ new Set([scope.scopedId, scope.rawSessionId]);
+      let discoveredNodeCount = 0;
       const markVisitedNode = (n) => {
         if (!n) return;
         if (n.id) visitedTreeKeys.add(n.id);
@@ -3634,8 +3703,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         ...level1Snapshot.workers.filter((w) => !w.archived && Boolean(w.sessionId)),
         ...wrappedActiveParentCandidates
       ].map((w) => ({ node: w, depth: 1, parentId: scope.scopedId }));
+      discoveredNodeCount += frontier.length;
       let currentDepth = 1;
-      while (frontier.length > 0 && currentDepth < MAX_TREE_DEPTH) {
+      while (frontier.length > 0 && discoveredNodeCount < MAX_TREE_NODES) {
         const nextDepth = currentDepth + 1;
         const waveParentSpecs = [];
         const waveCandidates = [];
@@ -3670,7 +3740,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
           if (freshChildren.length === 0) continue;
           const allowedChildIds = /* @__PURE__ */ new Set();
           for (const ch of freshChildren) {
+            if (discoveredNodeCount >= MAX_TREE_NODES) break;
             markVisitedNode(ch);
+            discoveredNodeCount += 1;
             allowedChildIds.add(ch.id);
             registerNodeIds(ch, pNode.id);
             if (ch.sessionId) {
@@ -3784,12 +3856,18 @@ ${String(tasks[i] || "")}`.trim() : brief;
           protectedAncestorIds
         );
         const attachVisited = /* @__PURE__ */ new Set([scope.scopedId]);
-        const attachChildren = (parentNode) => {
-          if (!parentNode) return;
+        const attachQueue = [];
+        for (const w of result.workers) {
+          attachVisited.add(w.id);
+          attachQueue.push(w);
+        }
+        for (let qi = 0; qi < attachQueue.length; qi++) {
+          const parentNode = attachQueue[qi];
+          if (!parentNode) continue;
           const spec = discoveredByParent.get(parentNode.id);
           if (!spec) {
             parentNode.children = [];
-            return;
+            continue;
           }
           const subRes = buildFlowSnapshotModel(
             spec.parentSessionId,
@@ -3809,14 +3887,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
           for (const ch of subRes.workers) {
             if (!spec.allowedChildIds.has(ch.id) || attachVisited.has(ch.id)) continue;
             attachVisited.add(ch.id);
-            attachChildren(ch);
             kids.push(ch);
+            attachQueue.push(ch);
           }
           parentNode.children = kids;
-        };
-        for (const w of result.workers) {
-          attachVisited.add(w.id);
-          attachChildren(w);
         }
         const treeIndex = {};
         const rootCounts = emptyDescendantCounts();
@@ -4421,18 +4495,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             const isCanonicalCompanion = isCompanionRoot(s);
             const isOrcaLead = s.orcaRole === "lead";
             const hasUserSend = Boolean(s.userSendAt || s.user_send_at);
-            if (isOrcaMember(s) || !isOrcaLead && !isCanonicalCompanion && (isKnownChild || !hasUserSend)) {
-              secondaryCandidates.push({
-                id: s.id,
-                scopedId,
-                rawId,
-                deviceIdForScope: parsed.deviceId || devIdForScope,
-                isLocal,
-                explicitParent
-              });
-              continue;
-            }
-            rootCandidates.push({
+            const rootCandidateObj = {
               id: scopedId,
               scopedId,
               rawId,
@@ -4444,7 +4507,20 @@ ${String(tasks[i] || "")}`.trim() : brief;
               workingDir: s.workingDir || "",
               lastActivityMs: parseTimestampMs(s.lastActivityAt || s.updatedAt || s.createdAt || ""),
               sessionUrl: buildSessionUrl(s.id, devIdForScope, s.sessionUrl)
-            });
+            };
+            if (isOrcaMember(s) || !isCanonicalCompanion && (isKnownChild || !hasUserSend)) {
+              secondaryCandidates.push({
+                id: s.id,
+                scopedId,
+                rawId,
+                deviceIdForScope: parsed.deviceId || devIdForScope,
+                isLocal,
+                explicitParent,
+                rootFallback: isOrcaLead && !isKnownChild ? rootCandidateObj : null
+              });
+              continue;
+            }
+            rootCandidates.push(rootCandidateObj);
           }
         }
       }
@@ -4478,7 +4554,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
           const leads = sec.isLocal && workerToLeads.get(sec.rawId);
           if (leads && leads.size > 0) parentId = [...leads][0];
         }
-        if (parentId) recordParentChild(parentId, sec.scopedId);
+        if (parentId) {
+          recordParentChild(parentId, sec.scopedId);
+        } else if (sec.rootFallback) {
+          rootCandidates.push(sec.rootFallback);
+        }
       }
       let effectiveCurrentRootId = "";
       if (currentScope.scopedId) {
@@ -5380,7 +5460,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
       context: typeof s.context === "string" ? s.context.slice(0, 800) : "",
       target: s.target && typeof s.target === "object" ? s.target : { kind: "md-read" },
       note: typeof s.note === "string" ? s.note : "",
-      charOffset: Number.isInteger(Number(s.charOffset)) ? Number(s.charOffset) : -1
+      charOffset: Number.isInteger(Number(s.charOffset)) ? Number(s.charOffset) : -1,
+      docPath: typeof s.docPath === "string" ? s.docPath : "",
+      docHash: typeof s.docHash === "string" ? s.docHash : null,
+      docVersion: typeof s.docVersion === "string" ? s.docVersion : null,
+      stale: Boolean(s.stale),
+      ...typeof s.lastError === "string" && s.lastError ? { lastError: s.lastError.slice(0, 240) } : {}
     })) : [];
     const stashGlobalNote = typeof raw.stashGlobalNote === "string" ? raw.stashGlobalNote.slice(0, 2e3) : "";
     return {
