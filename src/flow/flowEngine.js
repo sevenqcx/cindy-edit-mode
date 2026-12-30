@@ -41,7 +41,7 @@ const RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1000;
 const CROSS_SESSION_GRACE_MS = 15 * 60 * 1000;
 const INBOX_IDLE_WRAP_MS = 24 * 3600 * 1000;
 const MAX_STANDALONE_HISTORY_MESSAGES = 2000;
-const MAX_STANDALONE_HISTORY_PAGES = 16;
+const MAX_STANDALONE_HISTORY_PAGES = Math.ceil(MAX_STANDALONE_HISTORY_MESSAGES / 120);
 const MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
 const INDEX_BACKOFF_STEPS_MS = [2000, 4000, 8000, 15000];
 const MAX_TURN_COUNT_PAGES = 12;
@@ -607,8 +607,36 @@ function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), pro
   if (protectedIds && (protectedIds.has(node.id) || (node.sessionId && protectedIds.has(node.sessionId)) || (node.rawSessionId && protectedIds.has(node.rawSessionId)))) {
     return false;
   }
-  // Iron Rule 0: a newer active dispatch has been sent without a newer report/interrupt back -> NEVER wrapped up (unless already archived)
+  const ts = Number(node.lastActivityAt || node.startedAt || 0);
+  const isCollabPermanent = node.kind === 'worker'
+    || Boolean(node.isNestedOrcaLead)
+    || String(node.orcaRole || '').toLowerCase() === 'lead';
+  const isIndependentSession = !isCollabPermanent && (
+    node.kind === 'ticket'
+    || (node.kind === 'session' && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion)
+  );
+  // Inbox mode (P2): an ordinary non-collab ticket explicitly marked done and silent >24h (even without a text receipt back)
+  // must not be held on canvas forever by stale lastDispatchAt > lastReportAt.
+  const isStaleCompletedInboxTicket = Boolean(
+    isIndependentSession
+    && !node.archived
+    && !node.isCurrentSession
+    && node.phase === 'done'
+    && Number(node.queuedCount || 0) === 0
+    && (!Array.isArray(node.pendingInteractions) || node.pendingInteractions.length === 0)
+    && node.outcome !== 'failed'
+    && node.outcome !== 'interrupted'
+    && node.outcome !== 'cancelled'
+    && node.reviewStatus !== 'needs_fix'
+    && node.reviewStatus !== 'rejected'
+    && !['blocked', 'needs_fix', 'rejected', 'error'].includes(node.lastReportStatus)
+    && ts > 0
+    && (nowMs - ts) > INBOX_IDLE_WRAP_MS
+  );
+
+  // Iron Rule 0: a newer active dispatch has been sent without a newer report/interrupt back -> NEVER wrapped up (unless already archived or stale >24h explicitly done ordinary ticket)
   const hasNewerActiveDispatch = !node.archived
+    && !isStaleCompletedInboxTicket
     && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)
     && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0)
     && !['stopped', 'interrupted', 'error'].includes(node.phase);
@@ -636,15 +664,11 @@ function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), pro
 
   // Rule 2: Orca team members (kind==='worker') AND unarchived nested Orca Lead coordinators (orcaRole==='lead')
   // stay permanently visible on the main canvas while open/unarchived (exempt from 24h inbox auto-wrap)
-  if (node.kind === 'worker' || node.isNestedOrcaLead || String(node.orcaRole || '').toLowerCase() === 'lead') {
+  if (isCollabPermanent) {
     return Boolean(node.archived);
   }
 
-  const ts = Number(node.lastActivityAt || node.startedAt || 0);
-
   // Rule 3: Independent tickets & unarchived non-canonical-companion sessions (non-collab one-off tasks)
-  const isIndependentSession = node.kind === 'ticket'
-    || (node.kind === 'session' && (Boolean(node.sessionIndexMatched) || Boolean(node.archived)) && !node.isCanonicalCompanion);
   if (isIndependentSession) {
     if (!node.archived) {
       // Inbox mode: non-collab one-off completed/idle tickets silent for >24h auto-wrap into Wrapped Up drawer
@@ -972,7 +996,9 @@ export function createFlowEngine(deps = {}) {
         dirty: true,
         hasInitialLoad: false,
         historyHasMore: false,
+        historyExhausted: false,
         leadHistoryPruned: false,
+        lastKnownCompanionRoot: null,
         observedHumanMsgIds: new Set(),
         maxObservedLeadRounds: 0,
         indexDegraded: false,
@@ -1559,10 +1585,12 @@ export function createFlowEngine(deps = {}) {
   }
 
   function finalizeLeadHistoryCache(cache, receipts, maxCachedMessages = 600) {
-    for (const row of cache.messagesById.values()) {
-      if (row.role === 'tool_use' && row.toolUseId && receipts.has(row.toolUseId)) {
-        const rec = receipts.get(row.toolUseId);
-        cache.messagesById.set(rec.id, rec);
+    if (receipts && receipts.size > 0) {
+      for (const row of cache.messagesById.values()) {
+        if (row.role === 'tool_use' && row.toolUseId && receipts.has(row.toolUseId)) {
+          const rec = receipts.get(row.toolUseId);
+          cache.messagesById.set(rec.id, rec);
+        }
       }
     }
     if (cache.messagesById.size > maxCachedMessages) {
@@ -1572,6 +1600,7 @@ export function createFlowEngine(deps = {}) {
         .slice(0, keepCount);
       cache.messagesById = new Map(recent.map((m) => [m.id, m]));
       cache.leadHistoryPruned = true;
+      cache.historyExhausted = false;
     }
     const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
     cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
@@ -1585,7 +1614,8 @@ export function createFlowEngine(deps = {}) {
     const receipts = new Map();
 
     // Fast single-page load (latest 120 messages) for sub-second cold open;
-    // companion main chats strictly stop at page 1, while non-companion standalone tasks can paginate further via syncLeadHistoryMorePages.
+    // do NOT prematurely prune to 600 here—caller finalizes with 2000+ ceiling for confirmed standalone tasks
+    // or 600 ceiling for companion roots / unknown sessions.
     const args = {
       session_ids: [cache.leadSessionId],
       roles: ['user', 'tool_use', 'tool_result'],
@@ -1602,17 +1632,23 @@ export function createFlowEngine(deps = {}) {
       throw new Error(res.error || 'History unavailable');
     }
     cache.retryAt = 0;
-    if (forceRefresh) cache.messagesById.clear();
+    if (forceRefresh) {
+      cache.messagesById.clear();
+      cache.historyExhausted = false;
+      cache.leadHistoryPruned = false;
+    }
     let pageHasMore = false;
     let nextCursor = '';
+    let page1RowsCount = 0;
+    let page1TouchedExisting = false;
     if (res.ok) {
       const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+      page1RowsCount = rows.length;
       pageHasMore = Boolean(res.data?.hasMore);
       nextCursor = String(res.data?.nextCursor || res.data?.next_cursor || '').trim();
-      if (pageHasMore) cache.historyHasMore = true;
-      else if (forceRefresh || !cache.leadHistoryPruned) cache.historyHasMore = false;
       for (const row of rows) {
         if (!row || !row.id) continue;
+        if (cache.messagesById.has(row.id)) page1TouchedExisting = true;
         if (isRealHumanUserMessage(row)) {
           cache.observedHumanMsgIds.add(String(row.id));
         }
@@ -1624,25 +1660,28 @@ export function createFlowEngine(deps = {}) {
       }
     }
 
-    finalizeLeadHistoryCache(cache, receipts, 600);
-    return { requestId, pageHasMore, nextCursor, receipts };
+    return { requestId, pageHasMore, nextCursor, receipts, page1RowsCount, page1TouchedExisting, forceRefresh: Boolean(forceRefresh) };
   }
 
   async function syncLeadHistoryMorePages(cache, page1Info) {
     if (!page1Info || !page1Info.pageHasMore || !page1Info.nextCursor) return;
-    const { requestId, receipts } = page1Info;
+    const { requestId, receipts, forceRefresh } = page1Info;
     let cursor = page1Info.nextCursor;
     let pageHasMore = true;
     let pagesFetched = 1;
-    let fetchedRowsTotal = cache.messagesById.size;
+    let fetchedRowsTotal = Number(page1Info.page1RowsCount || 0);
+    let stitchedIntoExhaustedCache = false;
     const seenCursors = new Set([cursor]);
 
     while (pagesFetched < MAX_STANDALONE_HISTORY_PAGES && fetchedRowsTotal < MAX_STANDALONE_HISTORY_MESSAGES) {
+      const remaining = MAX_STANDALONE_HISTORY_MESSAGES - fetchedRowsTotal;
+      if (remaining <= 0) break;
+      const pageLimit = Math.min(120, remaining);
       const res = await hostCall('cindy_helper', 'get_chat_history', {
         session_ids: [cache.leadSessionId],
         roles: ['user', 'tool_use', 'tool_result'],
         order: 'desc',
-        limit: 120,
+        limit: pageLimit,
         cursor,
         include_rewound: false,
         include_full_history: false,
@@ -1656,16 +1695,18 @@ export function createFlowEngine(deps = {}) {
       const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
       pageHasMore = Boolean(res.data?.hasMore);
       let addedNew = 0;
+      let touchedExisting = false;
       for (const row of rows) {
         if (!row || !row.id) continue;
         fetchedRowsTotal += 1;
+        if (cache.messagesById.has(row.id)) touchedExisting = true;
         if (isRealHumanUserMessage(row)) {
           cache.observedHumanMsgIds.add(String(row.id));
         }
         if (row.role === 'tool_result') {
           if (row.toolUseId && !receipts.has(row.toolUseId)) {
             receipts.set(row.toolUseId, row);
-            addedNew += 1;
+            if (!cache.messagesById.has(row.id)) addedNew += 1;
           }
           continue;
         }
@@ -1673,6 +1714,10 @@ export function createFlowEngine(deps = {}) {
           cache.messagesById.set(row.id, row);
           addedNew += 1;
         }
+      }
+      if (!forceRefresh && cache.historyExhausted && !cache.leadHistoryPruned && (touchedExisting || addedNew === 0)) {
+        stitchedIntoExhaustedCache = true;
+        break;
       }
       const nextCur = String(res.data?.nextCursor || res.data?.next_cursor || '').trim();
       if (!pageHasMore || !nextCur || seenCursors.has(nextCur) || rows.length === 0 || addedNew === 0) {
@@ -1683,12 +1728,18 @@ export function createFlowEngine(deps = {}) {
       cursor = nextCur;
     }
 
-    cache.historyHasMore = Boolean(pageHasMore && (pagesFetched >= MAX_STANDALONE_HISTORY_PAGES || fetchedRowsTotal >= MAX_STANDALONE_HISTORY_MESSAGES || pageHasMore));
-    if (!pageHasMore) {
+    if (stitchedIntoExhaustedCache) {
+      cache.historyExhausted = true;
       cache.historyHasMore = false;
       cache.leadHistoryPruned = false;
+    } else if (!pageHasMore) {
+      cache.historyExhausted = true;
+      cache.historyHasMore = false;
+      cache.leadHistoryPruned = false;
+    } else {
+      cache.historyExhausted = false;
+      cache.historyHasMore = true;
     }
-    finalizeLeadHistoryCache(cache, receipts, MAX_STANDALONE_HISTORY_MESSAGES);
   }
 
   async function openingMessage(id) {
@@ -3476,16 +3527,56 @@ export function createFlowEngine(deps = {}) {
     if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
 
     const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
-
-    // Non-companion standalone tasks paginate full history (up to 2000 msgs / 16 pages) when nextCursor is available;
-    // canonical companion roots strictly remain single-page (120 msgs) + reverse child probing so 25k-msg companions stay instant!
-    if (syncPage1Info && syncPage1Info.pageHasMore && syncPage1Info.nextCursor && !isCompanionRoot(selfIndexMeta)) {
-      await syncLeadHistoryMorePages(cache, syncPage1Info);
-      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
-    }
-
     const wasIndexDegraded = Boolean(cache.indexDegraded || cache.lastSnapshot?.degraded);
     const isIndexDegraded = Boolean(indexResult.degraded);
+
+    // Fetch selfDigest before deciding full-scan eligibility so companion identity is cross-verified
+    // against list_sessions, get_task_digest, and cached lastKnownCompanionRoot.
+    const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
+    if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+
+    if (isCompanionRoot(selfIndexMeta) || isCompanionRoot(selfDigest)) {
+      cache.lastKnownCompanionRoot = true;
+    } else if (!isIndexDegraded && selfIndexMeta && !isCompanionRoot(selfIndexMeta) && !isCompanionRoot(selfDigest)) {
+      cache.lastKnownCompanionRoot = false;
+    }
+
+    // Strict fail-closed standalone gate: ONLY paginate beyond page 1 when index succeeded, selfIndexMeta exists,
+    // and neither index, digest, nor cached identity indicates a companion root!
+    const isConfirmedStandalone = Boolean(
+      !isIndexDegraded
+      && selfIndexMeta
+      && !isCompanionRoot(selfIndexMeta)
+      && !isCompanionRoot(selfDigest)
+      && cache.lastKnownCompanionRoot !== true
+    );
+
+    if (syncPage1Info) {
+      if (isConfirmedStandalone) {
+        if (!syncPage1Info.pageHasMore) {
+          cache.historyExhausted = true;
+          cache.historyHasMore = false;
+          cache.leadHistoryPruned = false;
+        } else if (!syncPage1Info.forceRefresh && cache.historyExhausted && !cache.leadHistoryPruned && syncPage1Info.page1TouchedExisting && Boolean(syncPage1Info.nextCursor)) {
+          // Incremental refresh page 1 seamlessly overlapped an already-exhausted cache: keep full history & exact round count!
+          cache.historyHasMore = false;
+          cache.leadHistoryPruned = false;
+        } else if (syncPage1Info.nextCursor) {
+          await syncLeadHistoryMorePages(cache, syncPage1Info);
+          if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+        } else {
+          cache.historyExhausted = false;
+          cache.historyHasMore = true;
+        }
+        finalizeLeadHistoryCache(cache, syncPage1Info.receipts, MAX_STANDALONE_HISTORY_MESSAGES + 200);
+      } else {
+        // Companion root OR degraded/unknown index: strictly remain single-page (limit: 120)
+        cache.historyExhausted = !syncPage1Info.pageHasMore && !cache.leadHistoryPruned;
+        cache.historyHasMore = Boolean(syncPage1Info.pageHasMore || cache.leadHistoryPruned);
+        finalizeLeadHistoryCache(cache, syncPage1Info.receipts, 600);
+      }
+    }
+
     if ((!shouldSyncHist && needsLivePoll) || (wasIndexDegraded !== isIndexDegraded) || (isIndexDegraded && indexRetryDue)) {
       cache.revision = ++serial;
     }
@@ -3501,7 +3592,6 @@ export function createFlowEngine(deps = {}) {
     };
 
     // Resolve direction before any incoming report can seed the child index.
-    const selfDigest = await fetchDigest(scope.scopedId, forceRefresh);
     let upstream = detectUpstreamParent(orderedMessages, selfDigest, selfIndexMeta,
       cache.historyHasMore, scope, sessionIndexMap);
     if (!upstream && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
