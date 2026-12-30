@@ -182,6 +182,36 @@
       detail: isEn ? "Actively processing the assigned task." : "\u6B63\u5728\u6309\u76EE\u6807\u7A33\u6B65\u63A8\u8FDB\u5F53\u524D\u4EFB\u52A1\u3002"
     };
   }
+  function formatDescendantOverview(dc, locale = "zh-CN", prefix = true) {
+    if (!dc || Number(dc.total || 0) <= 0) return "";
+    const isEn = String(locale || "").toLowerCase().startsWith("en");
+    const running = Number(dc.running || 0);
+    const queued = Number(dc.queued || 0);
+    const waiting = Number(dc.waiting || 0);
+    const needsFix = Number(dc.needsFix || 0);
+    const failed = Number(dc.failed || 0);
+    const interrupted = Number(dc.interrupted || 0) + Number(dc.stopped || 0);
+    const done = Number(dc.done || 0);
+    const total = Number(dc.total || 0);
+    const parts = [];
+    if (running > 0) parts.push(isEn ? `${running} running` : `${running} \u63A8\u8FDB\u4E2D`);
+    if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} \u6392\u961F\u4E2D`);
+    if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} \u5F85\u786E\u8BA4`);
+    if (needsFix > 0) parts.push(isEn ? `${needsFix} needs fix` : `${needsFix} \u5F85\u8FD4\u4FEE`);
+    if (failed > 0) parts.push(isEn ? `${failed} failed` : `${failed} \u5931\u8D25`);
+    if (interrupted > 0) parts.push(isEn ? `${interrupted} stopped` : `${interrupted} \u5DF2\u4E2D\u65AD`);
+    if (done > 0) parts.push(isEn ? `${done} done` : `${done} \u5DF2\u5B8C\u6210`);
+    const body = parts.join(" / ") || (isEn ? `${total} subtasks` : `${total} \u9879\u4E0B\u5C5E`);
+    if (!prefix) return body;
+    const hasActive = running + queued + waiting + needsFix + failed > 0;
+    if (hasActive) {
+      return isEn ? `Coordinating \xB7 ${body}` : `\u7EDF\u7B79\u4E2D \xB7 \u4E0B\u5C5E ${body}`;
+    }
+    if (done === total && total > 0) {
+      return isEn ? `Subtree delivered (${total})` : `\u4E0B\u5C5E ${total} \u9879\u5168\u90E8\u5DF2\u4EA4\u4ED8`;
+    }
+    return isEn ? `Subtree \xB7 ${body}` : `\u4E0B\u5C5E ${body}`;
+  }
   function buildNodeShortStatus(node, locale = "zh-CN") {
     const isEn = String(locale || "").toLowerCase().startsWith("en");
     const phase = String(node?.phase || "idle").toLowerCase();
@@ -190,19 +220,22 @@
     const reviewStatus = String(node?.reviewStatus || "").toLowerCase();
     const archived = Boolean(node?.archived);
     if (node?.kind === "lead") {
-      const total = Number(node?.workerCount || 0);
-      const active = Number(node?.runningWorkerCount || 0);
-      const queued = Number(node?.queuedWorkerCount || 0);
-      const waiting = Number(node?.waitingWorkerCount || 0);
-      const needsFix = Number(node?.needsFixWorkerCount || 0);
-      const failed = Number(node?.failedWorkerCount || 0);
-      const interrupted = Number(node?.interruptedWorkerCount || 0);
-      const done = Number(node?.doneWorkerCount || 0);
+      const dc = node?.descendantCounts;
+      const isMultiLevel = Number(node?.maxDepth || 0) > 1 && dc && Number(dc.total || 0) > 0;
+      const total = isMultiLevel ? Number(dc.total || 0) : Number(node?.workerCount || 0);
+      const active = isMultiLevel ? Number(dc.running || 0) : Number(node?.runningWorkerCount || 0);
+      const queued = isMultiLevel ? Number(dc.queued || 0) : Number(node?.queuedWorkerCount || 0);
+      const waiting = isMultiLevel ? Number(dc.waiting || 0) : Number(node?.waitingWorkerCount || 0);
+      const needsFix = isMultiLevel ? Number(dc.needsFix || 0) : Number(node?.needsFixWorkerCount || 0);
+      const failed = isMultiLevel ? Number(dc.failed || 0) : Number(node?.failedWorkerCount || 0);
+      const interrupted = isMultiLevel ? Number(dc.interrupted || 0) + Number(dc.stopped || 0) : Number(node?.interruptedWorkerCount || 0);
+      const done = isMultiLevel ? Number(dc.done || 0) : Number(node?.doneWorkerCount || 0);
       if (total === 0) return isEn ? "Ready to coordinate" : "\u7B49\u5F85\u53D1\u8D77\u534F\u540C";
       if (active === 0 && queued === 0 && waiting === 0 && needsFix === 0 && failed === 0 && interrupted === 0 && done === total) {
         return isEn ? `${total} members \xB7 All delivered` : `${total} \u4F4D\u6210\u5458 \xB7 \u5168\u90E8\u5DF2\u4EA4\u4ED8`;
       }
       const parts = [];
+      if (isMultiLevel) parts.push(isEn ? `${node.maxDepth} levels` : `${node.maxDepth} \u5C42\u534F\u540C`);
       if (active > 0) parts.push(isEn ? `${active} active` : `${active} \u8FDB\u884C\u4E2D`);
       if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} \u6392\u961F\u4E2D`);
       if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} \u5F85\u786E\u8BA4`);
@@ -212,8 +245,19 @@
       if (done > 0) parts.push(isEn ? `${done} delivered` : `${done} \u5DF2\u4EA4\u4ED8`);
       return parts.join(" \xB7 ") || (isEn ? `${total} members` : `\u5171 ${total} \u4F4D\u6210\u5458`);
     }
+    if (!archived && node?.isCoordinating && (!node?.ownPhase || ["done", "idle"].includes(String(node.ownPhase).toLowerCase()))) {
+      if (phase === "error") return isEn ? "Subtree error" : "\u7EDF\u7B79\u5F02\u5E38\u5F85\u770B";
+      if (phase === "waiting") return isEn ? "Subtree review" : "\u7EDF\u7B79\u5F85\u786E\u8BA4";
+      if (phase === "needs_fix") return isEn ? "Subtree fix" : "\u4E0B\u5C5E\u5F85\u8FD4\u4FEE";
+      if (phase === "interrupted") return isEn ? "Subtree stopped" : "\u4E0B\u5C5E\u5DF2\u4E2D\u65AD";
+      if (phase === "queued") return isEn ? "Subtree queued" : "\u4E0B\u5C5E\u6392\u961F\u4E2D";
+      return isEn ? "Coordinating" : "\u7EDF\u7B79\u63A8\u8FDB\u4E2D";
+    }
     if (!archived && (phase === "waiting" || runtimeState === "waiting")) {
       return isEn ? "Needs sign-off" : "\u7B49\u4F60\u786E\u8BA4\u62CD\u677F";
+    }
+    if (!archived && node?.isCoordinating && phase !== "error" && phase !== "interrupted" && phase !== "stopped" && phase !== "needs_fix") {
+      return isEn ? "Coordinating" : "\u7EDF\u7B79\u63A8\u8FDB\u4E2D";
     }
     if (!archived && (phase === "running" || runtimeState === "running")) {
       if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
@@ -248,6 +292,14 @@
     const archived = Boolean(node?.archived);
     if (node?.kind === "lead") {
       return buildNodeShortStatus(node, locale);
+    }
+    if (!archived && node?.isCoordinating && node?.descendantCounts?.total > 0) {
+      const ownP = String(node?.ownPhase || "").toLowerCase();
+      const isSelfHigherAlert = ownP && ["waiting", "error", "interrupted", "stopped", "needs_fix"].includes(ownP);
+      if (!isSelfHigherAlert) {
+        const coord = formatDescendantOverview(node.descendantCounts, locale, true);
+        if (coord) return clipChars(coord, 56);
+      }
     }
     if (!archived && (phase === "running" || runtimeState === "running")) {
       const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 40, locale);
@@ -309,11 +361,22 @@
     const reviewStatus = String(node?.reviewStatus || "").toLowerCase();
     const archived = Boolean(node?.archived);
     if (node?.kind === "lead") {
-      const total = Number(node?.workerCount || 0);
+      const total = Number(node?.descendantCounts?.total || node?.workerCount || 0);
       if (total === 0) {
         return isEn ? "No collaboration members yet. Add roles or launch a team template below." : "\u5F53\u524D\u4F1A\u8BDD\u5C1A\u672A\u62C6\u6D3E\u534F\u540C\u6210\u5458\uFF0C\u53EF\u5728\u5E95\u90E8\u5FEB\u6377\u6DFB\u52A0\u89D2\u8272\u6216\u5957\u7528\u56E2\u961F\u6A21\u677F\u3002";
       }
+      const maxDepth = Number(node?.maxDepth || 1);
+      if (maxDepth > 1) {
+        const overview = formatDescendantOverview(node.descendantCounts, locale, false);
+        return isEn ? `Coordinating ${total} node(s) across ${maxDepth} level(s) (${overview}). Click any node to inspect or jump.` : `\u5F53\u524D\u7EDF\u7B79 ${maxDepth} \u5C42\u5171 ${total} \u4E2A\u534F\u540C\u8282\u70B9\uFF08${overview}\uFF09\uFF0C\u70B9\u51FB\u4EFB\u610F\u5C42\u5361\u7247\u5747\u53EF\u67E5\u770B\u4EA7\u51FA\u6216\u76F4\u8FBE\u4F1A\u8BDD\u3002`;
+      }
       return isEn ? `Coordinating ${total} team member(s). Select any card to inspect deliverables or jump to its chat.` : `\u5F53\u524D\u7EDF\u7B79 ${total} \u4F4D\u534F\u540C\u6210\u5458\uFF0C\u70B9\u51FB\u4EFB\u610F\u5361\u7247\u53EF\u67E5\u770B\u5177\u4F53\u4EA7\u51FA\u3001\u6587\u6863\u6216\u76F4\u8FBE\u5BF9\u5E94\u4F1A\u8BDD\u3002`;
+    }
+    if (!archived && node?.isCoordinating && node?.descendantCounts?.total > 0) {
+      const coord = formatDescendantOverview(node.descendantCounts, locale, true);
+      const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 56, locale);
+      if (coord && goal) return isEn ? `${coord} (Goal: ${goal})` : `${coord}\uFF08\u76EE\u6807\uFF1A${goal}\uFF09`;
+      if (coord) return coord;
     }
     if (!archived && (phase === "running" || runtimeState === "running") && node?.liveToolHuman?.detail) {
       const goal = extractSubstantiveSummary(node?.latestDispatchRaw || "", "", 64, locale);
@@ -497,6 +560,7 @@
   var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
   var INDEX_BACKOFF_STEPS_MS = [2e3, 4e3, 8e3, 15e3];
   var MAX_TURN_COUNT_PAGES = 12;
+  var MAX_TREE_DEPTH = 20;
   var DEFAULT_FLOW_PRESETS = [
     {
       id: "agile-trio",
@@ -940,8 +1004,12 @@
     }
     return true;
   }
-  function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = {}) {
+  function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), protectedIds = null } = {}) {
     if (!node || node.kind === "lead") return false;
+    if (node.isCoordinating) return false;
+    if (protectedIds && (protectedIds.has(node.id) || node.sessionId && protectedIds.has(node.sessionId) || node.rawSessionId && protectedIds.has(node.rawSessionId))) {
+      return false;
+    }
     const hasNewerActiveDispatch = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0) && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0) && !["stopped", "interrupted", "error"].includes(node.phase);
     if (hasNewerActiveDispatch) {
       return false;
@@ -1161,22 +1229,22 @@
     const getNow = () => typeof deps.now === "function" ? deps.now() : Date.now();
     let localDeviceId = deps.localDeviceId || "";
     const sessionCaches = /* @__PURE__ */ new Map();
-    const workerToLeads = new BoundedMap();
-    const childToParentMap = new BoundedMap();
-    const openingBySession = new BoundedMap();
-    const roundsBySession = new BoundedMap();
-    const roundsAtLeastBySession = new BoundedMap();
+    const workerToLeads = new BoundedMap(512);
+    const childToParentMap = new BoundedMap(512);
+    const openingBySession = new BoundedMap(512);
+    const roundsBySession = new BoundedMap(512);
+    const roundsAtLeastBySession = new BoundedMap(512);
     const reads = new BoundedMap(128);
     let serial = getNow();
     let droppedAt = ++serial;
     const revisionFor = (sid) => feedRevisionBySession.get(sid) ?? droppedAt;
-    const digestCache = new BoundedMap();
-    const workerActCache = new BoundedMap();
-    const feedRevisionBySession = new BoundedMap();
+    const digestCache = new BoundedMap(512);
+    const workerActCache = new BoundedMap(512);
+    const feedRevisionBySession = new BoundedMap(512);
     const feedCacheBySession = /* @__PURE__ */ new Map();
-    const liveToolActivity = new BoundedMap();
-    const liveTaskState = new BoundedMap();
-    const liveWorkerTrail = new BoundedMap();
+    const liveToolActivity = new BoundedMap(512);
+    const liveTaskState = new BoundedMap(512);
+    const liveWorkerTrail = new BoundedMap(512);
     let indexGeneration = 0;
     let sessionIndexCache = {
       map: /* @__PURE__ */ new Map(),
@@ -1250,7 +1318,7 @@
         workerToLeads.set(rawWorkerId, set);
       }
       set.add(scopedLeadId);
-      if (set.size > 16) set.delete(set.values().next().value);
+      if (set.size > 32) set.delete(set.values().next().value);
     }
     function bumpRelatedLeads(rawSessionId, markDirty) {
       if (!rawSessionId) return;
@@ -1574,9 +1642,9 @@
       try {
         const res = await hostCall("cindy_helper", "get_chat_history", {
           session_ids: [scopedWorkerId],
-          roles: ["user", "tool_use", "assistant", "error"],
+          roles: ["user", "tool_use", "tool_result", "assistant", "error"],
           order: "desc",
-          limit: 40,
+          limit: 60,
           include_rewound: false,
           include_full_history: false
         });
@@ -1587,6 +1655,7 @@
           let latestAssistant = "";
           let latestError = "";
           let userTurnCount = 0;
+          let hasCollabDispatches = false;
           const docPaths = [];
           const docSeen = /* @__PURE__ */ new Set();
           for (const m of msgs) {
@@ -1594,6 +1663,7 @@
             if (m.role === "user") {
               if (isDispatchTurn(m)) userTurnCount += 1;
             } else if (m.role === "tool_use") {
+              if (extractNormalizedToolCall(m.content)) hasCollabDispatches = true;
               const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || "tool";
               const inp = m.content?.input && typeof m.content.input === "object" ? m.content.input : {};
               const human = humanizeToolAction(rawName, inp);
@@ -1636,7 +1706,9 @@
             latestAssistant,
             latestError,
             userTurnCount,
-            complete: !res.data.hasMore && !res.data.nextCursor && msgs.length < 40,
+            hasCollabDispatches,
+            rawMessages: msgs,
+            complete: res.data.hasMore === false || !res.data.hasMore && !res.data.nextCursor && msgs.length < 40,
             docPaths: docPaths.slice(0, 4),
             rawLogs: rawLogs.slice(-8),
             fetchedAt: now
@@ -1864,9 +1936,10 @@
         const isOrcaWorker = isOrcaMember(item);
         const isCanonicalCompanion = isCompanionRoot(item);
         const isOrcaLead = String(item.orcaRole || "").toLowerCase() === "lead";
-        const isActiveSecondaryTicket = !isOrcaWorker && !item.userSendAt && !isOrcaLead && !isCanonicalCompanion;
         const hasExplicitParent = Boolean(item.parentSessionId);
-        if (isCanonicalCompanion || isOrcaLead || !isOrcaWorker && !isActiveSecondaryTicket && !hasExplicitParent) continue;
+        const isNestedOrcaLead = isOrcaLead && (hasExplicitParent || childToParentMap.has(item.id));
+        const isActiveSecondaryTicket = !isOrcaWorker && !item.userSendAt && !isOrcaLead && !isCanonicalCompanion;
+        if (isCanonicalCompanion || isOrcaLead && !isNestedOrcaLead || !isOrcaWorker && !isActiveSecondaryTicket && !hasExplicitParent) continue;
         if (hasExplicitParent) {
           const pScoped = scopeSessionId(item.deviceId, item.parentSessionId);
           childToParentMap.set(item.id, pScoped);
@@ -1911,7 +1984,7 @@
       }
       return matched;
     }
-    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0, leadRoundMeta = null) {
+    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0, leadRoundMeta = null, protectedAncestorIds = null) {
       const scopeInfo = parseScopedSessionId(scopedLeadId);
       const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
       const leadIndex = sessionIndexMap?.get(scopedLeadId) || null;
@@ -2764,7 +2837,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const roundCountAtLeast = Boolean(
           !node.isCanonicalCompanion && (roundsAtLeastBySession.get(node.sessionId) || histAct && !histAct.complete && !roundsBySession.has(node.sessionId))
         );
-        const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs });
+        const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs, protectedIds: protectedAncestorIds });
         const isUnarchivedIndependent = !node.archived && (node.kind === "ticket" || node.kind === "session" && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion);
         const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp && !node.queuedCount && node.phase === "done" && node.outcome !== "failed" && node.reviewStatus !== "needs_fix" && node.reviewStatus !== "rejected" && !["blocked", "needs_fix", "rejected", "error"].includes(node.lastReportStatus);
         const hasReportSummary = Boolean(node.latestOutputRaw && node.latestOutputRaw.trim().length >= 8);
@@ -2969,6 +3042,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           const rawUpd = parseScopedSessionId(updSid).rawSessionId;
           openingBySession.delete(updSid);
           digestCache.delete(updSid);
+          workerActCache.delete(updSid);
           invalidateIndex();
           bumpFeedRevision(rawUpd);
           bumpRelatedLeads(rawUpd, false);
@@ -2997,7 +3071,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const wrappedName = typeof payload?.input?.name === "string" ? payload.input.name.trim() : "";
         const isCollabTool = ORCA_ACTIONS.has(toolKey) || SUBAGENT_ACTIONS.has(toolKey) || toolKey === "send_to_session" || toolKey === "run_workflow" || toolKey === "swarm" || wrappedName === "send_to_session" || ORCA_ACTIONS.has(wrappedName) || /cindy_orca|subagent|send_to_session|run_workflow/i.test(rawName);
         bumpFeedRevision(sid);
-        if (isCollabTool && eventType !== "tool_use") invalidateIndex();
+        if (isCollabTool) {
+          workerActCache.delete(sid);
+          if (eventType !== "tool_use") invalidateIndex();
+        }
         bumpRelatedLeads(sid, isCollabTool);
         return;
       }
@@ -3005,6 +3082,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         liveTaskState.delete(sid);
         liveToolActivity.delete(sid);
         digestCache.delete(sid);
+        workerActCache.delete(sid);
         invalidateIndex();
         bumpFeedRevision(sid);
         bumpRelatedLeads(sid, false);
@@ -3113,6 +3191,162 @@ ${String(tasks[i] || "")}`.trim() : brief;
       } catch {
         roundsAtLeastBySession.set(sid, true);
       }
+    }
+    function emptyDescendantCounts() {
+      return {
+        running: 0,
+        waiting: 0,
+        queued: 0,
+        failed: 0,
+        needsFix: 0,
+        interrupted: 0,
+        stopped: 0,
+        done: 0,
+        active: 0,
+        total: 0
+      };
+    }
+    const AGGREGATE_STATE_PRIORITY = {
+      error: 6,
+      waiting: 5,
+      running: 4,
+      queued: 3,
+      needs_fix: 2,
+      interrupted: 1,
+      stopped: 0,
+      done: 0,
+      idle: 0
+    };
+    function resolveSubtreeAggregatePhase(dc) {
+      if (!dc || typeof dc !== "object") return null;
+      if (Number(dc.failed || 0) > 0) return "error";
+      if (Number(dc.waiting || 0) > 0) return "waiting";
+      if (Number(dc.running || 0) > 0) return "running";
+      if (Number(dc.queued || 0) > 0) return "queued";
+      if (Number(dc.needsFix || 0) > 0) return "needs_fix";
+      if (Number(dc.interrupted || 0) > 0) return "interrupted";
+      return null;
+    }
+    function addNodeToDescendantCounts(acc, node) {
+      if (!node) return;
+      acc.total += 1;
+      const selfPhase = node.isCoordinating ? node.ownPhase || "idle" : node.phase;
+      const isPromotedCoordinatorOnly = Boolean(node.isCoordinating && ["done", "idle"].includes(selfPhase));
+      if (!isPromotedCoordinatorOnly) {
+        if (!node.archived && selfPhase === "waiting") {
+          acc.waiting += 1;
+        } else if (!node.archived && selfPhase === "running") {
+          acc.running += 1;
+        } else if (!node.archived && selfPhase === "queued") {
+          acc.queued += 1;
+        } else if (selfPhase === "error" || node.outcome === "failed") {
+          acc.failed += 1;
+        } else if (selfPhase === "needs_fix" || node.reviewStatus === "needs_fix" || node.reviewStatus === "rejected") {
+          acc.needsFix += 1;
+        } else if (selfPhase === "interrupted" || node.outcome === "interrupted" || node.outcome === "cancelled") {
+          acc.interrupted += 1;
+        } else if (selfPhase === "stopped") {
+          acc.stopped += 1;
+        } else if (selfPhase === "done") {
+          acc.done += 1;
+        }
+      }
+      const dc = node.descendantCounts;
+      if (dc && typeof dc === "object") {
+        acc.running += Number(dc.running || 0);
+        acc.waiting += Number(dc.waiting || 0);
+        acc.queued += Number(dc.queued || 0);
+        acc.failed += Number(dc.failed || 0);
+        acc.needsFix += Number(dc.needsFix || 0);
+        acc.interrupted += Number(dc.interrupted || 0);
+        acc.stopped += Number(dc.stopped || 0);
+        acc.done += Number(dc.done || 0);
+        acc.total += Number(dc.total || 0);
+      }
+      acc.active = acc.running + acc.waiting + acc.queued;
+    }
+    function treeContainsCurrentSession(nodes) {
+      if (!Array.isArray(nodes)) return false;
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.isCurrentSession) return true;
+        if (Array.isArray(n.children) && treeContainsCurrentSession(n.children)) return true;
+      }
+      return false;
+    }
+    function finalizeNodeSubtree(node, depth, parentId, locale, treeIndex, seen = /* @__PURE__ */ new Set()) {
+      if (!node || seen.has(node.id)) return depth;
+      seen.add(node.id);
+      node.depth = depth;
+      node.parentId = parentId;
+      const rawChildren = Array.isArray(node.children) ? node.children : [];
+      const cleanChildren = [];
+      let maxDepth = depth;
+      const dc = emptyDescendantCounts();
+      for (const ch of rawChildren) {
+        if (!ch || seen.has(ch.id)) continue;
+        const subMax = finalizeNodeSubtree(ch, depth + 1, node.id, locale, treeIndex, seen);
+        if (subMax > maxDepth) maxDepth = subMax;
+        cleanChildren.push(ch);
+        addNodeToDescendantCounts(dc, ch);
+      }
+      node.children = cleanChildren;
+      node.hasChildren = cleanChildren.length > 0;
+      node.descendantCounts = dc;
+      const ownPhase = node.ownPhase || node.phase;
+      node.ownPhase = ownPhase;
+      const subtreePhase = resolveSubtreeAggregatePhase(dc);
+      const hasUnfinishedDescendants = Boolean(subtreePhase);
+      if (node.kind !== "lead" && node.hasChildren && !node.archived && hasUnfinishedDescendants) {
+        node.isCoordinating = true;
+        node.needsWrapUp = false;
+        const ownPrio = AGGREGATE_STATE_PRIORITY[ownPhase] ?? 0;
+        const subPrio = AGGREGATE_STATE_PRIORITY[subtreePhase] ?? 0;
+        if (subPrio > ownPrio) {
+          node.phase = subtreePhase;
+          if (["running", "queued", "waiting", "interrupted"].includes(subtreePhase)) {
+            node.runtimeState = subtreePhase;
+          }
+        }
+        node.shortStatus = buildNodeShortStatus(node, locale);
+        node.cardSummary = buildNodeCardSummary(node, locale);
+        node.humanSummary = buildNodeHumanSummary(node, locale);
+      } else {
+        node.isCoordinating = false;
+      }
+      treeIndex[node.id] = {
+        id: node.id,
+        sessionId: node.sessionId || null,
+        rawSessionId: node.rawSessionId || null,
+        parentId: node.parentId,
+        depth: node.depth,
+        kind: node.kind,
+        role: node.role,
+        phase: node.phase,
+        ownPhase: node.ownPhase,
+        runtimeState: node.runtimeState || "idle",
+        outcome: node.outcome ?? null,
+        reviewStatus: node.reviewStatus ?? null,
+        archived: Boolean(node.archived),
+        hasChildren: node.hasChildren,
+        isCoordinating: Boolean(node.isCoordinating),
+        descendantCounts: dc
+      };
+      return maxDepth;
+    }
+    function hasIndexChildrenCandidate(parentScopedId, sessionIndexMap, visitedSet) {
+      if (!parentScopedId || !sessionIndexMap || sessionIndexMap.size === 0) return false;
+      const pScope = parseScopedSessionId(parentScopedId);
+      for (const item of sessionIndexMap.values()) {
+        if (!item || item.archived || ["archived", "deleted"].includes(item.status)) continue;
+        if (item.deviceId !== pScope.deviceId) continue;
+        if (visitedSet && (visitedSet.has(item.id) || visitedSet.has(item.rawId))) continue;
+        const mapped = item.parentSessionId ? scopeSessionId(item.deviceId, item.parentSessionId) : childToParentMap.get(item.id) || "";
+        if (mapped && (mapped === pScope.scopedId || parseScopedSessionId(mapped).rawSessionId === pScope.rawSessionId)) {
+          return true;
+        }
+      }
+      return false;
     }
     async function handleFlowSnapshot(args = {}) {
       if (typeof args.knownForegroundSeq === "number" && foregroundSession.sessionId && args.knownForegroundSeq < foregroundSession.seq && args.sessionId !== foregroundSession.sessionId) {
@@ -3286,7 +3520,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             kind: isOrcaMember(selfIndexMeta) || isOrcaMember(selfDigest) ? "worker" : "ticket"
           }
         });
-        if (parentRes?.ok && parentRes.payload && Array.isArray(parentRes.payload.workers) && parentRes.payload.workers.some((w) => w.isCurrentSession)) {
+        if (parentRes?.ok && parentRes.payload && Array.isArray(parentRes.payload.workers) && treeContainsCurrentSession(parentRes.payload.workers)) {
           const pData = parentRes.payload;
           const upstreamSession2 = {
             id: upstream.parentScopedId,
@@ -3355,6 +3589,185 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const workerActBySession = new Map(actEntries);
       const residents = injectedChildren.filter((ch) => !prelimFromHistory._allDownstreamIds.has(ch.rawId) || cache.historyHasMore && workerActBySession.has(ch.id));
       await mapLimited(residents, (ch) => countTurns(ch.id, workerActBySession.get(ch.id), forceRefresh));
+      const discoveredByParent = /* @__PURE__ */ new Map();
+      const visitedTreeKeys = /* @__PURE__ */ new Set([scope.scopedId, scope.rawSessionId]);
+      const markVisitedNode = (n) => {
+        if (!n) return;
+        if (n.id) visitedTreeKeys.add(n.id);
+        if (n.sessionId) visitedTreeKeys.add(n.sessionId);
+        if (n.rawSessionId) visitedTreeKeys.add(n.rawSessionId);
+      };
+      const isNodeVisited = (n) => Boolean(
+        !n || n.id && visitedTreeKeys.has(n.id) || n.sessionId && visitedTreeKeys.has(n.sessionId) || n.rawSessionId && visitedTreeKeys.has(n.rawSessionId)
+      );
+      const level1Snapshot = buildFlowSnapshotModel(
+        scope.scopedId,
+        orderedMessages,
+        digestsBySession,
+        workerActBySession,
+        workingDir,
+        locale,
+        sessionIndexMap,
+        viewerSessionId,
+        injectedChildren,
+        upstream,
+        leadRoundMeta
+      );
+      const wrappedActiveParentCandidates = level1Snapshot.wrappedWorkers.filter((w) => !w.archived && Boolean(w.sessionId) && hasIndexChildrenCandidate(w.sessionId, sessionIndexMap, visitedTreeKeys));
+      for (const w of level1Snapshot.workers) markVisitedNode(w);
+      for (const w of wrappedActiveParentCandidates) markVisitedNode(w);
+      const parentIdByNodeId = /* @__PURE__ */ new Map();
+      const sessionIdsByNodeId = /* @__PURE__ */ new Map();
+      const registerNodeIds = (n, pId) => {
+        if (!n) return;
+        parentIdByNodeId.set(n.id, pId);
+        const ids = [n.id, n.sessionId, n.rawSessionId].filter(Boolean);
+        sessionIdsByNodeId.set(n.id, ids);
+      };
+      for (const w of level1Snapshot.workers) registerNodeIds(w, scope.scopedId);
+      for (const w of wrappedActiveParentCandidates) registerNodeIds(w, scope.scopedId);
+      const unfinishedLeafNodeIds = /* @__PURE__ */ new Set();
+      const isNodeUnfinishedSelf = (n) => Boolean(
+        n && !n.archived && (["running", "queued", "waiting", "error", "needs_fix", "interrupted"].includes(n.phase) || n.outcome === "failed" || n.outcome === "interrupted" || n.outcome === "cancelled" || n.reviewStatus === "needs_fix" || n.reviewStatus === "rejected" || Array.isArray(n.pendingInteractions) && n.pendingInteractions.length > 0)
+      );
+      let frontier = [
+        ...level1Snapshot.workers.filter((w) => !w.archived && Boolean(w.sessionId)),
+        ...wrappedActiveParentCandidates
+      ].map((w) => ({ node: w, depth: 1, parentId: scope.scopedId }));
+      let currentDepth = 1;
+      while (frontier.length > 0 && currentDepth < MAX_TREE_DEPTH) {
+        const nextDepth = currentDepth + 1;
+        const waveParentSpecs = [];
+        const waveCandidates = [];
+        const indexChildLists = await mapLimited(
+          frontier,
+          async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap),
+          MAX_ACTIVE_ENRICH_CONCURRENCY
+        );
+        for (let i = 0; i < frontier.length; i++) {
+          const { node: pNode, parentId: pParentId } = frontier[i];
+          const rawIndexChildren = Array.isArray(indexChildLists[i]) ? indexChildLists[i] : [];
+          const pIndexChildren = rawIndexChildren.filter((ch) => !visitedTreeKeys.has(ch.id) && !visitedTreeKeys.has(ch.rawId));
+          const pAct = workerActBySession.get(pNode.sessionId) || null;
+          const pMessages = Array.isArray(pAct?.rawMessages) ? pAct.rawMessages : [];
+          if (pIndexChildren.length === 0 && !pAct?.hasCollabDispatches) continue;
+          const pUpstream = pParentId ? { parentRawSid: parseScopedSessionId(pParentId).rawSessionId, parentScopedId: pParentId, title: "" } : null;
+          const prelimSub = buildFlowSnapshotModel(
+            pNode.sessionId,
+            pMessages,
+            /* @__PURE__ */ new Map(),
+            /* @__PURE__ */ new Map(),
+            workingDir,
+            locale,
+            sessionIndexMap,
+            viewerSessionId,
+            pIndexChildren,
+            pUpstream,
+            null
+          );
+          const subWrappedCandidates = prelimSub.wrappedWorkers.filter((ch) => !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, sessionIndexMap, visitedTreeKeys));
+          const freshChildren = [...prelimSub.workers, ...subWrappedCandidates].filter((ch) => !isNodeVisited(ch));
+          if (freshChildren.length === 0) continue;
+          const allowedChildIds = /* @__PURE__ */ new Set();
+          for (const ch of freshChildren) {
+            markVisitedNode(ch);
+            allowedChildIds.add(ch.id);
+            registerNodeIds(ch, pNode.id);
+            if (ch.sessionId) {
+              childToParentMap.set(ch.sessionId, pNode.sessionId);
+              if (!scope.isRemote && ch.rawSessionId) {
+                linkWorkerToLead(ch.rawSessionId, scope.scopedId);
+              }
+            }
+            waveCandidates.push(ch);
+          }
+          const spec = {
+            parentId: pNode.id,
+            parentSessionId: pNode.sessionId,
+            parentUpstream: pUpstream,
+            parentMessages: pMessages,
+            injectedChildren: pIndexChildren,
+            allowedChildIds
+          };
+          discoveredByParent.set(pNode.id, spec);
+          waveParentSpecs.push(spec);
+        }
+        if (waveCandidates.length === 0) break;
+        const waveDigestTargets = [];
+        for (const ch of waveCandidates) {
+          if (ch.archived || !ch.sessionId || digestsBySession.has(ch.sessionId)) continue;
+          const idxEntry = sessionIndexMap.get(ch.sessionId) || null;
+          const needsDigest = ch.phase === "running" || ch.phase === "waiting" || ch.phase === "queued" || !ch.hasReportSummary || !idxEntry || !idxEntry.phase;
+          if (needsDigest) waveDigestTargets.push(ch.sessionId);
+        }
+        const waveDigestEntries = await mapLimited(
+          waveDigestTargets,
+          async (sid) => [sid, await fetchDigest(sid, forceRefresh)],
+          MAX_ACTIVE_ENRICH_CONCURRENCY
+        );
+        for (const [sid, dg] of waveDigestEntries) digestsBySession.set(sid, dg);
+        const waveActTargets = waveCandidates.filter((ch) => {
+          if (ch.archived || !ch.sessionId || workerActBySession.has(ch.sessionId)) return false;
+          const dg = digestsBySession.get(ch.sessionId);
+          const ph = normalizePhase(
+            extractExplicitPhaseFromRecord(dg) || ch.phase,
+            !scope.isRemote ? liveTaskState.get(parseScopedSessionId(ch.sessionId).rawSessionId) : null
+          );
+          return ph === "running" || ph === "waiting" || ph === "queued" || !ch.hasReportSummary || hasIndexChildrenCandidate(ch.sessionId, sessionIndexMap, visitedTreeKeys);
+        });
+        const waveActEntries = await mapLimited(
+          waveActTargets,
+          async (ch) => {
+            const dg = digestsBySession.get(ch.sessionId);
+            const ph = normalizePhase(
+              extractExplicitPhaseFromRecord(dg) || ch.phase,
+              !scope.isRemote ? liveTaskState.get(parseScopedSessionId(ch.sessionId).rawSessionId) : null
+            );
+            const act = await fetchWorkerActivity(ch.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir);
+            return [ch.sessionId, act];
+          },
+          MAX_ACTIVE_ENRICH_CONCURRENCY
+        );
+        for (const [sid, act] of waveActEntries) workerActBySession.set(sid, act);
+        const nextFrontier = [];
+        for (const spec of waveParentSpecs) {
+          const subRes = buildFlowSnapshotModel(
+            spec.parentSessionId,
+            spec.parentMessages,
+            digestsBySession,
+            workerActBySession,
+            workingDir,
+            locale,
+            sessionIndexMap,
+            viewerSessionId,
+            spec.injectedChildren,
+            spec.parentUpstream,
+            null
+          );
+          const allWaveNodes = [...subRes.workers, ...subRes.wrappedWorkers];
+          for (const ch of allWaveNodes) {
+            if (!spec.allowedChildIds.has(ch.id)) continue;
+            if (isNodeUnfinishedSelf(ch)) unfinishedLeafNodeIds.add(ch.id);
+            if (!ch.archived && ch.sessionId) {
+              nextFrontier.push({ node: ch, depth: nextDepth, parentId: spec.parentId });
+            }
+          }
+        }
+        frontier = nextFrontier;
+        currentDepth = nextDepth;
+      }
+      const protectedAncestorIds = /* @__PURE__ */ new Set();
+      for (const leafId of unfinishedLeafNodeIds) {
+        let cur = parentIdByNodeId.get(leafId);
+        const guard = /* @__PURE__ */ new Set([leafId]);
+        while (cur && cur !== scope.scopedId && !guard.has(cur)) {
+          guard.add(cur);
+          for (const idKey of sessionIdsByNodeId.get(cur) || [cur]) {
+            protectedAncestorIds.add(idKey);
+          }
+          cur = parentIdByNodeId.get(cur);
+        }
+      }
       const recompute = () => {
         const result = buildFlowSnapshotModel(
           scope.scopedId,
@@ -3367,8 +3780,136 @@ ${String(tasks[i] || "")}`.trim() : brief;
           viewerSessionId,
           injectedChildren,
           upstream,
-          leadRoundMeta
+          leadRoundMeta,
+          protectedAncestorIds
         );
+        const attachVisited = /* @__PURE__ */ new Set([scope.scopedId]);
+        const attachChildren = (parentNode) => {
+          if (!parentNode) return;
+          const spec = discoveredByParent.get(parentNode.id);
+          if (!spec) {
+            parentNode.children = [];
+            return;
+          }
+          const subRes = buildFlowSnapshotModel(
+            spec.parentSessionId,
+            spec.parentMessages,
+            digestsBySession,
+            workerActBySession,
+            workingDir,
+            locale,
+            sessionIndexMap,
+            viewerSessionId,
+            spec.injectedChildren,
+            spec.parentUpstream,
+            null,
+            protectedAncestorIds
+          );
+          const kids = [];
+          for (const ch of subRes.workers) {
+            if (!spec.allowedChildIds.has(ch.id) || attachVisited.has(ch.id)) continue;
+            attachVisited.add(ch.id);
+            attachChildren(ch);
+            kids.push(ch);
+          }
+          parentNode.children = kids;
+        };
+        for (const w of result.workers) {
+          attachVisited.add(w.id);
+          attachChildren(w);
+        }
+        const treeIndex = {};
+        const rootCounts = emptyDescendantCounts();
+        let treeMaxDepth = 0;
+        const seenFinalize = /* @__PURE__ */ new Set([result.lead.id]);
+        for (const w of result.workers) {
+          const subMax = finalizeNodeSubtree(w, 1, result.lead.id, locale, treeIndex, seenFinalize);
+          if (subMax > treeMaxDepth) treeMaxDepth = subMax;
+          addNodeToDescendantCounts(rootCounts, w);
+        }
+        const l1Running = result.workers.filter((w) => !w.archived && w.phase === "running").length;
+        const l1Queued = result.workers.filter((w) => !w.archived && w.phase === "queued").length;
+        const l1Waiting = result.workers.filter((w) => !w.archived && w.phase === "waiting").length;
+        const l1NeedsFix = result.workers.filter((w) => w.phase === "needs_fix" || w.reviewStatus === "needs_fix" || w.reviewStatus === "rejected").length;
+        const l1Failed = result.workers.filter((w) => w.phase === "error" || w.outcome === "failed").length;
+        const l1Interrupted = result.workers.filter((w) => w.phase === "interrupted" || w.phase === "stopped").length;
+        const l1NeedsWrap = result.workers.filter((w) => w.needsWrapUp).length;
+        const l1Done = result.workers.filter((w) => !w.isCoordinating && w.phase === "done" && w.outcome !== "failed" && w.outcome !== "cancelled" && w.outcome !== "interrupted" && w.reviewStatus !== "needs_fix" && w.reviewStatus !== "rejected").length;
+        const rootSubtreePhase = resolveSubtreeAggregatePhase(rootCounts);
+        result.lead.ownPhase = result.lead.phase;
+        if (rootSubtreePhase) {
+          const ownLeadPrio = AGGREGATE_STATE_PRIORITY[result.lead.phase] ?? 0;
+          const subLeadPrio = AGGREGATE_STATE_PRIORITY[rootSubtreePhase] ?? 0;
+          if (subLeadPrio > ownLeadPrio) {
+            result.lead.phase = rootSubtreePhase;
+            if (["running", "queued", "waiting", "interrupted"].includes(rootSubtreePhase)) {
+              result.lead.runtimeState = rootSubtreePhase;
+            }
+          }
+        }
+        result.lead.depth = 0;
+        result.lead.parentId = null;
+        result.lead.hasChildren = result.workers.length > 0;
+        result.lead.descendantCounts = rootCounts;
+        result.lead.maxDepth = treeMaxDepth;
+        result.lead.runningWorkerCount = l1Running;
+        result.lead.queuedWorkerCount = l1Queued;
+        result.lead.waitingWorkerCount = l1Waiting;
+        result.lead.needsFixWorkerCount = l1NeedsFix;
+        result.lead.failedWorkerCount = l1Failed;
+        result.lead.interruptedWorkerCount = l1Interrupted;
+        result.lead.doneWorkerCount = l1Done;
+        result.lead.activeWorkerCount = l1Running + l1Waiting + l1Queued;
+        result.lead.treeTotalNodes = rootCounts.total;
+        result.lead.treeActiveNodes = rootCounts.active;
+        result.lead.treeRunningNodes = rootCounts.running;
+        result.lead.treeWaitingNodes = rootCounts.waiting;
+        result.lead.treeFailedNodes = rootCounts.failed;
+        result.lead.treeNeedsFixNodes = rootCounts.needsFix;
+        result.lead.shortStatus = buildNodeShortStatus(result.lead, locale);
+        result.lead.cardSummary = result.lead.shortStatus;
+        result.lead.humanSummary = buildNodeHumanSummary(result.lead, locale);
+        treeIndex[result.lead.id] = {
+          id: result.lead.id,
+          sessionId: result.lead.sessionId,
+          rawSessionId: scope.rawSessionId,
+          parentId: null,
+          depth: 0,
+          kind: "lead",
+          role: result.lead.role,
+          phase: result.lead.phase,
+          ownPhase: result.lead.ownPhase,
+          runtimeState: result.lead.runtimeState || "idle",
+          outcome: result.lead.outcome ?? null,
+          reviewStatus: null,
+          archived: false,
+          hasChildren: result.lead.hasChildren,
+          isCoordinating: false,
+          descendantCounts: rootCounts
+        };
+        result.treeIndex = treeIndex;
+        result.stats = {
+          ...result.stats,
+          runningWorkers: l1Running,
+          queuedWorkers: l1Queued,
+          waitingWorkers: l1Waiting,
+          needsFixWorkers: l1NeedsFix,
+          failedWorkers: l1Failed,
+          interruptedWorkers: l1Interrupted,
+          needsWrapCount: l1NeedsWrap,
+          doneWorkers: l1Done,
+          activeWorkers: l1Running + l1Waiting + l1Queued,
+          maxDepth: treeMaxDepth,
+          treeTotalNodes: rootCounts.total,
+          treeActiveNodes: rootCounts.active,
+          treeRunningNodes: rootCounts.running,
+          treeQueuedNodes: rootCounts.queued,
+          treeWaitingNodes: rootCounts.waiting,
+          treeFailedNodes: rootCounts.failed,
+          treeNeedsFixNodes: rootCounts.needsFix,
+          treeInterruptedNodes: rootCounts.interrupted + rootCounts.stopped,
+          treeDoneNodes: rootCounts.done
+        };
         const t = getNow();
         const expiries = result.workers.flatMap((w) => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS].map((delay) => w.lastActivityAt + delay + 1));
         if (cache.requestId === requestId) cache.nextExpiry = Math.min(Infinity, ...expiries.filter((x) => x > t));
