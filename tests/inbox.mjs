@@ -24,7 +24,8 @@ function setup() {
     if(tool==='list_history_devices')return ok({devices:[]});
     if(tool==='list_tasks')return ok({tasks:rows.filter(r=>!r.orcaRole && r.status!=='archived' &&
       (!a.origin_session_id||r.parentSessionId===a.origin_session_id))});
-    if(tool==='get_chat_history')return ok({messages:[]});
+    if(tool==='get_chat_history')return ok({messages:f.first?.[id] && a.order==='asc'?
+      [{role:'user',id:'origin',agentMeta:{origin:{kind:'session',senderSessionId:f.first[id]}}}]:[]});
     if(tool==='list_session_queue')return ok({session_id:id,active:false,queued_count:0,queue:[],phase:t.phase,...f.queue?.[id]});
     if(tool==='get_task_digest'){
       f.change?.();
@@ -104,7 +105,9 @@ for(const conflict of [{activity:{reviewStatus:'rejected'}},{state:{pendingQuest
   {activity:{status:'running'}},{pending_question:'?'},{waiting:true},{errored:true},
   {reviewStatus:'passed',activity:{review_status:'needs_fix'}},{activity:{phase:'finished',status:'running'}},
   {state:{activity:{status:'queued'}}},{state:{pending_interactions:[{}]}},{activity:{error:'failed'}},
-  {state:{queued_count:1}},{state:{question:'?'}},{activity:{phase:'blocked'}},{tool_in_flight:true}]){
+  {state:{queued_count:1}},{state:{question:'?'}},{activity:{phase:'blocked'}},{tool_in_flight:true},
+  {activity:{running:true}},{state:{currentTurnActive:true}},{activity:{tool_in_flight:true}},
+  {state:{pending_approval:true}},{pendingApprovals:[{ref:'new'}]}]){
   for(const id of ['main','closed','leaf']){
     const f=setup();
     f.rows.push(f.task('leaf',{section:null,parentSessionId:'closed'}));
@@ -127,4 +130,24 @@ for(const risk of ['current','live','queue','canonical','approval','snooze','own
   await f.dismiss(risk==='canonical'?'zh':['approval','owner','approvalUnknown'].includes(risk)?'owned':'main');
   assert.deepEqual(f.writes,[],risk);
 }
-console.log('Inbox, partner grouping, switcher, receipts, cleanup and 53 safety cases PASS');
+for (const mode of ['first','late','grandchild','owner']) {
+  const f=setup();
+  if (mode==='owner') {
+    f.interactions=[{ref:'q',kind:'permission'}];
+    f.get('closed').ownerBotId='bot';
+  } else {
+    f.first={working:mode==='grandchild'?'closed':'main'};
+    if (mode==='late') f.get('working').phase='completed';
+  }
+  const view=await f.run('read');
+  if(mode==='first')assert(view.links.some(([a,b])=>a==='global-main' && b==='global-working'));
+  if(mode==='late')f.get('working').phase='running';
+  await f.dismiss('main');
+  assert.deepEqual(f.writes,[],mode);
+}
+for (const unread of [false,true]) {
+  const f=setup();
+  Object.assign(f.get('main'),{section:null,unread});
+  assert.equal((await f.menu()).find(r=>r.id==='main').pendingCount,1);
+}
+console.log('Inbox, partner grouping, switcher, receipts, cleanup and 72 safety cases PASS');

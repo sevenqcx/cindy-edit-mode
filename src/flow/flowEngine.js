@@ -1123,7 +1123,9 @@ export function createFlowEngine(deps = {}) {
       }
       const status = r === record && r.status === 'active' ? '' : r.status;
       const phases = [r.phase, status, r.ownPhase, r.own_phase];
-      if (r.waiting || r.errored || r.error || r.queue_paused || r.queuePaused ||
+      if (r.running || r.active || r.currentTurnActive || r.current_turn_active || r.toolInFlight ||
+          r.tool_in_flight || r.pendingApproval || r.pending_approval || r.pendingApprovals?.length ||
+          r.pending_approvals?.length || r.waiting || r.errored || r.error || r.queue_paused || r.queuePaused ||
           r.pendingInteractions?.length || r.pending_interactions?.length ||
           r.pendingQuestion || r.pending_question || extractPendingQuestion(r) ||
           (r !== record && r.question) ||
@@ -5721,22 +5723,27 @@ export function createFlowEngine(deps = {}) {
     if (completed?.length) await canvasState({completed}).catch(()=>{});
     return result;
   }
+  // Ownership alone does not duplicate approval cards, but every owner of
+  // a checked descendant must be known and have no outstanding decisions.
+  function ownerBlocked(t) {
+    const ids=extractCompanionIdsFromMeta({companion:t.companion,companionId:t.companionId,botId:t.botId},
+      {botId:t.ownerBotId},{botId:t.owner_bot_id});
+    return !!(t.companion && !ids.length) || ids.some(id=>!companionsState.verified || companionsState.denied ||
+      !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+  }
   const overviewHandler = createOverview({
+    ownerBlocked,
     overviewRounds, completionConflict,
     reconcile: (nodes,at)=>canvasState({reconcile:{ids:new Set(nodes.map(n=>n.id)),at}}).catch(()=>{}),
     inboxProtected(t) {
       if (deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || t.isCanonicalCompanion ||
           t.kind==='companion' || (t.companion && t.companion.role!=='clone') ||
           (t.source && t.source!=='desktop') || t.remote || t.deviceId || t.orcaRemoteLead) return true;
-      const ids=extractCompanionIdsFromMeta({companion:t.companion,companionId:t.companionId,botId:t.ownerBotId});
-      return !!(t.companion && !ids.length) || ids.some(id=>!companionsState.verified || companionsState.denied ||
-        !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+      return ownerBlocked(t);
     },
     orphanProtected(t) {
-      const ids=extractCompanionIdsFromMeta({companion:t.companion,companionId:t.companionId,botId:t.botId});
       return deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() ||
-        companionsState.denied || !companionsState.verified || (t.companion && !ids.length) ||
-        ids.some(id=>!companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+        companionsState.denied || !companionsState.verified || ownerBlocked(t);
     },
     partnerName(t) {
       if (isOrcaMember(t) || t.companion?.role==='clone') return '';

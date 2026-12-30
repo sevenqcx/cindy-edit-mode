@@ -74,7 +74,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -156,7 +156,7 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
         // A shared request is actionable only on the companion group. Keep
         // this chat's waiting state, without a second fallback approval.
         ...(requests.length && !interactions.length ? {groupedApproval:true} : {}),
-        inbox:t.section==='inbox', section:t.section, unread:!!t.unread,
+        inbox:t.section==='inbox', section:t.section, unread:!!t.unread, attention:!!t.attention,
         ownerId:ownerId(t), workingDir:t.workingDir, current:!!t.isCurrent || t.id===foreground(),
         phase:state || 'idle', messageCount:t.messageCount, kind:partner ? 'partner' : worker ? 'worker' : 'ticket', pendingInteractions:interactions,
         cardSummary:live(state) && typeof t.action === 'string' ? t.action : listed(t) ? (t.preview || '') : '',
@@ -283,10 +283,34 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
     return {index,active,view:{nodes:visible,merges,partial,...overviewLayout(visible,edges)}};
   }
 
+  // The latest input can be a human follow-up, and the host origin filter
+  // does not include all historical hand-offs. Walk both live and opening
+  // links before any write, including ancestry missing from the task list.
+  async function blockActiveAncestors(index,active) {
+    let frontier=[...active];
+    while (frontier.length) {
+      const parents=await limited(frontier,async id=>{
+        const row=index.get(id);
+        if (!row || partnerName(row)) return [];
+        const history=await must('get_chat_history',{session_ids:[id],roles:['user'],order:'asc',
+          limit:1,include_rewound:false,include_full_history:false});
+        if (!Array.isArray(history.messages)) throw Error('Missing dispatch history');
+        return [row.parentSessionId,row.inferredLead,dispatchSource(history.messages[0])];
+      });
+      frontier=[];
+      for (const parent of parents.flat()) {
+        if (!parent || !index.has(parent) || active.has(parent)) continue;
+        active.add(parent);
+        frontier.push(parent);
+      }
+    }
+  }
+
   async function safePlan(target, lastId = '', single = false) {
     const epoch=generation();
     if (!local(foreground())) throw Error('Missing foreground');
     const {index,view,active} = await collect(true);
+    await blockActiveAncestors(index,active);
     const merge = view.merges.find(m => m.target === target && m.done);
     if (!single && !merge) throw Error();
     const selected=single ? cached?.view.nodes.find(n=>n.sessionId===target) : null;
@@ -308,7 +332,7 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
       if (path.has(id)) return false;
       if (checked.has(id)) return true;
       const t = index.get(id);
-      if (!t || active.has(id) || t.errored || t.waiting || pending(t).length) return false;
+      if (!t || active.has(id) || t.errored || t.waiting || pending(t).length || ownerBlocked(t)) return false;
       const d = await must('get_task_digest',{session_id:id});
       // Worker metadata has no phase. Require both a quiet live queue and a
       // fresh, explicitly finished digest. Idle alone never proves completion.
@@ -316,7 +340,7 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
         if (!['idle','done'].includes(t.workerPhase) || phase(d.phase)!=='done') return false;
         t.phase='done';
       }
-      if (d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
+      if (ownerBlocked(d) || d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
       if (single && id===target && (workerSession(d) || partnerName(d))) return false;
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
@@ -341,8 +365,16 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
       const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
       // A child outside the verified group must be checked, even when it was hidden on the canvas.
       const descendants = new Set([...index.values()].filter(c=>c.parentSessionId===id || c.inferredLead===id).map(c=>c.id));
+      if (single) {
+        for (const [from,to] of cached.view.links) {
+          if (from!==key(id)) continue;
+          const child=cached.view.nodes.find(n=>n.id===to);
+          if (!child?.sessionId || child.phase!=='done') return false;
+          descendants.add(child.sessionId);
+        }
+      }
       for (const c of children.filter(available)) {
-        if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c)) return false;
+        if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c) || ownerBlocked(c)) return false;
         descendants.add(c.id);
       }
       for (const child of descendants) if (!await safe(child,new Set([...path,id]))) return false;
@@ -365,7 +397,7 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
       const finalIndex=new Map(finalRows.filter(available).map(s=>[s.id,s]));
       for (const id of checked) {
         const s=finalIndex.get(id);
-        if (!s || (single && id===target && (partnerName(s) || protect(s) || s.isCurrent)) ||
+        if (!s || ownerBlocked(s) || (single && id===target && (partnerName(s) || protect(s) || s.isCurrent)) ||
             s.pinned || completionConflict(s) || s.lastActivityAt!==index.get(id).sessionStamp ||
             s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
       }
@@ -384,7 +416,7 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
     if (inbox) {
       const rows=await list('list_tasks','tasks',{view:'all',limit:100});
       for (const child of rows) {
-        if (checked.has(child.id) && (phase(child.phase)!=='done' || completionConflict(child) ||
+        if (checked.has(child.id) && (ownerBlocked(child) || phase(child.phase)!=='done' || completionConflict(child) ||
             child.lastActivityAt!==index.get(child.id).lastActivityAt)) throw Error('Subtree changed');
       }
       const matches=rows.filter(t=>t.id===target), t=matches[0];
@@ -416,7 +448,16 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
     ]);
     const matches=sessions.filter(x=>x.id===target);
     const t=matches[0], task=tasks.find(x=>x.id===target);
-    if (matches.length!==1 || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length ||
+    const validListing=rows=>{
+      const found=rows.filter(x=>x.id===target);
+      if (!found.length) return node.kind==='worker' && workerSession(t) && !task;
+      const row=found[0];
+      return found.length===1 && !excluded(row) && available(row) && !excluded(t) &&
+        row.section===node.section && ownerId(row)===node.ownerId && !orphanProtected(row) &&
+        !partnerName(row) && safeOrphanIdentity({...t,...row}) &&
+        Math.max(stampMs(t.lastActivityAt),stampMs(row.lastActivityAt))===node.lastActivityAt;
+    };
+    if (matches.length!==1 || !validListing(tasks) || excluded(t) || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length ||
         (task && (!safeOrphanIdentity({...t,...task}) || orphanProtected(task) || pending(task).length || partnerName(task))) ||
         Math.max(stampMs(t.lastActivityAt),stampMs(task?.lastActivityAt))!==node.lastActivityAt ||
         children.some(available) || tasks.filter(x=>x.id===target).length>1) return blocked;
@@ -465,13 +506,14 @@ export function createOverview({ reconcile, inboxProtected, orphanProtected, com
         !current() || orphanProtected(t) || pending(t).length) return blocked;
     // Host events can lag. Repeat lineage discovery immediately before
     // mutation and reject newly unlinked workers as well as direct children.
-    const [latest,dispatched]=await Promise.all([
+    const [latestTasks,latest,dispatched]=await Promise.all([
+      list('list_tasks','tasks',{view:'all',limit:100}),
       list('list_sessions','sessions',sessionQuery),
       list('list_tasks','tasks',{view:'all',origin_session_id:target,limit:100})
     ]);
     const known=new Map(unlinked.map(x=>[x.id,JSON.stringify(x)]));
     const final=latest.filter(x=>x.id===target);
-    if (final.length!==1 || JSON.stringify(final[0])!==JSON.stringify(t) ||
+    if (!validListing(latestTasks) || final.length!==1 || JSON.stringify(final[0])!==JSON.stringify(t) ||
         dispatched.some(available) || !current() || orphanProtected(t) ||
         latest.some(x=>available(x) && (x.id===parent || parents(x).includes(target) ||
           (x.id!==target && workerSession(x) && !parents(x).length && known.get(x.id)!==JSON.stringify(x))))) return blocked;

@@ -100,7 +100,7 @@
         for (const child of children.get(id) || []) ids.add(child);
         if (!row.isCoordinating && ["running", "queued", "waiting"].includes(row.phase)) {
           if (row !== n) activeChildCount++;
-        } else if (row.inbox || row.unread || row.section === "needs_attention" || ["error", "needs_fix", "interrupted", "stopped"].includes(row.phase)) pendingCount++;
+        } else if (row.inbox || row.attention || row.unread || row.section === "needs_attention" || ["error", "needs_fix", "interrupted", "stopped"].includes(row.phase)) pendingCount++;
       }
       roots.push({
         id: n.sessionId,
@@ -538,7 +538,7 @@
     }
     return { groups, links };
   }
-  function createOverview({ reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+  function createOverview({ ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
     let cached, updating, busy = false;
     const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
     const must = async (tool, args) => {
@@ -628,6 +628,7 @@
           inbox: t.section === "inbox",
           section: t.section,
           unread: !!t.unread,
+          attention: !!t.attention,
           ownerId: ownerId(t),
           workingDir: t.workingDir,
           current: !!t.isCurrent || t.id === foreground(),
@@ -771,10 +772,36 @@
       for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind === "ticket") n.kind = "session";
       return { index, active, view: { nodes: visible, merges, partial, ...overviewLayout(visible, edges) } };
     }
+    async function blockActiveAncestors(index, active) {
+      let frontier = [...active];
+      while (frontier.length) {
+        const parents = await limited(frontier, async (id) => {
+          const row = index.get(id);
+          if (!row || partnerName(row)) return [];
+          const history = await must("get_chat_history", {
+            session_ids: [id],
+            roles: ["user"],
+            order: "asc",
+            limit: 1,
+            include_rewound: false,
+            include_full_history: false
+          });
+          if (!Array.isArray(history.messages)) throw Error("Missing dispatch history");
+          return [row.parentSessionId, row.inferredLead, dispatchSource(history.messages[0])];
+        });
+        frontier = [];
+        for (const parent of parents.flat()) {
+          if (!parent || !index.has(parent) || active.has(parent)) continue;
+          active.add(parent);
+          frontier.push(parent);
+        }
+      }
+    }
     async function safePlan(target, lastId = "", single = false) {
       const epoch = generation();
       if (!local(foreground())) throw Error("Missing foreground");
       const { index, view, active } = await collect(true);
+      await blockActiveAncestors(index, active);
       const merge = view.merges.find((m) => m.target === target && m.done);
       if (!single && !merge) throw Error();
       const selected = single ? cached?.view.nodes.find((n) => n.sessionId === target) : null;
@@ -795,13 +822,13 @@
         if (path.has(id)) return false;
         if (checked.has(id)) return true;
         const t = index.get(id);
-        if (!t || active.has(id) || t.errored || t.waiting || pending(t).length) return false;
+        if (!t || active.has(id) || t.errored || t.waiting || pending(t).length || ownerBlocked(t)) return false;
         const d = await must("get_task_digest", { session_id: id });
         if (workerSession(t) && !t.phase) {
           if (!["idle", "done"].includes(t.workerPhase) || phase(d.phase) !== "done") return false;
           t.phase = "done";
         }
-        if (d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
+        if (ownerBlocked(d) || d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
         if (single && id === target && (workerSession(d) || partnerName(d))) return false;
         if (![t, d].every((n) => isFinishedNode({
           ...n,
@@ -830,8 +857,16 @@
         if (d.session_id !== id || !available(d) || d.error || d.queued_count !== 0 || d.activity?.phase && phase(d.activity.phase) !== "done" || d.queue_paused) return false;
         const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
         const descendants = new Set([...index.values()].filter((c) => c.parentSessionId === id || c.inferredLead === id).map((c) => c.id));
+        if (single) {
+          for (const [from, to] of cached.view.links) {
+            if (from !== key(id)) continue;
+            const child = cached.view.nodes.find((n) => n.id === to);
+            if (!child?.sessionId || child.phase !== "done") return false;
+            descendants.add(child.sessionId);
+          }
+        }
         for (const c of children.filter(available)) {
-          if (!index.has(c.id) || phase(c.phase) !== "done" || completionConflict(c)) return false;
+          if (!index.has(c.id) || phase(c.phase) !== "done" || completionConflict(c) || ownerBlocked(c)) return false;
           descendants.add(c.id);
         }
         for (const child of descendants) if (!await safe(child, /* @__PURE__ */ new Set([...path, id]))) return false;
@@ -851,7 +886,7 @@
         const finalIndex = new Map(finalRows.filter(available).map((s) => [s.id, s]));
         for (const id of checked) {
           const s = finalIndex.get(id);
-          if (!s || single && id === target && (partnerName(s) || protect(s) || s.isCurrent) || s.pinned || completionConflict(s) || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId) throw Error("Session changed");
+          if (!s || ownerBlocked(s) || single && id === target && (partnerName(s) || protect(s) || s.isCurrent) || s.pinned || completionConflict(s) || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId) throw Error("Session changed");
         }
         for (const s of finalIndex.values()) {
           if (checked.has(s.parentSessionId) && !checked.has(s.id)) throw Error("New child");
@@ -866,7 +901,7 @@
       if (inbox) {
         const rows = await list("list_tasks", "tasks", { view: "all", limit: 100 });
         for (const child of rows) {
-          if (checked.has(child.id) && (phase(child.phase) !== "done" || completionConflict(child) || child.lastActivityAt !== index.get(child.id).lastActivityAt)) throw Error("Subtree changed");
+          if (checked.has(child.id) && (ownerBlocked(child) || phase(child.phase) !== "done" || completionConflict(child) || child.lastActivityAt !== index.get(child.id).lastActivityAt)) throw Error("Subtree changed");
         }
         const matches = rows.filter((t2) => t2.id === target), t = matches[0];
         if (matches.length !== 1 || t.kind !== "task" || t.section !== "inbox" || excluded(t) || t.isCurrent || t.pinned || t.lastActivityAt !== index.get(target).lastActivityAt || ownerId(t) !== selected.ownerId || phase(t.phase) !== "done" || completionConflict(t) || protect(t) || t.attention && !t.unread) throw Error("Inbox changed");
@@ -896,7 +931,13 @@
       ]);
       const matches = sessions.filter((x) => x.id === target);
       const t = matches[0], task = tasks.find((x) => x.id === target);
-      if (matches.length !== 1 || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length || task && (!safeOrphanIdentity({ ...t, ...task }) || orphanProtected(task) || pending(task).length || partnerName(task)) || Math.max(stampMs(t.lastActivityAt), stampMs(task?.lastActivityAt)) !== node.lastActivityAt || children.some(available) || tasks.filter((x) => x.id === target).length > 1) return blocked;
+      const validListing = (rows) => {
+        const found = rows.filter((x) => x.id === target);
+        if (!found.length) return node.kind === "worker" && workerSession(t) && !task;
+        const row = found[0];
+        return found.length === 1 && !excluded(row) && available(row) && !excluded(t) && row.section === node.section && ownerId(row) === node.ownerId && !orphanProtected(row) && !partnerName(row) && safeOrphanIdentity({ ...t, ...row }) && Math.max(stampMs(t.lastActivityAt), stampMs(row.lastActivityAt)) === node.lastActivityAt;
+      };
+      if (matches.length !== 1 || !validListing(tasks) || excluded(t) || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length || task && (!safeOrphanIdentity({ ...t, ...task }) || orphanProtected(task) || pending(task).length || partnerName(task)) || Math.max(stampMs(t.lastActivityAt), stampMs(task?.lastActivityAt)) !== node.lastActivityAt || children.some(available) || tasks.filter((x) => x.id === target).length > 1) return blocked;
       const parents = (x) => [
         x?.parentSessionId,
         x?.parent_session_id,
@@ -940,13 +981,14 @@
       if (!gone && !archived) return blocked;
       const [digest, q] = await Promise.all([must("get_task_digest", args), must("list_session_queue", args)]);
       if (!safeOrphanRuntime(target, digest, q) || parents(digest).some((x) => x !== parent) || !current() || orphanProtected(t) || pending(t).length) return blocked;
-      const [latest, dispatched] = await Promise.all([
+      const [latestTasks, latest, dispatched] = await Promise.all([
+        list("list_tasks", "tasks", { view: "all", limit: 100 }),
         list("list_sessions", "sessions", sessionQuery),
         list("list_tasks", "tasks", { view: "all", origin_session_id: target, limit: 100 })
       ]);
       const known = new Map(unlinked.map((x) => [x.id, JSON.stringify(x)]));
       const final = latest.filter((x) => x.id === target);
-      if (final.length !== 1 || JSON.stringify(final[0]) !== JSON.stringify(t) || dispatched.some(available) || !current() || orphanProtected(t) || latest.some((x) => available(x) && (x.id === parent || parents(x).includes(target) || x.id !== target && workerSession(x) && !parents(x).length && known.get(x.id) !== JSON.stringify(x)))) return blocked;
+      if (!validListing(latestTasks) || final.length !== 1 || JSON.stringify(final[0]) !== JSON.stringify(t) || dispatched.some(available) || !current() || orphanProtected(t) || latest.some((x) => available(x) && (x.id === parent || parents(x).includes(target) || x.id !== target && workerSession(x) && !parents(x).length && known.get(x.id) !== JSON.stringify(x)))) return blocked;
       try {
         const receipt = completionReceipt(await write("complete_sessions", { session_ids: [target] }), target);
         return receipt.mode ? receipt : { code: "HOST_REFUSED" };
@@ -2427,7 +2469,7 @@
         }
         const status = r === record && r.status === "active" ? "" : r.status;
         const phases = [r.phase, status, r.ownPhase, r.own_phase];
-        if (r.waiting || r.errored || r.error || r.queue_paused || r.queuePaused || r.pendingInteractions?.length || r.pending_interactions?.length || r.pendingQuestion || r.pending_question || extractPendingQuestion(r) || r !== record && r.question || [r.queuedCount, r.queued_count].some((n) => n != null && Number(n) !== 0) || [r.runtimeState, r.runtime_state].some((v) => v && !["idle", "done"].includes(mapPhaseString(v))) || r.outcome && normalizeExplicitOutcome(r.outcome) !== "succeeded" || phases.some((v) => v && mapPhaseString(v) !== "done") || [r.reviewStatus, r.review_status].some((v) => v && !["passed", "approved"].includes(v)) || ["needs_fix", "rejected"].includes(extractExplicitReviewStatusFromRecord(r))) return true;
+        if (r.running || r.active || r.currentTurnActive || r.current_turn_active || r.toolInFlight || r.tool_in_flight || r.pendingApproval || r.pending_approval || r.pendingApprovals?.length || r.pending_approvals?.length || r.waiting || r.errored || r.error || r.queue_paused || r.queuePaused || r.pendingInteractions?.length || r.pending_interactions?.length || r.pendingQuestion || r.pending_question || extractPendingQuestion(r) || r !== record && r.question || [r.queuedCount, r.queued_count].some((n) => n != null && Number(n) !== 0) || [r.runtimeState, r.runtime_state].some((v) => v && !["idle", "done"].includes(mapPhaseString(v))) || r.outcome && normalizeExplicitOutcome(r.outcome) !== "succeeded" || phases.some((v) => v && mapPhaseString(v) !== "done") || [r.reviewStatus, r.review_status].some((v) => v && !["passed", "approved"].includes(v)) || ["needs_fix", "rejected"].includes(extractExplicitReviewStatusFromRecord(r))) return true;
       }
       return false;
     }
@@ -6584,19 +6626,26 @@ ${String(tasks[i] || "")}`.trim() : brief;
       });
       return result;
     }
+    function ownerBlocked(t) {
+      const ids = extractCompanionIdsFromMeta(
+        { companion: t.companion, companionId: t.companionId, botId: t.botId },
+        { botId: t.ownerBotId },
+        { botId: t.owner_bot_id }
+      );
+      return !!(t.companion && !ids.length) || ids.some((id) => !companionsState.verified || companionsState.denied || !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+    }
     const overviewHandler = createOverview({
+      ownerBlocked,
       overviewRounds,
       completionConflict,
       reconcile: (nodes, at) => canvasState({ reconcile: { ids: new Set(nodes.map((n) => n.id)), at } }).catch(() => {
       }),
       inboxProtected(t) {
         if (deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || t.isCanonicalCompanion || t.kind === "companion" || t.companion && t.companion.role !== "clone" || t.source && t.source !== "desktop" || t.remote || t.deviceId || t.orcaRemoteLead) return true;
-        const ids = extractCompanionIdsFromMeta({ companion: t.companion, companionId: t.companionId, botId: t.ownerBotId });
-        return !!(t.companion && !ids.length) || ids.some((id) => !companionsState.verified || companionsState.denied || !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+        return ownerBlocked(t);
       },
       orphanProtected(t) {
-        const ids = extractCompanionIdsFromMeta({ companion: t.companion, companionId: t.companionId, botId: t.botId });
-        return deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() || companionsState.denied || !companionsState.verified || t.companion && !ids.length || ids.some((id) => !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
+        return deps.isVisible?.(t.id) || isCompanionRoot(t) || !hasCompanionsApi() || companionsState.denied || !companionsState.verified || ownerBlocked(t);
       },
       partnerName(t) {
         if (isOrcaMember(t) || t.companion?.role === "clone") return "";

@@ -14,12 +14,12 @@ async function scenario(risk) {
   if (risk==='conflict') worker.parentSessionId='other';
   if (risk==='canonical') worker.companion={id:'co',role:'canonical'};
   if (risk==='pending') worker.companion={id:'co',role:'clone'};
-  if (risk==='ticket') {delete worker.orcaRole;worker.kind='task';worker.phase='failed';}
+  if (risk==='ticket'||risk.startsWith('moved')) {worker.section='inbox';delete worker.orcaRole;worker.kind='task';worker.phase='failed';}
   if(risk==='noSource')delete worker.source;
   if(risk==='remoteSource')worker.source='remote';
   if(risk==='missingCompanion')worker.companion={id:'missing',role:'clone'};
   if(risk==='unknownChild')sessions.push({...worker,id:'other'});
-  let late=false;
+  let late=false,listing=0;
   const cindy={companions:{list:async()=>{
     if(risk==='approvalUnavailable') throw Error();
     return {companions:[{id:'co',interactions:[{ref:'q',kind:'permission'}]}]};
@@ -33,6 +33,11 @@ async function scenario(risk) {
       return ok({tasks:[{id:'quiet',kind:'task',phase:'idle'}],truncated:true,hasMore:true,
         totalMatching:risk==='pageShort'?2:1,partial:risk==='pagePartial',
         nextCursor:risk==='pageMissing'?undefined:'second'});
+    }
+    if(name==='list_tasks' && risk.startsWith('moved') && !args.origin_session_id) {
+      const changed=++listing>=(risk==='movedLate'?3:2);
+      return ok({tasks:!changed?[worker]:risk==='movedAbsent'?[]:
+        [{...worker,section:risk==='movedHandled'?'handled':'snoozed'}]});
     }
     if(name==='list_tasks')return ok({tasks:args.origin_session_id ?
       ((risk==='hiddenChild'||late)?[{id:'nested',phase:'running'}]:[]) : risk==='ticket'?[worker]:[]});
@@ -73,7 +78,7 @@ async function scenario(risk) {
 for(const risk of ['gone','archived','ticket','stopped','handled','reject','live','liveDigest','child','hiddenChild',
   'conflict','canonical','pending','approvalUnavailable','unknown','running','queue','denied','digestQueue','digestRun',
   'ask','tool','visible','current','stale','noSource','remoteSource','remoteDigest','missingCompanion',
-  'unknownChild','lateChild','lateTask','partial','cloud','failedCloud','parentBusy','parentUnknown','pageValid','pageShort','pageRepeat','pageMissing','pagePartial'])await scenario(risk);
+  'unknownChild','lateChild','lateTask','partial','cloud','failedCloud','parentBusy','parentUnknown','pageValid','pageShort','pageRepeat','pageMissing','pagePartial','movedAbsent','movedHandled','movedSnoozed','movedLate'])await scenario(risk);
 
 let kv={other:'keep',globalCanvasV1:'corrupt'};
 const engine=()=>createFlowEngine({fetch:async(url,opts)=>{
@@ -94,4 +99,4 @@ assert.equal(state.dismissed['global-a'].restored,true);
 assert.equal(state.dismissed['global-b'].id,'global-b');
 assert.deepEqual(state.order,['global-b','global-a']);
 assert.equal(kv.other,'keep');
-console.log('Orphan dismissal (42 scenarios), migration, concurrent edits, corruption and cold read PASS');
+console.log('Orphan dismissal (46 scenarios), migration, concurrent edits, corruption and cold read PASS');

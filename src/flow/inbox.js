@@ -64,7 +64,7 @@ export function menuRoots(view,current) {
       for (const child of children.get(id)||[]) ids.add(child);
       if (!row.isCoordinating && ['running','queued','waiting'].includes(row.phase)) {
         if (row!==n) activeChildCount++;
-      } else if (row.inbox || row.unread || row.section==='needs_attention' ||
+      } else if (row.inbox || row.attention || row.unread || row.section==='needs_attention' ||
           ['error','needs_fix','interrupted','stopped'].includes(row.phase)) pendingCount++;
     }
     roots.push({id:n.sessionId,title:n.role,isPartner:n.kind==='partner',sessionUrl:n.sessionUrl,

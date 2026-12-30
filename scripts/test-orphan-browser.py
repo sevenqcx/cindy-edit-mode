@@ -143,12 +143,15 @@ with sync_playwright() as pw:
         if(name==='list_history_devices')return reply({devices:[]});
         if(name==='list_tasks'){
           reads++;
+          if(window.hold)await new Promise(ok=>window.releaseRead=ok);
           if(window.slow)await new Promise(ok=>setTimeout(ok,320));
           if(window.failRead)throw Error('test failure');
           return reply({tasks:meta.filter(x=>x.status!=='archived'&&(!args.origin_session_id||x.parentSessionId===args.origin_session_id))});
         }
         if(name==='list_sessions')return reply({sessions:meta.map(({section,ownerBotId,phase,...x})=>x)});
-        if(name==='get_chat_history')return reply({messages:[]});
+        if(name==='get_chat_history')return reply({messages:id==='nested'?
+          [args.order==='asc'?{id:'start',role:'user',agentMeta:{origin:{kind:'session',senderSessionId:'ancestor'}}}:
+            {id:'tail',role:'user',content:'follow up'}]:[]});
         if(name==='get_task_digest')return reply({session_id:id,phase:'finished',queued_count:0,pending_question:null});
         if(name==='list_session_queue')return reply({session_id:id,active:t.phase==='running',phase:t.phase,queued_count:0,queue:[]});
         if(name==='complete_sessions'){
@@ -198,6 +201,19 @@ with sync_playwright() as pw:
         p.locator('#flow-refresh-btn.is-spinning').wait_for(state='detached')
         card(p,'rh').wait_for()
     host.evaluate('window.slow=false')
+    for p in [main,side]:
+        host.evaluate("()=>{window.hold=true;window.releaseRead=null;}")
+        p.locator('#flow-refresh-btn').click()
+        p.locator('#flow-refresh-btn.is-spinning').wait_for()
+        host.wait_for_function("typeof window.releaseRead==='function'")
+        p.locator('#flow-refresh-btn.is-spinning').wait_for(state='detached',timeout=2400)
+        host.evaluate("()=>{window.hold=false;releaseRead()}")
+    for unread in [False,True]:
+        host.evaluate("value=>Object.assign(find('rh'),{section:null,unread:value})",unread)
+        for p in [main,side]:
+            refresh(p)
+            assert '待处理' in card(p,'rh').inner_text()
+    host.evaluate("()=>Object.assign(find('rh'),{section:'inbox',unread:true})")
     side.locator('#wf-scope button').first.click()
     def menu():
         side.locator('#flow-task-btn').click()
@@ -215,6 +231,13 @@ with sync_playwright() as pw:
     item('zh').get_by_text('待处理').wait_for(timeout=13000)
     side.locator('#flow-task-btn').click()
     side.locator('#wf-scope button').last.click()
+    host.evaluate("()=>meta.push({...find('rh'),id:'ancestor',title:'首派来源'},{...find('temp'),id:'nested',title:'追问后子单'})")
+    refresh(main)
+    main.locator('[data-toggle-node-id=global-ancestor]').click()
+    card(main,'nested').wait_for()
+    hide(main,'ancestor')
+    assert host.evaluate('writes')==[]
+    host.evaluate("()=>{find('ancestor').status='archived';find('nested').status='archived'}")
     refresh(main)
     hide(main,'rh')
     card(side,'rh').wait_for(state='detached',timeout=9000)

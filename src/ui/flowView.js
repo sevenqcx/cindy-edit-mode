@@ -812,13 +812,16 @@ export function createFlowViewController({
   let manualGeneration=0;
   async function manualRefresh() {
     const gen=++manualGeneration;
+    const stop=()=>{if (gen===manualGeneration) setRefreshSpinning(false);};
+    const feedbackTimer=setTimeout(stop,1200);
     setRefreshSpinning(true);
     try {
       // Manual feedback tracks this request only, never chained invalidations.
       if (state.global) await overview.read(true);
       else await refreshSnapshot(true);
     } finally {
-      if (gen===manualGeneration) setRefreshSpinning(false);
+      clearTimeout(feedbackTimer);
+      stop();
     }
   }
   function setRefreshSpinning(spinning) {
@@ -929,7 +932,7 @@ export function createFlowViewController({
     const txt = tr();
     const isPromotedCoord = Boolean(node?.isCoordinating && (!node?.ownPhase || ['done', 'idle'].includes(node.ownPhase)));
     if (state.global && ['idle','done'].includes(vState)) {
-      if (node?.inbox || node?.hasPendingTasks || node?.section==='needs_attention')
+      if (node?.inbox || node?.attention || node?.unread || node?.hasPendingTasks || node?.section==='needs_attention')
         return vState==='done' && node?.inbox ? overview.t('已交付 · 待处理','Delivered · Pending') : overview.t('待处理','Pending');
       if (node?.section==='working') return overview.t('进行中','Working');
     }
