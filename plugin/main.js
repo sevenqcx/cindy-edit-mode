@@ -1046,6 +1046,12 @@
     }
     return statuses.filter((v) => v != null);
   }
+  function isOrcaWorkerReport(msg) {
+    const origin = msg?.agentMeta?.origin;
+    if (origin?.kind !== "orca") return false;
+    if (origin.role === "lead" || origin.orcaRole === "lead" || msg?.content?.orcaSource === "lead") return false;
+    return msg?.content?.orcaSource === "worker" || origin.role === "worker" || origin.orcaRole === "worker" || origin.reportOutcome != null || origin.reportSummary != null;
+  }
   async function openingInfo(row, must, sender) {
     const h = await must("get_chat_history", {
       session_ids: [row.id],
@@ -1059,7 +1065,7 @@
     const first2 = h.messages[0];
     if (!first2) return { parent: "", human: false };
     if (first2.role !== "user" || first2.sessionId && first2.sessionId !== row.id) throw Error("Mismatched history");
-    if (receiptFields(first2).length) return { parent: "", human: false };
+    if (receiptFields(first2).length || isOrcaWorkerReport(first2)) return { parent: "", human: false };
     const parent = sender(first2) || first2.agentMeta?.autoReviewUserText?.request?.sessionId || "";
     const originKind = first2.agentMeta?.origin?.kind;
     const human = !parent && (!originKind || originKind === "user");
@@ -1162,6 +1168,12 @@
       const statuses = receiptFields(msg);
       if (statuses.length) {
         if (statuses.some((s) => !["done", "passed", "succeeded"].includes(s)) || !await reportsTo(origin?.senderSessionId, id)) return false;
+        continue;
+      }
+      if (isOrcaWorkerReport(msg)) {
+        const outcome = origin?.reportOutcome;
+        const workerSender = origin?.senderSessionId || msg?.content?.senderSessionId || "";
+        if (outcome != null && !["done", "passed", "succeeded", "completed"].includes(String(outcome).toLowerCase()) || origin?.leadSessionId && origin.leadSessionId !== id || !await reportsTo(workerSender, id)) return false;
         continue;
       }
       const source = sender(msg);
@@ -1375,6 +1387,7 @@
             createdAt: s.createdAt || task?.createdAt,
             fullTitle: s.title,
             companion: s.companion || task?.companion,
+            orcaRole: s.orcaRole || task?.orcaRole,
             parentSessionId: s.parentSessionId || s.parent_session_id || task?.parentSessionId,
             verified: true,
             taskStamp: task?.lastActivityAt,
@@ -1691,6 +1704,12 @@
       return !!(x.running || x.active || x.currentTurnActive || x.current_turn_active || x.toolInFlight || x.tool_in_flight || Number(x.queuedCount || x.queued_count || 0) !== 0 || x.section === "working" || ["running", "queued"].includes(phase(x.phase || x.activity?.phase)) || [x.activity, x.state].some((n) => hasRunningSignal(n, depth + 1)));
     };
     const hasLiveWorkerSignal = (r, q) => !!(hasRunningSignal(r) || q && hasRunningSignal(q) || q && (q.active !== false || Number(q.queued_count) !== 0 || !Array.isArray(q.queue) || q.queue.length > 0 || q.graceful_stop_state) || Number(r?.queuedCount || r?.queued_count || 0) !== 0 || r?.tool_in_flight || r?.toolInFlight || r?.currentTurnActive || r?.current_turn_active || r?.active || r?.running || ["running", "queued"].includes(phase(r?.phase)) || ["running", "queued"].includes(phase(r?.activity?.phase)) || ["running", "queued"].includes(phase(q?.phase)));
+    const badWorkerPhase = (p) => {
+      if (!p) return false;
+      const m = phase(p);
+      return ["error", "needs_fix", "stopped", "interrupted"].includes(m) || String(p).toLowerCase().trim() === "blocked";
+    };
+    const hasErrorWorkerSignal = (r, q) => !!(r?.errored || r?.error || r?.activity?.errored || r?.activity?.error || r?.state?.errored || r?.state?.error || badWorkerPhase(r?.phase) || badWorkerPhase(r?.activity?.phase) || badWorkerPhase(r?.state?.phase) || q && (q.errored || q.error || q.queue_block || q.queue_stall || q.queue_paused || badWorkerPhase(q.phase)));
     const hasWaitingWorkerSignal = (r, q) => !!(hasPendingSignal(r) || q && hasPendingSignal(q) || r && pending(r).length > 0 || r && ownerBlocked(r) || phase(r?.phase) === "waiting" || phase(r?.activity?.phase) === "waiting" || phase(q?.phase) === "waiting" || r?.pending_question || r?.pendingQuestion || r?.pending_approval || r?.pendingApproval || r?.pending_approvals?.length || r?.pendingApprovals?.length || r?.pending_interactions?.length || r?.pendingInteractions?.length);
     async function verifyEpoch(epoch, scope, { allowCurrentId = "", orphan = false } = {}) {
       const ids = scope?.ids || [];
@@ -1743,7 +1762,7 @@
         }
       }
       if (!rowStampMs(index.get(target))) throw reject("STALE");
-      const checked = /* @__PURE__ */ new Set(), verifiedWorkers = /* @__PURE__ */ new Set(), verifiedBridges = /* @__PURE__ */ new Set();
+      const checked = /* @__PURE__ */ new Set(), verifiedWorkers = /* @__PURE__ */ new Set(), archivedWorkers = /* @__PURE__ */ new Set(), verifiedBridges = /* @__PURE__ */ new Set(), verifiedLeads = /* @__PURE__ */ new Set();
       let denyReason = "";
       const note = (r) => {
         if (!denyReason && r) denyReason = r;
@@ -1752,14 +1771,16 @@
       const safe = async (id, path = /* @__PURE__ */ new Set()) => {
         const isChild = id !== target;
         const t = index.get(id);
+        const isCascadeLeadParent = (pid) => !!(pid && (pid === target || path.has(pid) || checked.has(pid)) && (verifiedLeads.has(pid) || index.get(pid)?.orcaRole === "lead" || evidence.get(pid)?.orcaRole === "lead"));
         const directParents = cascade && isChild ? lineage.direct.get(id) : null;
         const archivedWorker = !!(cascade && isChild && t && workerSession(t) && (isHistoricalBridgeParent(verifiedParent.get(id)) || directParents?.size > 0 && [...directParents].every(isHistoricalBridgeParent)));
+        const liveLeadWorker = !!(cascade && isChild && t && workerSession(t) && !archivedWorker && isCascadeLeadParent(verifiedParent.get(id)) && (!directParents?.size || [...directParents].every((pid) => isHistoricalBridgeParent(pid) || isCascadeLeadParent(pid))));
         const staleArchivedBridge = !!(cascade && isChild && isStaleArchivedRow(t));
         if (path.has(id)) {
           note(isChild ? "CHILD_CONFLICT" : "UNVERIFIED");
           return false;
         }
-        if (archivedWorker) {
+        if (archivedWorker || liveLeadWorker) {
           if (verifiedWorkers.has(id)) return true;
           if (isPinnedEntry(t)) {
             note("PINNED");
@@ -1771,6 +1792,10 @@
           }
           if (hasLiveWorkerSignal(t)) {
             note("ACTIVE_CHILDREN");
+            return false;
+          }
+          if (liveLeadWorker && (hasErrorWorkerSignal(t) || t.device || t.deviceId || t.remote || t.shared_task)) {
+            note("CHILD_CONFLICT");
             return false;
           }
           const d2 = await must("get_task_digest", { session_id: id });
@@ -1791,12 +1816,25 @@
             note("ACTIVE_CHILDREN");
             return false;
           }
-          const children2 = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
-          const hasDescendant = children2.some(available) || [...index.values()].some((c) => c.parentSessionId === id || c.inferredLead === id) || lineage.children.get(id)?.size > 0;
-          if (hasDescendant) {
-            note("ACTIVE_CHILDREN");
+          if (liveLeadWorker && (hasErrorWorkerSignal(d2, q) || d2.device || d2.deviceId || d2.remote || d2.shared_task || d2.phase && !["done", "idle"].includes(phase(d2.phase)) || d2.activity?.phase && !["done", "idle"].includes(phase(d2.activity.phase)) || q.phase && !["done", "idle"].includes(phase(q.phase)))) {
+            note("CHILD_CONFLICT");
             return false;
           }
+          const children2 = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
+          const descIds = /* @__PURE__ */ new Set([
+            ...children2.filter(available).map((c) => c.id),
+            ...[...index.values()].filter((c) => c.parentSessionId === id || c.inferredLead === id).map((c) => c.id),
+            ...lineage.children.get(id) || []
+          ]);
+          if (descIds.size > 0) {
+            const anyWaiting = [...descIds].some((cid) => {
+              const c = index.get(cid) || children2.find((x) => x.id === cid);
+              return c && (hasWaitingWorkerSignal(c) || waitingAncestors.has(cid));
+            });
+            note(anyWaiting ? "PENDING_APPROVAL" : "ACTIVE_CHILDREN");
+            return false;
+          }
+          if (archivedWorker) archivedWorkers.add(id);
           verifiedWorkers.add(id);
           return true;
         }
@@ -1956,6 +1994,9 @@
             return false;
           }
         }
+        if (t.orcaRole === "lead" || evidence.get(id)?.orcaRole === "lead" || d.orcaRole === "lead") {
+          verifiedLeads.add(id);
+        }
         const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
         const descendants = new Set([...index.values()].filter((c) => c.parentSessionId === id || c.inferredLead === id).map((c) => c.id));
         for (const child of lineage?.children.get(id) || []) descendants.add(child);
@@ -1963,7 +2004,7 @@
           for (const [from, to] of cached.view.links) {
             if (from !== key(id)) continue;
             const child = cached.view.nodes.find((n) => n.id === to);
-            if (!child?.sessionId || child.phase !== "done") {
+            if (!child?.sessionId || child.phase !== "done" && !(child.kind === "worker" && child.phase === "idle")) {
               note(child?.phase === "waiting" || child?.pendingInteractions?.length ? "PENDING_APPROVAL" : "ACTIVE_CHILDREN");
               return false;
             }
@@ -1971,6 +2012,10 @@
           }
         }
         for (const c of children.filter(available)) {
+          if (cascade && workerSession(c)) {
+            descendants.add(c.id);
+            continue;
+          }
           if (cascade && (!eligible(c.id, c) || parentIds(c).some((p) => p !== id))) {
             if (isPinnedEntry(c)) note("PINNED");
             else if (hasPendingSignal(c)) note("PENDING_APPROVAL");
@@ -2042,8 +2087,9 @@
         }
         for (const id of [...verifiedWorkers, ...verifiedBridges]) {
           const s = finalIndex.get(id);
-          if (s && (ownerBlocked(s) || isPinnedEntry(s) || hasWaitingWorkerSignal(s) || hasLiveWorkerSignal(s) || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId)) {
-            throw reject(isPinnedEntry(s) ? "PINNED" : hasWaitingWorkerSignal(s) ? "PENDING_APPROVAL" : "ACTIVE_CHILDREN");
+          const liveErr = !!(s && verifiedWorkers.has(id) && !archivedWorkers.has(id) && hasErrorWorkerSignal(s));
+          if (s && (ownerBlocked(s) || isPinnedEntry(s) || hasWaitingWorkerSignal(s) || hasLiveWorkerSignal(s) || liveErr || s.lastActivityAt !== index.get(id).sessionStamp || (s.parentSessionId || s.parent_session_id) !== index.get(id).parentSessionId)) {
+            throw reject(isPinnedEntry(s) ? "PINNED" : hasWaitingWorkerSignal(s) ? "PENDING_APPROVAL" : liveErr ? "CHILD_CONFLICT" : "ACTIVE_CHILDREN");
           }
         }
         for (const s of finalIndex.values()) {
@@ -2066,7 +2112,7 @@
           }
         }
         const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: lastId, limit: 100 });
-        if (children.some((c) => available(c) && (!checked.has(c.id) || phase(c.phase) !== "done" || completionConflict(c)))) throw reject("ACTIVE_CHILDREN");
+        if (children.some((c) => available(c) && (verifiedWorkers.has(c.id) ? ownerBlocked(c) || isPinnedEntry(c) || hasWaitingWorkerSignal(c) || hasLiveWorkerSignal(c) || !archivedWorkers.has(c.id) && hasErrorWorkerSignal(c) : !checked.has(c.id) || phase(c.phase) !== "done" || completionConflict(c)))) throw reject("ACTIVE_CHILDREN");
       }
       if (inbox) {
         const rows = await list("list_tasks", "tasks", { view: "all", limit: 100 });
@@ -2081,7 +2127,7 @@
             if (match.length !== 1 || !eligible(id, match[0]) || match[0].kind !== "task" || match[0].section !== index.get(id).section || match[0].attention && !match[0].unread)
               throw reject(isPinnedEntry(match[0]) ? "PINNED" : "STALE");
           }
-          if (rows.some((t2) => !checked.has(t2.id) && parentIds(t2).some((x) => checked.has(x)))) throw reject("ACTIVE_CHILDREN");
+          if (rows.some((t2) => !checked.has(t2.id) && !verifiedWorkers.has(t2.id) && parentIds(t2).some((x) => checked.has(x)))) throw reject("ACTIVE_CHILDREN");
         }
         const matches = rows.filter((t2) => t2.id === target), t = matches[0];
         if (matches.length !== 1 || t.kind !== "task" || t.section !== "inbox" || excluded(t) || isPinnedEntry(t) || t.lastActivityAt !== index.get(target).taskStamp || ownerId(t) !== selected.ownerId || phase(t.phase) !== "done" || completionConflict(t) || protect(t) || t.attention && !t.unread) {

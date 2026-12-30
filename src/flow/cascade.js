@@ -39,6 +39,14 @@ function receiptFields(msg) {
   return statuses.filter(v=>v!=null);
 }
 
+function isOrcaWorkerReport(msg) {
+  const origin=msg?.agentMeta?.origin;
+  if (origin?.kind!=='orca') return false;
+  if (origin.role==='lead' || origin.orcaRole==='lead' || msg?.content?.orcaSource==='lead') return false;
+  return msg?.content?.orcaSource==='worker' || origin.role==='worker' || origin.orcaRole==='worker' ||
+    origin.reportOutcome!=null || origin.reportSummary!=null;
+}
+
 async function openingInfo(row,must,sender) {
   const h=await must('get_chat_history',{session_ids:[row.id],roles:['user'],order:'asc',limit:1,
     include_rewound:false,include_full_history:false});
@@ -47,7 +55,7 @@ async function openingInfo(row,must,sender) {
   if (!first) return {parent:'',human:false};
   if (first.role!=='user' || (first.sessionId && first.sessionId!==row.id)) throw Error('Mismatched history');
   // The request.sessionId on a receipt is the recipient, not a dispatch.
-  if (receiptFields(first).length) return {parent:'',human:false};
+  if (receiptFields(first).length || isOrcaWorkerReport(first)) return {parent:'',human:false};
   const parent=sender(first) || first.agentMeta?.autoReviewUserText?.request?.sessionId || '';
   const originKind=first.agentMeta?.origin?.kind;
   const human=!parent && (!originKind || originKind==='user');
@@ -156,6 +164,14 @@ export async function verifyTicket(id,parent,record,history,sender,reportsTo) {
     if (statuses.length) {
       if (statuses.some(s=>!['done','passed','succeeded'].includes(s)) ||
           !await reportsTo(origin?.senderSessionId,id)) return false;
+      continue;
+    }
+    if (isOrcaWorkerReport(msg)) {
+      const outcome=origin?.reportOutcome;
+      const workerSender=origin?.senderSessionId || msg?.content?.senderSessionId || '';
+      if ((outcome!=null && !['done','passed','succeeded','completed'].includes(String(outcome).toLowerCase())) ||
+          (origin?.leadSessionId && origin.leadSessionId!==id) ||
+          !await reportsTo(workerSender,id)) return false;
       continue;
     }
     const source=sender(msg);

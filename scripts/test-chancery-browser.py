@@ -177,11 +177,15 @@ def run(browser, theme):
           cindy.host.call=async (s,name,a)=>{
             const id=a.session_id||a.session_ids?.[0];
             if(name==='list_tasks'){
-              return {structuredContent:{ok:true,tasks:meta.filter(t=>!t.orcaRole && t.status!=='archived' &&
+              return {structuredContent:{ok:true,tasks:meta.filter(t=>t.kind && t.orcaRole!=='worker' && t.status!=='archived' &&
                 (!a.origin_session_id || t.parentSessionId===a.origin_session_id))}};
             }
             if(name==='get_chat_history' && !a.roles?.includes('tool_use')){
               const t=meta.find(x=>x.id===id);
+              if(Array.isArray(t?.history)){
+                const rows=a.order==='asc'?t.history:t.history.slice().reverse();
+                return {structuredContent:{ok:true,messages:rows.slice(0,a.limit||100)}};
+              }
               if(t?.openingFrom) return {structuredContent:{ok:true,messages:[{id:'o-'+id,role:'user',
                 agentMeta:{origin:{kind:t.orcaRole==='worker'?'orca':'session',senderSessionId:t.openingFrom}}}]}};
             }
@@ -193,7 +197,7 @@ def run(browser, theme):
             if(name==='list_session_queue'){
               const t=meta.find(x=>x.id===id);
               if(t && t.id!=='job') return {structuredContent:{ok:true,session_id:id,active:t.phase==='running',
-                phase:t.phase||'completed',queued_count:0,queue:[]}};
+                phase:t.phase||'completed',queued_count:0,queue:[],...t.queue}};
             }
             if(name==='complete_sessions'){
               if(window.refuseId && a.session_ids.includes(window.refuseId)){
@@ -281,6 +285,106 @@ def run(browser, theme):
         assert card('refusedInbox').count()==1
         assert not p.locator('[data-flow-action=open-wrapped]').count()
         close()
+        # v3.18.1: Live Orca lead (source='plugin') + finished worker (Scenario A),
+        # 3-level cascade with worker completion report (Scenario B),
+        # and live Orca lead safety guards (Scenario C).
+        resident.evaluate("""()=>{
+          window.refuseId='';
+          const ts=new Date().toISOString();
+          const base={kind:'task',status:'active',phase:'completed',section:'inbox',userSendAt:100,
+            unread:true,attention:true,queuedCount:0,lastActivityAt:ts};
+          // Scenario A: plugin Orca lead with later forwarded msg + worker report + finished active Orca worker
+          meta.push({...base,id:'orcaLeadA',title:'多站巡检核验',source:'plugin',orcaRole:'lead',userSendAt:null,
+            digest:{phase:'completed',orcaRole:'lead',active:false,queued_count:0,pending_question:null},
+            history:[
+              {id:'a0',clientId:'plugin-task:demo-1',role:'user',content:'开始多站核验'},
+              {id:'a1',role:'user',content:'补充检查',agentMeta:{origin:{kind:'session',senderSessionId:'main'}}},
+              {id:'a2',role:'user',content:{orcaSource:'worker',content:'已完成核验'},
+                agentMeta:{origin:{kind:'orca',senderSessionId:'orcaWorkerA',reportOutcome:'done',reportSummary:'全部通过'}}},
+            ]});
+          meta.push({id:'orcaWorkerA',title:'Worker · checker · site',status:'active',source:'desktop',orcaRole:'worker',
+            parentSessionId:'orcaLeadA',queuedCount:0,lastActivityAt:ts,openingFrom:'orcaLeadA',
+            queue:{active:false,phase:'completed',queued_count:0,queue:[]},
+            digest:{phase:'completed',active:false,queued_count:0,pending_question:null}});
+          // Scenario B: mainB -> ticketLeadB (orcaRole='lead', with worker report) -> workerB3
+          meta.push({...base,id:'mainB',title:'三级协同主任务',source:'desktop'});
+          meta.push({...base,id:'ticketLeadB',title:'二级协同统筹单',source:'desktop',orcaRole:'lead',
+            parentSessionId:'mainB',section:null,userSendAt:null,unread:false,attention:false,
+            digest:{phase:'finished',orcaRole:'lead',active:false,queued_count:0,pending_question:null},
+            history:[
+              {id:'b0',role:'user',agentMeta:{origin:{kind:'session',senderSessionId:'mainB'}}},
+              {id:'b1',role:'user',content:{orcaSource:'worker',content:'二级队员已交付'},
+                agentMeta:{origin:{kind:'orca',senderSessionId:'workerB3',leadSessionId:'ticketLeadB',reportOutcome:'done'}}},
+            ]});
+          meta.push({id:'workerB3',title:'Worker · builder · sub',status:'active',source:'desktop',orcaRole:'worker',
+            parentSessionId:'ticketLeadB',queuedCount:0,lastActivityAt:ts,openingFrom:'ticketLeadB',
+            queue:{active:false,phase:'completed',queued_count:0,queue:[]},
+            digest:{phase:'finished',active:false,queued_count:0,pending_question:null}});
+          // Scenario C: live Orca lead safety guards (running / queued / waiting / pinned / grandchild)
+          meta.push({...base,id:'guardLeadRun',title:'活队长-队员在跑',source:'plugin',orcaRole:'lead',userSendAt:null,
+            history:[{id:'gr0',clientId:'plugin-task:gr',role:'user',content:'run'}]});
+          meta.push({id:'guardWRun',title:'Worker · dev · run',status:'active',source:'desktop',orcaRole:'worker',
+            parentSessionId:'guardLeadRun',queuedCount:0,lastActivityAt:ts,openingFrom:'guardLeadRun',
+            queue:{active:true,phase:'running',queued_count:0,queue:[]},
+            digest:{phase:'running',active:true,queued_count:0,pending_question:null}});
+          meta.push({...base,id:'guardLeadWait',title:'活队长-队员待拍板',source:'plugin',orcaRole:'lead',userSendAt:null,
+            history:[{id:'gw0',clientId:'plugin-task:gw',role:'user',content:'wait'}]});
+          meta.push({id:'guardWWait',title:'Worker · dev · wait',status:'active',source:'desktop',orcaRole:'worker',
+            parentSessionId:'guardLeadWait',queuedCount:0,lastActivityAt:ts,openingFrom:'guardLeadWait',
+            queue:{active:false,phase:'waiting',queued_count:0,queue:[]},
+            digest:{phase:'waiting-answer',active:false,queued_count:0,pending_question:'需要拍板？'}});
+          meta.push({...base,id:'guardLeadPin',title:'活队长-队员置顶',source:'plugin',orcaRole:'lead',userSendAt:null,
+            history:[{id:'gp0',clientId:'plugin-task:gp',role:'user',content:'pin'}]});
+          meta.push({id:'guardWPin',title:'Worker · dev · pin',status:'active',source:'desktop',orcaRole:'worker',
+            parentSessionId:'guardLeadPin',pinned:true,queuedCount:0,lastActivityAt:ts,openingFrom:'guardLeadPin',
+            queue:{active:false,phase:'completed',queued_count:0,queue:[]},
+            digest:{phase:'finished',active:false,pinned:true,queued_count:0,pending_question:null}});
+          meta.push({...base,id:'guardLeadGrand',title:'活队长-孙工单在跑',source:'plugin',orcaRole:'lead',userSendAt:null,
+            history:[{id:'gg0',clientId:'plugin-task:gg',role:'user',content:'grand'}]});
+          meta.push({id:'guardWGrand',title:'Worker · dev · grand',status:'active',source:'desktop',orcaRole:'worker',
+            parentSessionId:'guardLeadGrand',queuedCount:0,lastActivityAt:ts,openingFrom:'guardLeadGrand',
+            queue:{active:false,phase:'completed',queued_count:0,queue:[]},
+            digest:{phase:'finished',active:false,queued_count:0,pending_question:null}});
+          meta.push({...base,id:'guardGrandChild',title:'孙工单运行中',source:'desktop',phase:'running',
+            section:'working',parentSessionId:'guardWGrand',userSendAt:null});
+        }""")
+        p.locator('#flow-refresh-btn').click()
+        card('orcaLeadA').wait_for()
+        card('orcaWorkerA').wait_for()
+        before_writes = resident.evaluate("writes.length")
+        # Scenario A click dismiss
+        card('orcaLeadA').locator('.wf-role-name').click()
+        assert '收起主对话及子工单' in p.locator('.wf-drawer-dismiss-btn').inner_text()
+        p.locator('.wf-drawer-dismiss-btn').click()
+        card('orcaLeadA').wait_for(state='detached')
+        card('orcaWorkerA').wait_for(state='detached')
+        assert resident.evaluate(f"writes.slice({before_writes})") == [['complete_sessions', 'orcaLeadA']]
+        # Scenario B click dismiss
+        card('mainB').locator('.wf-role-name').click()
+        assert '收起主对话及子工单' in p.locator('.wf-drawer-dismiss-btn').inner_text()
+        p.locator('.wf-drawer-dismiss-btn').click()
+        card('mainB').wait_for(state='detached')
+        card('ticketLeadB').wait_for(state='detached')
+        card('workerB3').wait_for(state='detached')
+        assert resident.evaluate(f"writes.slice({before_writes})") == [
+            ['complete_sessions', 'orcaLeadA'],
+            ['complete_sessions', 'ticketLeadB', 'mainB'],
+        ]
+        # Scenario C negative guards: zero writes, card stays, clear Chinese toast
+        guard_writes = resident.evaluate("writes.length")
+        for sid, expected_msg in [
+            ('guardLeadRun', '仍有子任务在运行'),
+            ('guardLeadWait', '仍有待拍板事项'),
+            ('guardLeadPin', '已置顶任务暂不能归档'),
+            ('guardLeadGrand', '仍有子任务在运行'),
+        ]:
+            card(sid).locator('.wf-role-name').click()
+            p.locator('.wf-drawer-dismiss-btn').click()
+            p.locator('#toast').get_by_text(expected_msg).wait_for()
+            assert card(sid).count() == 1, sid
+            assert not p.locator('[data-flow-action=open-wrapped]').count(), sid
+            close()
+        assert resident.evaluate("writes.length") == guard_writes
         resident.evaluate('''()=>{
           meta.splice(0,meta.length,
             {id:'only',kind:'companion',title:'甲',phase:'waiting_interaction',waiting:true,companion:{id:'comp-1',name:'甲',role:'canonical'}},

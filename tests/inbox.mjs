@@ -22,7 +22,7 @@ function setup() {
     const ok=data=>({structuredContent:{ok:true,...data}});
     if(tool==='list_sessions')return ok({sessions:rows.map(({phase,section,ownerBotId,...r})=>r)});
     if(tool==='list_history_devices')return ok({devices:[]});
-    if(tool==='list_tasks')return ok({tasks:rows.filter(r=>!r.orcaRole && r.status!=='archived' &&
+    if(tool==='list_tasks')return ok({tasks:rows.filter(r=>r.kind && r.orcaRole!=='worker' && r.status!=='archived' &&
       (!a.origin_session_id||r.parentSessionId===a.origin_session_id))});
     if(tool==='get_chat_history' && f.messages?.[id]){
       const rows=f.messages[id];
@@ -750,3 +750,262 @@ for (const mode of ['soloSkew', 'cascadeSkew', 'omitTaskStamp']) {
   assert.equal(res.reason, 'STALE');
 }
 console.log('v3.17.5 scoped epoch & stamp alignment PASS: unrelated noise/heartbeats/ui-consumers allowed; 13 precision guards & session>task stamp verified');
+
+// v3.18.1: Live Orca lead (including source='plugin' with later session handoff + worker report)
+// and 3-level cascade (main -> level-2 Orca lead ticket -> finished Orca worker) must archive cleanly
+// without false CHILD_CONFLICT, while live/queued/waiting/pinned/errored/grandchild workers hard-block.
+
+// Scenario A: Repro of live plugin Orca lead with completed Orca worker (both completed and idle worker phases,
+// and both explicit parentSessionId and inferred opening lineage), plus later forwarded message from another session
+// and worker completion report. Must archive [leadId] only and remove both lead and worker on refresh.
+for (const workerMode of ['completed_explicit', 'idle_explicit', 'completed_inferred']) {
+  const f = setup();
+  const lead = f.task('pluginLead', {
+    title: '站点登录态核验',
+    source: 'plugin',
+    orcaRole: 'lead',
+    section: 'inbox',
+    phase: 'completed',
+    unread: true,
+    attention: true,
+    userSendAt: null,
+  });
+  const w = f.task('pluginWorker', {
+    kind: undefined,
+    title: 'Worker · checker · site',
+    orcaRole: 'worker',
+    status: 'active',
+    section: undefined,
+    phase: undefined,
+    userSendAt: null,
+    ...(workerMode === 'completed_inferred' ? {} : { parentSessionId: 'pluginLead' }),
+  });
+  f.rows.push(lead, w);
+  f.messages = {
+    pluginLead: [
+      { id: 'm0', clientId: 'plugin-task:check-01', role: 'user', content: '核验站点登录状态' },
+      { id: 'm1', role: 'user', content: '请顺手复核', agentMeta: { origin: { kind: 'session', senderSessionId: 'main' } } },
+      {
+        id: 'm2',
+        role: 'user',
+        content: { orcaSource: 'worker', content: '全部站点核验完毕' },
+        agentMeta: { origin: { kind: 'orca', senderSessionId: 'pluginWorker', reportOutcome: 'done', reportSummary: '已完成' } },
+      },
+    ],
+    pluginWorker: [
+      { id: 'w0', role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'pluginLead' } } },
+    ],
+  };
+  const wPhase = workerMode === 'idle_explicit' ? 'idle' : 'completed';
+  f.queue = {
+    pluginLead: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    pluginWorker: { active: false, phase: wPhase, queued_count: 0, queue: [] },
+  };
+  f.digest = {
+    pluginLead: { phase: 'completed', orcaRole: 'lead', active: false, queued_count: 0, pending_question: null },
+    pluginWorker: { phase: wPhase, active: false, queued_count: 0, pending_question: null },
+  };
+  const before = await f.run('read');
+  assert(before.nodes.some(n => n.sessionId === 'pluginLead' && n.kind === 'session' && n.inbox), workerMode);
+  assert(before.nodes.some(n => n.sessionId === 'pluginWorker' && n.kind === 'worker'), workerMode);
+  const res = await f.dismiss('pluginLead');
+  assert.equal(res.mode, 'archived', 'Scenario A must archive cleanly: ' + workerMode);
+  assert.deepEqual(f.batches, [['pluginLead']], 'Scenario A must submit only [leadId], never worker: ' + workerMode);
+  const after = await f.run('read');
+  assert(!after.nodes.some(n => n.sessionId === 'pluginLead' || n.sessionId === 'pluginWorker'),
+    'Scenario A: lead and finished worker must both disappear after refresh: ' + workerMode);
+}
+
+// Scenario B: 3-level cascade: main -> level-2 finished Orca lead ticket (with worker report messages) -> finished Orca worker.
+// Must archive [ticketId, mainId] in postorder (without worker) and clear all 3 cards on refresh.
+{
+  const f = setup();
+  f.rows.splice(f.rows.indexOf(f.get('closed')), 1);
+  const ticketLead = f.task('ticketLead', {
+    title: '二级统筹工单',
+    parentSessionId: 'main',
+    orcaRole: 'lead',
+    section: null,
+    phase: 'completed',
+    userSendAt: null,
+  });
+  const w3 = f.task('w3', {
+    kind: undefined,
+    title: 'Worker · analyst · sub',
+    orcaRole: 'worker',
+    status: 'active',
+    section: undefined,
+    phase: undefined,
+    parentSessionId: 'ticketLead',
+    userSendAt: null,
+  });
+  f.rows.push(ticketLead, w3);
+  f.messages = {
+    ticketLead: [
+      assigned('main'),
+      {
+        id: 'rep1',
+        role: 'user',
+        content: { orcaSource: 'worker', content: '已完成全部核查' },
+        agentMeta: { origin: { kind: 'orca', senderSessionId: 'w3', leadSessionId: 'ticketLead', reportOutcome: 'done', reportSummary: '全部通过' } },
+      },
+    ],
+    w3: [
+      { id: 'w3-0', role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'ticketLead' } } },
+    ],
+  };
+  f.queue = {
+    ticketLead: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    w3: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+  };
+  f.digest = {
+    ticketLead: { phase: 'finished', orcaRole: 'lead', active: false, queued_count: 0, pending_question: null },
+    w3: { phase: 'finished', active: false, queued_count: 0, pending_question: null },
+  };
+  await f.run('read');
+  const res = await f.dismiss('main');
+  assert.equal(res.mode, 'archived', 'Scenario B 3-level cascade must archive cleanly');
+  assert.deepEqual(f.batches, [['ticketLead', 'main']], 'Scenario B must submit postorder [ticketLead, main] only');
+  const after = await f.run('read');
+  assert(!after.nodes.some(n => ['main', 'ticketLead', 'w3'].includes(n.sessionId)), 'Scenario B: all 3 nodes must disappear');
+}
+
+// Scenario B negative guards: failed/blocked/foreign Orca worker report in level-2 ticket MUST still block with CHILD_CONFLICT.
+for (const badReport of ['failed', 'blocked', 'foreign']) {
+  const f = setup();
+  f.rows.splice(f.rows.indexOf(f.get('closed')), 1);
+  const ticketLead = f.task('ticketLead', {
+    title: '二级异常工单',
+    parentSessionId: 'main',
+    orcaRole: 'lead',
+    section: null,
+    phase: 'completed',
+    userSendAt: null,
+  });
+  const w3 = f.task('w3', {
+    kind: undefined,
+    orcaRole: 'worker',
+    status: 'active',
+    section: undefined,
+    phase: undefined,
+    parentSessionId: 'ticketLead',
+    userSendAt: null,
+  });
+  const foreignW = f.task('foreignW', {
+    kind: undefined,
+    orcaRole: 'worker',
+    status: 'active',
+    section: undefined,
+    phase: undefined,
+    parentSessionId: 'working',
+    userSendAt: null,
+  });
+  f.rows.push(ticketLead, w3, foreignW);
+  f.messages = {
+    ticketLead: [
+      assigned('main'),
+      {
+        id: 'rep-bad',
+        role: 'user',
+        content: { orcaSource: 'worker', content: '执行异常' },
+        agentMeta: {
+          origin: {
+            kind: 'orca',
+            senderSessionId: badReport === 'foreign' ? 'foreignW' : 'w3',
+            reportOutcome: badReport === 'foreign' ? 'done' : badReport,
+          },
+        },
+      },
+    ],
+    w3: [{ id: 'w3-0', role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'ticketLead' } } }],
+    foreignW: [{ id: 'fw-0', role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'working' } } }],
+  };
+  f.queue = {
+    ticketLead: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    w3: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    foreignW: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+  };
+  f.digest = {
+    ticketLead: { phase: 'finished', orcaRole: 'lead', active: false, queued_count: 0, pending_question: null },
+    w3: { phase: 'finished', active: false, queued_count: 0, pending_question: null },
+  };
+  await f.run('read');
+  const res = await f.dismiss('main');
+  assert.deepEqual(f.batches, [], 'Scenario B bad report must zero-write: ' + badReport);
+  assert.equal(res.code, 'UNVERIFIED', badReport);
+  assert.equal(res.reason, 'CHILD_CONFLICT', badReport);
+}
+
+// Scenario C: Negative safety guards on live Orca lead's worker — running, queued, waiting, pinned,
+// errored/stopped, or worker with running grandchild MUST hard-block with zero writes and precise reason.
+for (const risk of ['running', 'queued', 'waiting', 'pinned', 'grandchildRunning', 'digestErrored', 'digestStopped']) {
+  const f = setup();
+  const lead = f.task('liveLead', {
+    title: '活队长安全守卫',
+    source: 'plugin',
+    orcaRole: 'lead',
+    section: 'inbox',
+    phase: 'completed',
+    unread: true,
+    attention: true,
+    userSendAt: null,
+  });
+  const w = f.task('liveW', {
+    kind: undefined,
+    title: 'Worker · guard · test',
+    orcaRole: 'worker',
+    status: 'active',
+    section: undefined,
+    phase: undefined,
+    parentSessionId: 'liveLead',
+    userSendAt: null,
+    ...(risk === 'pinned' ? { pinned: true } : {}),
+  });
+  f.rows.push(lead, w);
+  if (risk === 'grandchildRunning') {
+    f.rows.push(f.task('grandRun', {
+      title: '孙工单运行中',
+      parentSessionId: 'liveW',
+      phase: 'running',
+      section: 'working',
+      userSendAt: null,
+    }));
+  }
+  f.messages = {
+    liveLead: [{ id: 'm0', clientId: 'plugin-task:guard', role: 'user', content: '执行巡检' }],
+    liveW: [{ id: 'w0', role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'liveLead' } } }],
+  };
+  f.queue = {
+    liveLead: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    liveW: {
+      active: risk === 'running',
+      phase: risk === 'running' ? 'running' : risk === 'queued' ? 'queued' : risk === 'waiting' ? 'waiting' : 'completed',
+      queued_count: risk === 'queued' ? 1 : 0,
+      queue: risk === 'queued' ? [{ queued_message_id: 'q1', position: 0, consuming: false }] : [],
+    },
+  };
+  f.digest = {
+    liveLead: { phase: 'completed', orcaRole: 'lead', active: false, queued_count: 0, pending_question: null },
+    liveW: {
+      phase: risk === 'running' ? 'running'
+        : risk === 'waiting' ? 'waiting-answer'
+        : risk === 'digestErrored' ? 'errored'
+        : risk === 'digestStopped' ? 'stopped'
+        : 'finished',
+      active: risk === 'running',
+      queued_count: risk === 'queued' ? 1 : 0,
+      pending_question: risk === 'waiting' ? '需要确认？' : null,
+      pinned: risk === 'pinned',
+      ...(risk === 'digestErrored' ? { error: 'Tool failed' } : {}),
+    },
+  };
+  await f.run('read');
+  const res = await f.dismiss('liveLead');
+  assert.deepEqual(f.batches, [], 'Scenario C must zero-write: ' + risk);
+  assert.equal(res.code, 'UNVERIFIED', risk);
+  if (risk === 'pinned') assert.equal(res.reason, 'PINNED', risk);
+  else if (risk === 'waiting') assert.equal(res.reason, 'PENDING_APPROVAL', risk);
+  else if (risk === 'digestErrored' || risk === 'digestStopped') assert.equal(res.reason, 'CHILD_CONFLICT', risk);
+  else assert.equal(res.reason, 'ACTIVE_CHILDREN', risk);
+}
+console.log('v3.18.1 live Orca lead & 3-level worker report PASS: Scenario A (3 modes), Scenario B (+3 bad-report guards), Scenario C (7 safety guards)');

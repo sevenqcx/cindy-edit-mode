@@ -23,7 +23,7 @@ import {
   renderTxtReadView,
 } from './richFormatViews.js';
 
-const app = new App({ name: '协同编辑台', version: '3.18.0' }, {}, { autoResize: false });
+const app = new App({ name: '协同编辑台', version: '3.18.1' }, {}, { autoResize: false });
 const lifetime = new AbortController();
 const LONG_TIMEOUT = { timeout: 30 * 60 * 1000, maxTotalTimeout: 30 * 60 * 1000, signal: lifetime.signal };
 

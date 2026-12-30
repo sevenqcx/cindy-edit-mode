@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {createFlowEngine} from '../src/flow/flowEngine.js';
 const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json',import.meta.url)));
-assert.equal(manifest.version,'3.18.0');
+assert.equal(manifest.version,'3.18.1');
 assert.deepEqual(manifest.agent,{tasks:true,targets:true,observe:true,companions:true,hostTools:['history','control']});
 assert.deepEqual(manifest.mcpApps.ui.tools.flow_open_session.visibility,['app']);
 assert.ok(manifest.tools.some(t=>t.name==='flow_open_session'));
