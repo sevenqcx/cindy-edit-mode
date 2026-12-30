@@ -38,4 +38,16 @@ for(const [width,height,w,h] of [[1300,840,4536,946],[1400,850,682,2120],[1024,7
   assert(Math.abs(2*panX+scale*w-width)<0.01 && Math.abs(2*panY+scale*h-height)<0.01);
 }
 assert.match(branchSummary({children:[{...row('work',1,'ticket','done'),section:'working'}]}).detail,/进行中/);
-console.log('Chancery full expansion, manual folds, sidebar isolation, fit bounds and working badge PASS');
+for (const phase of ['running','queued']) for (const kind of ['partner','session']) {
+  const parent={...row('p',1,kind,'done'),inbox:true};
+  const child=row('c',2,'ticket',phase);
+  const tree={links:[['p','c']],merges:[]};
+  for (const folded of [new Set(),new Set(['p'])]) {
+    const view=globalCanvas(tree,[parent,child],expandedParents(tree.links,folded));
+    assert(view.roots[0].isCoordinating && view.roots[0].activeBranch);
+    assert.equal(view.nodes.length,folded.size?1:2);
+    assert.equal(parent.phase,'done');
+    assert(!parent.isCoordinating);
+  }
+}
+console.log('Both global views: full expansion, manual folds, active and queued branches, fit bounds and working badge PASS');

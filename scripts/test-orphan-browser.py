@@ -205,7 +205,7 @@ with sync_playwright() as pw:
             assert not card(p,sid).count(),sid
         for sid in ['stilllive','askagain']:
             assert card(p,sid).get_attribute('data-depth')=='1'
-        assert card(p,'deliver').count()==int(p is main)
+        assert card(p,'deliver').count()==1
         watch(p)
     host.evaluate("()=>{window.slow=true;find('rh').section='snoozed';for(let i=0;i<10;i++)invalidate()}")
     card(main,'rh').wait_for(state='detached',timeout=10000)
@@ -266,7 +266,7 @@ with sync_playwright() as pw:
         for p in [side,main]:
             refresh(p)
             assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-zh'
-            assert card(p,'deliver').count()==int(p is main)
+            assert card(p,'deliver').count()==1
     host.evaluate("()=>meta.push({...find('rh'),id:'ancestor',title:'首派来源'},{...find('temp'),id:'nested',title:'追问后子单'})")
     refresh(main)
     card(main,'nested').wait_for()
@@ -312,7 +312,13 @@ with sync_playwright() as pw:
       makeTree('goodTree','completed');
     }''')
     for p in [side,main]:refresh(p)
-    assert card(main,'goodTreeLeaf').count()==1 and card(side,'goodTreeLeaf').count()==0
+    assert card(main,'goodTreeLeaf').count()==1 and card(side,'goodTreeLeaf').count()==1
+    for p in [side,main]:
+        assert '统筹中' in card(p,'busyTree').locator('.wf-state-pill').inner_text()
+        assert '已交付' not in card(p,'busyTree').locator('.wf-card-summary').inner_text()
+    card(side,'goodTree').locator('.wf-subtree-toggle').click()
+    refresh(side)
+    assert card(side,'goodTreeLeaf').count()==0 and card(main,'goodTreeLeaf').count()==1
     hide(main,'busyTree')
     hide(side,'waitTree')
     assert host.evaluate('writes')==[]

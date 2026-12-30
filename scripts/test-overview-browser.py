@@ -156,10 +156,13 @@ def run(browser,width,theme):
     assert coords()==before, (before,coords())
     assert f.locator('#flow-task-btn').is_hidden()
     assert not f.locator('.wf-card-dismiss').count()
-    assert f.locator('.wf-global .wf-card').count()==4
-    assert not f.locator('.wf-wires-svg > *').count()
+    assert f.locator('.wf-global .wf-card').count()==7
+    assert f.locator('.wf-wires-svg > *').count()==5
     def toggle(id):
         f.locator('[data-toggle-node-id=global-'+id+']').click()
+    for id in ['job','main','second','third','film']:toggle(id)
+    assert f.locator('.wf-global .wf-card').count()==4
+    assert not f.locator('.wf-wires-svg > *').count()
     assert '待拍板' in f.locator('[data-toggle-node-id=global-film]').inner_text()
     assert f.locator('[data-node-id=global-main] .wf-kind-chip').inner_text()=='总控'
     partner=f.locator('[data-node-id=global-film]')
@@ -266,7 +269,6 @@ def run(browser,width,theme):
     f.locator('#flow-refresh-btn').click()
     f.locator('#wf-scope button').first.click()
     f.locator('#wf-scope button').last.click()
-    toggle('main')
     assert not qa.count() and not f.locator('[data-toggle-node-id=global-job]').count()
     f.locator('[data-flow-action=open-wrapped]').click()
     f.locator('[data-restore-node-id=global-qa]').click()
@@ -275,7 +277,6 @@ def run(browser,width,theme):
     f.evaluate("Object.assign(old,{phase:'running',lastActivityAt:new Date(Date.now()+2000).toISOString()})")
     f.locator('#flow-refresh-btn').click()
     qa.wait_for()
-    toggle('film')
     f.locator('.wf-approve-seal').click()
     f.locator('.flow-drawer').wait_for()
     f.locator('.flow-drawer .wf-approval-opt').first.click()
@@ -492,7 +493,6 @@ def run_rounds(browser,width=540,tail=None):
     f.locator('[data-flow-action=close-feed]').click()
     f.locator('#wf-scope button').last.click()
     f.wait_for_function("document.querySelector('[data-node-id=global-main] .wf-meta-pill')?.innerText==='第 8 轮'")
-    f.locator('[data-toggle-node-id=global-main]').click()
     assert f.locator('[data-feed-session^=bbbb] .wf-meta-pill').first.inner_text()==expected
     assert f.locator('.wf-global .wf-wires-svg > *').count()==1
     f.locator('.wf-global [data-feed-session^=bbbb]').dblclick()
@@ -534,7 +534,6 @@ def worker_names(browser,width,theme):
     for prefix in ['', 'global-']:
         if prefix:
             f.locator('#wf-scope button').last.click()
-            f.locator('[data-toggle-node-id=global-main]').click()
         for label,name in zip(labels,names):
             el=f.locator('[data-node-id='+prefix+label+'] .wf-role-name')
             assert el.inner_text()==name
@@ -552,7 +551,6 @@ def worker_names(browser,width,theme):
     assert f.evaluate('!writes.length')
     f=open_panel()
     f.locator('#wf-scope button').last.click()
-    f.locator('[data-toggle-node-id=global-main]').click()
     assert not f.locator('[data-node-id=global-jianying]').count()
     f.locator('[data-flow-action=open-wrapped]').click()
     assert f.locator('.wf-wrapped-title').inner_text()==names[0]
@@ -609,8 +607,6 @@ if __name__ == '__main__':
             page.goto(dest.as_uri())
             page.locator('.wf-merge-label').first.wait_for(timeout=4000)
             page.locator('#wf-scope button').last.click()
-            page.locator('[data-toggle-node-id=global-main]').click()
-            page.locator('[data-toggle-node-id=global-film]').click()
             page.locator('.wf-forest .wf-approve-seal').wait_for(timeout=4000)
             page.locator('[data-node-id=global-job] [data-flow-action=merge-open]').click()
             assert page.locator('[data-merge-queue] .wf-wrapped-list > .wf-wrapped-row').count()==3

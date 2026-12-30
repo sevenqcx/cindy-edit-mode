@@ -4295,3 +4295,15 @@ button.wf-merge-label:hover, button.wf-merge-label:focus-visible {
   border-radius: 9px;
 }
 .wf-feed-summary > span { font-weight: 600; color: var(--text-1); margin-right: 5px; }
+
+/* Both global canvases fit their full tree and zoom around the pointer. */
+.flow-canvas-shell.wf-global .wf-viewport {
+  display: block;
+  padding: 0;
+  overflow: clip;
+}
+.wf-global .wf-world { transform-origin: left top; }
+.wf-global .wf-world:has(.flow-empty-desc) { margin: 32px auto; }
+
+.wf-global .wf-fit-reset { position: absolute; bottom: 14px; right: 14px; z-index: 4; background: var(--paper-bg); }
+.wf-global .wf-fit-reset[hidden] { display: none; }

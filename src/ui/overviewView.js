@@ -16,7 +16,7 @@ export function overviewWires(view, boxes) {
 export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail,watchCanvas}) {
   const scope = document.getElementById?.('wf-scope');
   const t = (zh,en)=>String(getLocale?.()).startsWith('en') ? en : zh;
-  let generation=0, busy=false, confirmation=null, lastRead=0, reveal=false;
+  let generation=0, busy=false, confirmation=null, lastRead=0;
   const mergeFor = sid => state.overview?.merges.find(m=>m.target===sid);
   const root = () => state.snapshot?.lead?.sessionId || state.sessionId;
   function label(row) {
@@ -208,13 +208,6 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
       b.classList.toggle('active',!!state.global===!!i);
       b.setAttribute('aria-pressed',String(!!state.global===!!i));
     });
-    if (reveal && state.overview) {
-      reveal=false;
-      const first=approvals.find(n=>n.pendingInteractions?.length) || approvals[0];
-      if (first) requestAnimationFrame(()=>{
-        if (state.global) stageEl.querySelector('[data-node-id="'+first.id+'"]')?.scrollIntoView({block:'nearest',inline:'center'});
-      });
-    }
   }
   if (scope) listen(scope,'click',e=>{
     const btn=e.target.closest('button');
@@ -225,7 +218,9 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
     watchCanvas?.();
     state.globalExpanded.clear();
     state.orderLocked=true;
-    reveal=next;
+    state.autoFit=next;
+    state.panX=state.panY=0;
+    state.scale=1;
     state.selectedNodeId=null;
     state.taskMenuOpen=state.addDrawerOpen=state.wrappedDrawerOpen=false;
     clear();

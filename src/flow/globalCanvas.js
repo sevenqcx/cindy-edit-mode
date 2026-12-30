@@ -1,3 +1,4 @@
+import {sentence} from './feedText.js';
 import { overviewLayout } from './overview.js';
 
 export const GLOBAL_KEY = '@overview';
@@ -38,6 +39,16 @@ export function globalCanvas(view, workers, expanded, saved = []) {
       counts.waiting += approvalCount(child);
       if (['error','needs_fix'].includes(child.phase)) counts.failed++;
       if (merges.has(child.sessionId)) counts.merges++;
+    }
+    // Promote the visible root only. Preserve the actual host phase for
+    // history selection, approval actions and archive safety checks.
+    if (!incoming.has(n.id)) {
+      const active=[...descendants].find(child=>['running','queued'].includes(child.phase));
+      if (active) {
+        n.activeBranch=true;
+        n.isCoordinating=true;
+        n.branchGoal=sentence(active.role);
+      }
     }
     n.descendantCounts = {...counts,total:descendants.size};
     if (expanded.has(n.id)) for (const child of n.children) visible.add(child);
@@ -123,7 +134,7 @@ export function branchSummary(node,en=false) {
     detail:[...alerts,detail].filter(Boolean).join(' · '),live:running || counts.has('queued') || counts.has('running')};
 }
 
-// Chancery tracks the exceptions to full expansion, never a snapshot of
+// Each global view tracks the exceptions to full expansion, never a snapshot of
 // today's parents. New branches therefore open without disturbing a fold.
 export function expandedParents(links,folded) {
   return new Set(links.map(([from])=>from).filter(id=>!folded.has(id)));

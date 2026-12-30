@@ -59,12 +59,15 @@
     return chars.length > n ? chars.slice(0, n - 1).join("").trimEnd() + "\u2026" : text;
   };
   function visibleText(input) {
-    let maskNext = false;
+    let maskNext = false, numericTail = false;
     return str(input).replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, "[\u2022\u2022\u2022]").split(/\r\n|[\n\r\u2028\u2029]/).map((line2) => {
-      const marked = privateValue(line2);
-      const continuation = maskNext;
-      if (continuation && !/[\p{L}\p{N}]/u.test(line2.replace(/^\s*(?:\x60{3}|~{3})\w*$/, ""))) return "[\u2022\u2022\u2022]";
-      maskNext = marked && sensitive.test(normalizedValue(line2)) && !/[:=：]\s*["'\x60*]*[\p{L}\p{N}][^:=：]*$/u.test(line2);
+      const normalized = normalizedValue(line2);
+      const marked = privateValue(normalized);
+      if ((maskNext || numericTail) && /^\s*(?:\x60{3}|~{3})\w*\s*$/.test(normalized)) return normalized.trim().slice(0, 3);
+      if ((maskNext || numericTail) && !/[\p{L}\p{N}]/u.test(normalized)) return "[\u2022\u2022\u2022]";
+      const continuation = maskNext || numericTail && /\p{N}/u.test(normalized);
+      maskNext = sensitive.test(normalized);
+      numericTail = continuation && /\p{N}/u.test(normalized);
       if (continuation) return "[\u2022\u2022\u2022]";
       if (!marked) return line2;
       const first2 = line2.match(/^.*?[。！？]/)?.[0];
@@ -79,8 +82,8 @@
     return cut(base, 36);
   }
   function sentence(input, limit = 62) {
-    const body2 = str(input).slice(0, 16e3).replace(/(?:\x60{3}|~{3})[\s\S]*?(?:\x60{3}|~{3}|$)/g, "\n");
-    const lines = visibleText(body2).split(/\n+/);
+    const body2 = visibleText(str(input).slice(0, 16e3)).replace(/(?:\x60{3}|~{3})[\s\S]*?(?:\x60{3}|~{3}|$)/g, "\n");
+    const lines = body2.split(/\n+/);
     const hasBody = lines.some((x) => x.trim() && !/^\s*#/.test(x));
     for (let line2 of lines) {
       if (/^\s*#{1,6}\s/.test(line2) && !/[。！？]/.test(line2) && hasBody) continue;
@@ -88,7 +91,7 @@
       if (!line2 || /^(?:[\[{}]|npm |node |git |curl |python3? |at \w+|Traceback)/i.test(line2)) continue;
       for (const part of line2.split(/[。！？!?]|[.](?=\s|$)/)) {
         const s = part.trim();
-        if (/^(?:正在生成回复|(?:上次)?运行已正常结束|(?:正在)?推进当前任务|generating (?:a )?response|(?:last )?run (?:has )?(?:ended normally|completed successfully))[.…。\s]*$/i.test(s)) continue;
+        if (/^(?:正在生成回复|正在处理新消息|已交付\s*[·•]\s*待处理|正在统筹下级任务|统筹中|待处理|推进中|进行中|已排队|待拍板|运行中|delivered\s*[·•]\s*pending|coordinating assignments|processing (?:a )?new message|(?:上次)?运行已正常结束|(?:正在)?推进当前任务|generating (?:a )?response|(?:last )?run (?:has )?(?:ended normally|completed successfully))[.…。\s]*$/i.test(s)) continue;
         if (s.length < 2 || /^(?:OK|已完成|完成|已交付|已处理|执行中|正在处理|(?:正在)?推进(?:当前)?任务|processing|working on task)$/i.test(s)) continue;
         return cut(s, limit);
       }
@@ -754,13 +757,13 @@
       const recent = entry?.key === key2(n) ? entry.text : "";
       const current = live2(n);
       if (running(n)) return current || recent || base || line(n.role) || "\u7B49\u5F85\u9996\u6761\u8FDB\u5C55";
-      if (n.isCoordinating) return current || base || recent || "\u6B63\u5728\u7EDF\u7B79\u4E0B\u7EA7\u4EFB\u52A1";
+      if (n.isCoordinating) return current || base || recent;
       return base || current || recent;
     }
     function updates(nodes, ids) {
       const wanted = new Set(ids);
       const visible = nodes.filter((n) => n.sessionId && wanted.has(n.id));
-      const candidates = visible.filter((n) => (running(n) || !n.humanSummary && (n.isCoordinating || failed(n) || n.phase === "waiting" || n.phase === "done" || n.inbox)) && n.phase !== "queued" && !live2(n) && !pending.has(n.sessionId));
+      const candidates = visible.filter((n) => (running(n) || !n.humanSummary && (n.isCoordinating || failed(n) || n.phase === "waiting" || n.phase === "done" || n.inbox)) && (n.phase !== "queued" || n.isCoordinating) && !live2(n) && !pending.has(n.sessionId));
       const age = (n) => {
         const entry = cache.get(n.sessionId);
         return entry?.key === key2(n) ? now() - entry.at : Infinity;

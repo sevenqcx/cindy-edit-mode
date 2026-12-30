@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import {createCardActivity,baseline} from '../src/flow/cardActivity.js';
 import {branchSummary} from '../src/flow/globalCanvas.js';
 import {humanizeToolAction} from '../src/flow/humanizer.js';
+import {visibleText} from '../src/flow/feedText.js';
 
 const manifest=JSON.parse(readFileSync(new URL('../plugin/ghost.json',import.meta.url)));
 const schema=manifest.tools.find(x=>x.name==='flow_overview').parameters;
@@ -11,7 +12,20 @@ assert.deepEqual(manifest.agent.hostTools,['history','control']);
 
 const row=(id,phase='running')=>({sessionId:id,id:'global-'+id,phase,role:'校对字幕'});
 const n=row('main');
-for (const action of ['正在生成回复','正在生成回复…','上次运行已正常结束','运行已正常结束','推进当前任务','Generating response…','Generating response...']) {
+for (const [field,secret] of [
+  ['临时密码：请看下一行\nDemoFake123!',/DemoFake/],
+  ['短信验证码：第一组\n123456，请勿转发',/123456/],
+  ['验证码：\n123\n456',/123|456/],
+  ['OTP: see below\r\n**１２**\n\n---\n34\n56, do not share',/１２|34|56/],
+  ['token: copy the following\n\n~~~text\nDemoFake123!\n~~~',/DemoFake/],
+]) {
+  const text=field+'\n完成核验';
+  assert.doesNotMatch(visibleText(text),secret);
+  for (const phase of ['running','waiting','error','done']) {
+    assert.equal(baseline(row('x',phase),{preview:text}),'完成核验');
+  }
+}
+for (const action of ['正在处理新消息','已交付 · 待处理','正在统筹下级任务','统筹中','正在生成回复','正在生成回复…','上次运行已正常结束','运行已正常结束','推进当前任务','Generating response…','Generating response...']) {
   assert.equal(baseline(n,{action,preview:'**已对齐字幕**。下一步打包。'},{current_action_summary:action}),'已对齐字幕');
 }
 assert.equal(baseline(n,{action:'正在生成回复'},{current_action_summary:'正在读取报告'}),'正在读取报告');

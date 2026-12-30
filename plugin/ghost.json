@@ -9,7 +9,7 @@
   "version": "3.17.1",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "中书省和右侧全局卡片同步显示工具动作、阶段进展和交付结论。折叠时也能查看在跑子任务的进度。动态在本机提取并脱敏，不额外调用模型。",
+  "releaseNotes": "中书省和右侧全局默认展开并居中，刷新保留手动折叠。有运行或排队子任务的主对话显示「统筹中」。卡片同步显示工具动作、阶段进展和交付结论。折叠时也能查看在跑子任务的进度。动态在本机提取并脱敏，不额外调用模型。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,

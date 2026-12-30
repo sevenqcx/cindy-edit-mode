@@ -751,7 +751,8 @@ export function createFlowViewController({
         const node=byId.get(el.dataset.nodeId);
         if (!node) continue;
         const summary=el.querySelector('.wf-card-summary');
-        if (summary && node.cardSummary && summary.textContent!==node.cardSummary) summary.textContent=node.cardSummary;
+        const text=node.cardSummary || node.humanSummary || node.branchGoal || '';
+        if (summary && !node.approvalGroup && summary.textContent!==text) summary.textContent=text;
         const detail=el.querySelector('.wf-branch-detail');
         if (detail) {
           const text=branchSummary(node,en).detail;
@@ -1370,13 +1371,14 @@ export function createFlowViewController({
     const pendingList = node.archived ? [] : (Array.isArray(node.pendingInteractions) ? node.pendingInteractions : []);
     const isPromotedWaitingOnly = Boolean(node.isCoordinating && node.ownPhase && node.ownPhase !== 'waiting' && pendingList.length === 0);
     const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly && !node.groupedApproval));
-    const visualState = hasApproval ? 'waiting' : vState;
+    // Only the global root pill is promoted. Keep pending approval controls
+    // and the drawer tied to this session's own state.
+    const visualState = node.activeBranch ? 'running' : hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
     const summary = node.approvalGroup
       ? overview.t('多个对话共用此伙伴，按伙伴汇总待拍板事项。','Requests across this companion’s chats.')
       : node.cardSummary || node.humanSummary || node.shortStatus || '';
-    const progress=summary || (state.global ? (node.isCoordinating ?
-      overview.t('正在统筹下级任务','Coordinating assignments') : statusBadgeLabel(visualState,node)) : '');
+    const progress=summary || (state.global ? node.branchGoal || '' : '');
     const isRunning = visualState === 'running';
     const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
@@ -1419,7 +1421,7 @@ export function createFlowViewController({
             <span class="wf-role-icon state-${visualState}" data-icon-name="${esc(iconName)}">${uiIcon(iconName, 13)}</span>
             <h4 class="wf-role-name" title="${esc(nameTip(node))}">${esc(displayName(node))}</h4>
           </div>
-          ${hasApproval ? '' : `
+          ${hasApproval && !node.activeBranch ? '' : `
             <span class="${pillCls}" data-pill-key="${esc(pillKey)}">
               ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
               ${esc(pillLabel)}
@@ -2345,7 +2347,7 @@ export function createFlowViewController({
   }
 
   function fitChancery() {
-    if (!globalOnly || !state.autoFit) return;
+    if (!state.global || !state.autoFit) return;
     const viewport=stageEl.querySelector('.wf-global .wf-viewport');
     const forest=viewport?.querySelector('.wf-forest');
     if (!forest || !forest.querySelector('.wf-card')) return;
@@ -2357,7 +2359,7 @@ export function createFlowViewController({
   }
 
   function applyWorldTransform() {
-    const reset=globalOnly && stageEl.querySelector('.wf-fit-reset');
+    const reset=state.global && stageEl.querySelector('.wf-fit-reset');
     if (reset) reset.hidden=state.autoFit;
     const world = stageEl.querySelector('.wf-world');
     if (world) {
@@ -2454,8 +2456,7 @@ export function createFlowViewController({
       }
       void syncCanvas({wake,dismissed,observed});
     }
-    if (globalOnly) state.globalExpanded=expandedParents(raw?.links || [],state.foldedParents);
-    else for (const id of wokenIds) revealAncestors(id,raw.links,state.globalExpanded);
+    state.globalExpanded=expandedParents(raw?.links || [],state.foldedParents);
     const view=raw && globalCanvas(raw,snapshot.workers,state.globalExpanded,readSavedOrder(GLOBAL_KEY));
     const nodes=view?.nodes || [];
     if (view && state.selectedNodeId && !nodes.some(n=>n.id===state.selectedNodeId)) {
@@ -2467,7 +2468,7 @@ export function createFlowViewController({
       resetCanvasDomRefs();
       stageEl.innerHTML='<div class="flow-canvas-shell wf-global" data-flow-canvas="1"><div class="wf-viewport"><div class="wf-world"><svg class="wf-wires-svg" aria-hidden="true"></svg><div class="wf-forest"></div></div></div><div class="wf-overlays-host"></div></div>';
       shell=stageEl.querySelector('.wf-global');
-      if (globalOnly) {
+      if (state.global) {
         const fit=document.createElement('button');
         fit.className='flow-dock-btn wf-fit-reset';
         fit.type='button';
@@ -2509,7 +2510,7 @@ export function createFlowViewController({
       host.innerHTML=overlay;
       restoreOverlayFocus(host,saved);
     }
-    if (globalOnly && !nodes.length) shell.querySelector('.wf-world').style.transform='';
+    if (!nodes.length) shell.querySelector('.wf-world').style.transform='';
     else fitChancery();
     syncElapsedTicker(tiers);
   }
@@ -3384,7 +3385,7 @@ export function createFlowViewController({
     if (!state.active || !e.target.closest('[data-flow-canvas="1"]')) return;
     if (e.target.closest('.flow-drawer, .wf-feed-modal')) return;
     e.preventDefault();
-    if (globalOnly) {
+    if (state.global) {
       // Scale around the pointer so even a wide tree can be inspected in place.
       const viewport=stageEl.querySelector('.wf-viewport').getBoundingClientRect();
       const scale=Math.max(0.01,Math.min(2,state.scale*(e.deltaY<0?1.14:1/1.14)));
@@ -3506,9 +3507,7 @@ export function createFlowViewController({
       if (node && Array.isArray(node.children) && node.children.length > 0) {
         if (state.global) {
           const focused=document.activeElement===el;
-          if (globalOnly) {
-            if (!state.foldedParents.delete(nid)) state.foldedParents.add(nid);
-          } else if (!state.globalExpanded.delete(nid)) state.globalExpanded.add(nid);
+          if (!state.foldedParents.delete(nid)) state.foldedParents.add(nid);
           render();
           if (focused) stageEl.querySelector('[data-toggle-node-id="'+CSS.escape(nid)+'"]')?.focus({preventScroll:true});
           return;
@@ -3626,7 +3625,9 @@ export function createFlowViewController({
         const archived=dismissStore.readMap(GLOBAL_KEY)[nid]?.card?.archived;
         if (dismissStore.restoreNode(GLOBAL_KEY,nid)) {
           void syncCanvas({dismissed:{[nid]:dismissStore.readMap(GLOBAL_KEY)[nid]}});
-          if (!globalOnly) revealAncestors(nid,state.overview?.links || [],state.globalExpanded);
+          const ancestors=new Set();
+          revealAncestors(nid,state.overview?.links || [],ancestors);
+          for (const id of ancestors) state.foldedParents.delete(id);
           state.wrappedDrawerOpen=false;
           render();
           onToast(archived ? txt.restoredArchived : txt.restoredToast,1700);
@@ -3892,7 +3893,7 @@ export function createFlowViewController({
     }
 
     if (act === 'fit-view') {
-      if (globalOnly) {
+      if (state.global) {
         state.autoFit=true;
         fitChancery();
         return;

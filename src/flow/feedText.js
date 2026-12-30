@@ -18,15 +18,19 @@ const cut = (text,n) => {
 export function visibleText(input) {
   // Redact before extracting sentences. Blank lines, Markdown fences and
   // punctuation between a credential label and its value do not end the field.
-  let maskNext=false;
+  let maskNext=false, numericTail=false;
   return str(input)
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g,'[•••]')
     .split(/\r\n|[\n\r\u2028\u2029]/).map(line=>{
-      const marked=privateValue(line);
-      const continuation=maskNext;
-      if (continuation && !/[\p{L}\p{N}]/u.test(line.replace(/^\s*(?:\x60{3}|~{3})\w*$/,''))) return '[•••]';
-      maskNext=marked && sensitive.test(normalizedValue(line)) &&
-        !/[:=：]\s*["'\x60*]*[\p{L}\p{N}][^:=：]*$/u.test(line);
+      const normalized=normalizedValue(line);
+      const marked=privateValue(normalized);
+      if ((maskNext || numericTail) && /^\s*(?:\x60{3}|~{3})\w*\s*$/.test(normalized)) return normalized.trim().slice(0,3);
+      if ((maskNext || numericTail) && !/[\p{L}\p{N}]/u.test(normalized)) return '[•••]';
+      // Text following a colon can describe the value on the next line.
+      // Keep numeric fragments masked across separators, even with a suffix.
+      const continuation=maskNext || (numericTail && /\p{N}/u.test(normalized));
+      maskNext=sensitive.test(normalized);
+      numericTail=continuation && /\p{N}/u.test(normalized);
       if (continuation) return '[•••]';
       if (!marked) return line;
       const first=line.match(/^.*?[。！？]/)?.[0];
@@ -43,9 +47,9 @@ export function safeBase(value) {
 }
 
 export function sentence(input,limit=62) {
-  const body=str(input).slice(0,16000)
+  const body=visibleText(str(input).slice(0,16000))
     .replace(/(?:\x60{3}|~{3})[\s\S]*?(?:\x60{3}|~{3}|$)/g,'\n');
-  const lines=visibleText(body).split(/\n+/);
+  const lines=body.split(/\n+/);
   const hasBody=lines.some(x=>x.trim() && !/^\s*#/.test(x));
   for (let line of lines) {
     if (/^\s*#{1,6}\s/.test(line) && !/[。！？]/.test(line) && hasBody) continue;
@@ -62,7 +66,7 @@ export function sentence(input,limit=62) {
     if (!line || /^(?:[\[{}]|npm |node |git |curl |python3? |at \w+|Traceback)/i.test(line)) continue;
     for (const part of line.split(/[。！？!?]|[.](?=\s|$)/)) {
       const s=part.trim();
-      if (/^(?:正在生成回复|(?:上次)?运行已正常结束|(?:正在)?推进当前任务|generating (?:a )?response|(?:last )?run (?:has )?(?:ended normally|completed successfully))[.…。\s]*$/i.test(s)) continue;
+      if (/^(?:正在生成回复|正在处理新消息|已交付\s*[·•]\s*待处理|正在统筹下级任务|统筹中|待处理|推进中|进行中|已排队|待拍板|运行中|delivered\s*[·•]\s*pending|coordinating assignments|processing (?:a )?new message|(?:上次)?运行已正常结束|(?:正在)?推进当前任务|generating (?:a )?response|(?:last )?run (?:has )?(?:ended normally|completed successfully))[.…。\s]*$/i.test(s)) continue;
       if (s.length<2 || /^(?:OK|已完成|完成|已交付|已处理|执行中|正在处理|(?:正在)?推进(?:当前)?任务|processing|working on task)$/i.test(s)) continue;
       return cut(s,limit);
     }
