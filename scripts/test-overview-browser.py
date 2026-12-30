@@ -133,6 +133,69 @@ def run(browser,width,theme):
     assert f.locator('#wf-scope .studio-tab-dot').count()==1
     assert '3 对话合流' in f.locator('.wf-merge-label').first.inner_text()
     assert f.evaluate("""()=>{const els=[...document.querySelectorAll('#studio-mode-switch,#flow-task-btn,#wf-scope,#flow-lock-btn,#flow-refresh-btn')].map(e=>e.getBoundingClientRect());return els.every((r,i)=>r.width>0&&r.right<=innerWidth&&(!i||r.left>=els[i-1].right))}""")
+    # Verify right-sidebar transparent wallpaper contract across Flow (Current/Global) & Doc tabs in both light and dark schemes.
+    sidebar_styles = f.evaluate("""()=>{
+      const cs = el => getComputedStyle(el);
+      const bar = document.querySelector('.topbar');
+      const shell = document.querySelector('.flow-canvas-shell');
+      const stage = document.querySelector('.flow-stage-container');
+      const vp = document.querySelector('.wf-viewport');
+      const world = document.querySelector('.wf-world');
+      const card = document.querySelector('.wf-card');
+      const seg = document.querySelector('#studio-mode-switch');
+      const meta = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content');
+      return {
+        meta,
+        scheme: document.documentElement.style.colorScheme,
+        htmlBg: cs(document.documentElement).backgroundColor,
+        bodyBg: cs(document.body).backgroundColor,
+        appBg: cs(document.querySelector('#app')).backgroundColor,
+        topbarBg: cs(bar).backgroundColor,
+        topbarBorder: cs(bar).borderBottomColor,
+        stageBg: cs(stage).backgroundColor,
+        shellBg: cs(shell).backgroundColor,
+        shellImg: cs(shell).backgroundImage,
+        vpBg: cs(vp).backgroundColor,
+        worldBg: cs(world).backgroundColor,
+        cardBg: cs(card).backgroundColor,
+        segBg: cs(seg).backgroundColor,
+      };
+    }""")
+    assert sidebar_styles['meta']=='light dark', sidebar_styles
+    assert sidebar_styles['scheme']==theme, sidebar_styles
+    for k in ['htmlBg','bodyBg','appBg','topbarBg','topbarBorder','stageBg','shellBg','vpBg','worldBg']:
+        assert sidebar_styles[k]=='rgba(0, 0, 0, 0)', (k, sidebar_styles)
+    assert sidebar_styles['shellImg']=='none', sidebar_styles
+    assert sidebar_styles['cardBg']!='rgba(0, 0, 0, 0)', sidebar_styles
+    assert sidebar_styles['segBg']!='rgba(0, 0, 0, 0)', sidebar_styles
+    if width==1040:
+        other='dark' if theme=='light' else 'light'
+        f.evaluate('t=>window.__SIDECAR_STUDIO_TEST__.setTheme(t)',other)
+        other_seg=f.evaluate("getComputedStyle(document.querySelector('#studio-mode-switch')).backgroundColor")
+        other_card=f.evaluate("getComputedStyle(document.querySelector('.wf-card')).backgroundColor")
+        assert other_seg!=sidebar_styles['segBg'], (other_seg, sidebar_styles['segBg'])
+        assert other_card!=sidebar_styles['cardBg'], (other_card, sidebar_styles['cardBg'])
+        assert f.evaluate("getComputedStyle(document.body).backgroundColor")=='rgba(0, 0, 0, 0)'
+        f.evaluate('t=>window.__SIDECAR_STUDIO_TEST__.setTheme(t)',theme)
+        f.locator('#studio-tab-doc').click()
+        f.locator('#doc-stage-container').wait_for(state='visible')
+        doc_styles = f.evaluate("""()=>{
+          const cs = el => getComputedStyle(el);
+          const trigger = document.querySelector('#doc-picker-btn');
+          const scroll = document.querySelector('#doc-scroll');
+          const paper = document.querySelector('.paper');
+          return {
+            scrollBg: cs(scroll).backgroundColor,
+            triggerBg: cs(trigger).backgroundColor,
+            paperBg: paper ? cs(paper).backgroundColor : null,
+          };
+        }""")
+        assert doc_styles['scrollBg']=='rgba(0, 0, 0, 0)', doc_styles
+        assert doc_styles['triggerBg']!='rgba(0, 0, 0, 0)', doc_styles
+        if doc_styles['paperBg'] is not None:
+            assert doc_styles['paperBg']!='rgba(0, 0, 0, 0)', doc_styles
+        f.locator('#studio-tab-flow').click()
+        f.locator('#flow-stage-container').wait_for(state='visible')
     if width==540:shot('current')
     f.locator('[data-node-id=job]').dblclick()
     summary=f.locator('.wf-feed-summary')

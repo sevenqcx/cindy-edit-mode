@@ -50,36 +50,6 @@ h1 {
 .topbar .flow-top-icon-btn {
   width: 32px;
   height: 32px;
-  background: light-dark(rgba(255, 255, 255, 0.74), rgba(24, 27, 33, 0.74));
-  border-color: light-dark(rgba(15, 23, 42, 0.11), rgba(255, 255, 255, 0.14));
-  color: var(--text-0);
-  backdrop-filter: blur(10px);
-}
-.topbar .flow-top-icon-btn:hover {
-  background: var(--paper-bg);
-  border-color: var(--border-strong);
-  color: var(--text-0);
-}
-.topbar .flow-top-icon-btn.is-unlocked {
-  background: light-dark(rgba(239, 246, 255, 0.92), rgba(30, 58, 138, 0.56));
-  border-color: light-dark(rgba(37, 99, 235, 0.36), rgba(96, 165, 250, 0.44));
-  color: var(--accent);
-}
-.toast {
-  background: light-dark(rgba(255, 255, 255, 0.92), rgba(24, 27, 33, 0.92));
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--wf-card-shadow);
-  backdrop-filter: blur(14px);
-}
-.wf-card {
-  border-color: light-dark(rgba(15, 23, 42, 0.12), rgba(255, 255, 255, 0.14));
-}
-.wf-wires-svg {
-  filter: drop-shadow(0 1px 2px light-dark(rgba(255, 255, 255, 0.55), rgba(0, 0, 0, 0.55)));
-}
-.wf-global .wf-fit-reset {
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--wf-card-shadow);
 }
 @media (width < 440px) {
   body .topbar { padding:0 6px; }
@@ -98,13 +68,6 @@ h1 {
 :root, :root[data-scheme] {
   --surface-1: var(--surface-chip, light-dark(#f2f3f5, #20242c));
   --paper-bg: var(--surface-elevated, light-dark(#fff, #181b21));
-  --flow-dock-bg: light-dark(rgba(255, 255, 255, 0.92), rgba(24, 27, 33, 0.90));
-  --wf-wire-calm: light-dark(rgba(51, 65, 85, 0.68), rgba(203, 213, 225, 0.62));
-  --wf-wire-active-soft: light-dark(rgba(37, 99, 235, 0.24), rgba(96, 165, 250, 0.30));
-  --wf-card-shadow: 0 2px 6px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.38)),
-                    0 10px 26px light-dark(rgba(15, 23, 42, 0.09), rgba(0, 0, 0, 0.30));
-  --wf-card-hover-shadow: 0 4px 12px light-dark(rgba(15, 23, 42, 0.12), rgba(0, 0, 0, 0.48)),
-                          0 14px 32px light-dark(rgba(15, 23, 42, 0.13), rgba(0, 0, 0, 0.40));
 }
 .wf-global .wf-approve-seal {
   background: light-dark(#c91d38, #ba203a);

@@ -10,12 +10,20 @@ assert.equal(manifest.mcpApps.ui.resources[0].file,'ui/studio.html');
 const html = file(manifest.mainView.html);
 assert.match(html,/name="color-scheme" content="light dark"/);
 assert.doesNotMatch(html,/wf-scope|flow-task-btn|studio-mode-switch|doc-popover/);
+const studioHtml = file(manifest.mcpApps.ui.resources[0].file);
+assert.match(studioHtml,/class="studio-page"/);
+assert.match(studioHtml,/name="color-scheme" content="light dark"/);
 for (const path of ['ui/chancery.js','ui/chancery.css',manifest.mainView.navIcon]) assert(file(path).length);
 const chanceryCss = file('ui/chancery.css');
-assert.match(chanceryCss,/\.flow-canvas-shell[^{]*\{[^}]*background-color:transparent;background-image:none/);
+const studioCss = file('ui/studio.css');
+for (const css of [chanceryCss, studioCss]) {
+  assert.match(css,/\.flow-canvas-shell[^{]*\{[^}]*background-color:transparent;background-image:none/);
+  assert.match(css,/\.topbar[^{]*\{[^}]*background:transparent/);
+  assert.doesNotMatch(css,/flow-canvas-dot|radial-gradient\(var\(--flow-canvas-dot\)/);
+}
 assert.match(chanceryCss,/body \.topbar\{[^}]*background:transparent;border-bottom-color:transparent/);
 assert.doesNotMatch(chanceryCss,/html,body\{[^}]*background[^;]*!important/);
-assert.match(file('ui/studio.css'),/radial-gradient\(var\(--flow-canvas-dot\)/);
+assert.match(studioCss,/html\.studio-page,html\.studio-page body\{background-color:transparent;background-image:none\}/);
 for (const token of ['#3B3472','#5655D6','#DDD6FE','#99A1FF','stroke-width="1.7"','stroke-width="2.2"'])
   assert(file(manifest.mainView.navIcon).includes(token));
 assert.match(file(manifest.mainView.navIcon),/prefers-color-scheme: dark/);

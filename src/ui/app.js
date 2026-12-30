@@ -6390,9 +6390,10 @@ function syncHostContext() {
     state.locale = hc.locale.trim();
     applyStudioTabLocale();
   }
+  const nextTheme = hc.theme === 'dark' || hc.theme === 'light' ? hc.theme : '';
   const prevTheme = document.documentElement.style.colorScheme;
-  if (hc.theme && hc.theme !== prevTheme) {
-    document.documentElement.style.colorScheme = hc.theme;
+  if (nextTheme && nextTheme !== prevTheme) {
+    document.documentElement.style.colorScheme = nextTheme;
     refreshWordRunColors();
   }
   for (const [k, v] of Object.entries(hc.styles?.variables ?? {})) {
