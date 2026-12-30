@@ -1772,7 +1772,9 @@ cindy.onHostMessage((msg) => {
       if (dirtyCorpus.size > 128) dirtyCorpus.delete(dirtyCorpus.values().next().value);
     }
     flowEngine.handleHostEvent(msg);
-    notifyChancery?.();
+    const progress=msg.name==='did-tool-execution' ||
+      (msg.name==='did-message-created' && msg.data?.role==='assistant');
+    notifyChancery?.(progress && !msg.dropped ? 'activity' : 'invalidate');
   }
 });
 

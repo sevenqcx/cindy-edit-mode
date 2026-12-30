@@ -32,14 +32,16 @@ export function serveChancery(engine, channel) {
       channel.postMessage({type:'reply', id, error:String(e?.message || 'Unavailable')});
     }
   };
-  let scheduled = false;
+  let scheduled = false, refresh = false;
   return function notify(type = 'invalidate') {
     if (type === 'locale') return channel.postMessage({type});
+    if (type!=='activity') refresh=true;
     if (scheduled) return;
     scheduled = true;
     setTimeout(() => {
       scheduled = false;
-      channel.postMessage({type});
+      channel.postMessage({type:refresh?'invalidate':'activity'});
+      refresh=false;
     }, 800);
   };
 }

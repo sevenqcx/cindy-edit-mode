@@ -110,14 +110,14 @@ export function branchSummary(node,en=false) {
   if (dc.failed> (counts.get('error')||0)) alerts.push(en?'Error below':'下级报错');
   if (dc.merges) alerts.push(en?dc.merges+' shared':dc.merges+' 项合流');
   const running=counts.get('running')===children.length;
-  const actions=[...new Set(children.map(n=>n.cardSummary?.trim()).filter(Boolean))];
+  const actions=[...new Set(children.filter(n=>n.phase==='running' && !n.isCoordinating).slice(0,2).map(n=>n.cardSummary?.trim()).filter(Boolean))];
   const limit=actions.length>1?20:42;
   const highlights=actions.slice(0,2).map(action=>{
     const chars=Array.from(action);
     return chars.length>limit ? chars.slice(0,limit).join('')+'…' : action;
   });
   const detail=running ? (highlights.join(en?', ':'，') ||
-    (en?'View individual progress':'展开查看每路进度')) : states.join(en?', ':'，');
+    (en?'View individual progress':'展开查看每路进度')) : [...states,...highlights].join(en?', ':'，');
   const suffix=running ? (en?' running':'正在运行中') : '';
   return {label:kinds+suffix,kinds,suffix,
     detail:[...alerts,detail].filter(Boolean).join(' · '),live:running || counts.has('queued') || counts.has('running')};

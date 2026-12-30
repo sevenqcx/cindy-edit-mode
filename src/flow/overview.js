@@ -1,3 +1,4 @@
+import {baseline} from './cardActivity.js';
 import {cascadeLineage, verifyTicket, protectedEntry, parentIds, batchReceipt, MAX_COMPLETIONS} from './cascade.js';
 import { excluded, listed, ownerId, groupOwners, scheduled, actionable, projectBranches } from './inbox.js';
 import { parseWorkerTitle } from './workerName.js';
@@ -75,7 +76,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ humanOpening, rememberMenu, ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ activity, humanOpening, rememberMenu, ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -157,7 +158,7 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       for (const id of schedules) for (const child of children.get(id)||[]) schedules.add(child);
       for (const id of schedules) index.delete(id);
     }
-    const nodes = new Map(), edges = [], merges = [];
+    const queues = new Map(), nodes = new Map(), edges = [], merges = [];
     // Companion refs are scoped to the companion, not necessarily the canonical chat.
     const owners = new Map(), shared = new Map();
     for (const t of index.values()) {
@@ -186,7 +187,6 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
         inbox:t.section==='inbox', section:t.section, unread:!!t.unread, attention:!!t.attention,
         ownerId:ownerId(t), workingDir:t.workingDir, current:!!t.isCurrent || t.id===foreground(),
         phase:state || 'idle', messageCount:t.messageCount, kind:partner ? 'partner' : worker ? 'worker' : 'ticket', pendingInteractions:interactions,
-        cardSummary:typeof t.action==='string' && t.action.trim() ? t.action.trim() : (t.preview || ''),
         lastActivityAt:Math.max(stampMs(t.lastActivityAt),stampMs(t.sessionStamp))});
     }
     const active = new Set([...nodes.keys()].filter(id => live(nodes.get(id).phase)));
@@ -198,7 +198,7 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
         const rows = queueRows(q,index);
         if (!rows) throw Error();
         const n = nodes.get(t.id);
-        if (!t.action?.trim() && q.current_action_summary?.trim()) n.cardSummary=q.current_action_summary.trim();
+        if (display) queues.set(t.id,q);
         if (!t.phase && !n.pendingInteractions.length) {
           n.phase = phase(q.phase) || n.phase;
           if (q.active && !live(n.phase)) n.phase='running';
@@ -313,6 +313,12 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       visible.push({id:'companion-group-'+encodeURIComponent(items[0].companionId), sessionId:'',
         role:items[0].companionName || 'Companion', kind:'session', phase:'waiting',
         approvalGroup:true, pendingInteractions:items});
+    }
+    if (display) for (const n of visible) if (n.sessionId) {
+      const base=baseline(n,index.get(n.sessionId),queues.get(n.sessionId));
+      // Keep the task description available in the drawer while the card changes.
+      n.humanSummary=base;
+      n.cardSummary=activity?.seed(n,base) ?? base;
     }
     const children = new Set(edges.map(([,child])=>child));
     for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind==='ticket') n.kind='session';
@@ -616,6 +622,8 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
     const {action,target,id} = args;
     const reply = payload => ({ok:true,payload});
     const fail = () => reply({code:'UNVERIFIED'});
+    if (action==='activity') return reply(activity && cached && Array.isArray(args.ids)
+      ? activity.updates(cached.view.nodes,args.ids) : []);
     if (action === 'read') {
       if (busy) return cached ? reply(cached.view) : fail();
       if (!args.force && cached && now()-cached.at<5000) return reply(cached.view);
@@ -629,6 +637,10 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
             !view.nodes.some(n=>n.id===id)) {
           view.nodes.push({...prior,phase:'done',isCoordinating:false,pendingInteractions:[],
             lastActivityAt:stampMs(finished.lastActivityAt)});
+          const node=view.nodes.at(-1);
+          const base=baseline(node,finished);
+          node.humanSummary=base;
+          node.cardSummary=activity?.seed(node,base) ?? base;
           view.groups.push([[prior.id]]);
         }
         await limited(view.nodes.filter(n=>n.sessionId),async node=>{

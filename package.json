@@ -1,11 +1,11 @@
 {
   "name": "cindy-sidecar-studio",
-  "version": "3.17.0",
+  "version": "3.17.1",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node scripts/test-archive.mjs && node scripts/test-doc-safety.mjs && node scripts/test-workflow.mjs && node tests/flow-overview.mjs && node tests/flow-feed-text.mjs && node tests/flow-real-turns.mjs && node tests/chancery.mjs && node tests/orphan.mjs && node tests/inbox.mjs && node tests/branch-order.mjs"
+    "test": "node scripts/test-archive.mjs && node scripts/test-doc-safety.mjs && node scripts/test-workflow.mjs && node tests/flow-overview.mjs && node tests/card-activity.mjs && node tests/flow-feed-text.mjs && node tests/flow-real-turns.mjs && node tests/chancery.mjs && node tests/orphan.mjs && node tests/inbox.mjs && node tests/branch-order.mjs"
   },
   "dependencies": {
     "esbuild": "^0.25.0",

@@ -720,7 +720,50 @@ export function createFlowViewController({
     target.addEventListener(type, fn, { ...options, signal: listeners.signal });
   const overview = createOverviewView({state,esc,jumpAttrs,uiIcon,
     roundLabel:n=>formatRoundLabel(n.roundCount,Boolean(n.roundCountAtLeast),tr()),callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail,watchCanvas});
-  const syncCanvas=sharedCanvas({callTool,store:dismissStore,key:GLOBAL_KEY,source:globalOnly?'main':'sidebar',
+  function visibleActivity() {
+    const raw=state.overview, nodes=currentTiers?.overview?.nodes;
+    if (!raw || !nodes) return null;
+    // Folded branches display up to two running children in their summary.
+    const ids=[...new Set(nodes.flatMap(n=>[n.id,...n.children
+      .filter(c=>c.phase==='running' && !c.isCoordinating).slice(0,2).map(c=>c.id)]))];
+    return {ids,apply(rows) {
+      if (raw!==state.overview || nodes!==currentTiers?.overview?.nodes) return;
+      const updates=new Map(rows.map(row=>[row.id,row]));
+      let changed=false;
+      for (const n of raw.nodes) {
+        const row=updates.get(n.id);
+        if (row && row.phase===n.phase && row.summary!==n.cardSummary) {
+          n.cardSummary=row.summary;
+          changed=true;
+        }
+      }
+      if (!changed) return;
+      // Preserve focus, drag state, drawers and fold controls on progress ticks.
+      const forest=stageEl.querySelector('.wf-global .wf-forest');
+      if (!forest) return;
+      const byId=new Map(nodes.map(n=>[n.id,n]));
+      const en=String(getLocale?.()).startsWith('en');
+      for (const n of nodes) for (const item of [n,...n.children]) {
+        const row=updates.get(item.id);
+        if (row?.phase===item.phase) item.cardSummary=row.summary;
+      }
+      for (const el of forest.querySelectorAll('[data-node-id]')) {
+        const node=byId.get(el.dataset.nodeId);
+        if (!node) continue;
+        const summary=el.querySelector('.wf-card-summary');
+        if (summary && node.cardSummary && summary.textContent!==node.cardSummary) summary.textContent=node.cardSummary;
+        const detail=el.querySelector('.wf-branch-detail');
+        if (detail) {
+          const text=branchSummary(node,en).detail;
+          if (detail.textContent!==text) detail.textContent=text;
+        }
+      }
+      forest._rendered=null;
+      paintWires(currentTiers,{topologyKey:currentTopologyKey});
+      fitChancery();
+    }};
+  }
+  const syncCanvas=sharedCanvas({activity:visibleActivity,callTool,store:dismissStore,key:GLOBAL_KEY,source:globalOnly?'main':'sidebar',
     readOrder:readSavedOrder,writeOrder:writeSavedOrder,render,refresh:()=>overview.read(true),
     visible:()=>state.global && state.active && !document.hidden,
     onError:()=>onToast(overview.t('全局画布同步失败，请刷新重试','Canvas sync failed. Refresh to retry.'))});
@@ -4311,6 +4354,7 @@ export function createFlowViewController({
       updateHeaderIndicators();
     },
     manualRefresh,
+    syncActivity:()=>syncCanvas(),
     refresh(force = true) {
       state.idleStreak = 0;
       state.currentPollDelayMs = POLL_BACKOFF_MS[0];

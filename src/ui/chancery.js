@@ -59,6 +59,7 @@ async function callTool(tool, args) {
 }
 channel.onmessage = ({data}) => {
   if (data?.type === 'locale') return void loadLocale();
+  if (data?.type === 'activity' && !document.hidden) void controller.syncActivity();
   if (data?.type === 'invalidate' && !document.hidden && !refreshTimer) {
     refreshTimer = setTimeout(() => {
       refreshTimer = null;

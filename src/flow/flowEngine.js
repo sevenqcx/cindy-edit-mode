@@ -1,3 +1,4 @@
+import {createCardActivity} from './cardActivity.js';
 import {menuRoots,excluded,listed,scheduled,ownerId} from './inbox.js';
 import { createCanvasState } from './canvasState.js';
 import { parseWorkerTitle } from './workerName.js';
@@ -953,6 +954,9 @@ export function createFlowEngine(deps = {}) {
   const feedRevisionBySession = new BoundedMap(512);
   const feedCacheBySession = new Map();
   const liveToolActivity = new BoundedMap(512);
+  const activity=createCardActivity({now:getNow,tools:liveToolActivity,
+    cache:new BoundedMap(),replies:new BoundedMap(),
+    read:(tool,args)=>hostCall('cindy_helper',tool,args)});
   const liveTaskState = new BoundedMap(512);
   const liveWorkerTrail = new BoundedMap(512);
   let indexGeneration = 0;
@@ -3217,6 +3221,7 @@ export function createFlowEngine(deps = {}) {
       liveWorkerTrail.clear();
       invalidateIndex();
       liveToolActivity.clear();
+      activity.clear();
       for (const c of sessionCaches.values()) {
         c.dirty = true;
         c.revision = ++serial;
@@ -3294,7 +3299,7 @@ export function createFlowEngine(deps = {}) {
 
     if (msg.name === 'did-session-archived') {
       liveTaskState.delete(sid);
-      liveToolActivity.delete(sid);
+      liveToolActivity.delete(sid); activity.clear(sid);
       digestCache.delete(sid);
       workerActCache.delete(sid);
       invalidateIndex();
@@ -3312,7 +3317,7 @@ export function createFlowEngine(deps = {}) {
       const ph = stateArchived ? 'done' : normalizePhase('', { state: data.state });
       if (stateArchived) {
         liveTaskState.delete(sid);
-        liveToolActivity.delete(sid);
+        liveToolActivity.delete(sid); activity.clear(sid);
       } else {
         const prevLive = liveTaskState.get(sid);
         let stickyOutcome = prevLive?.stickyOutcome || null;
@@ -3364,6 +3369,7 @@ export function createFlowEngine(deps = {}) {
     }
 
     if (msg.name === 'did-message-created') {
+      activity.message(sid,data);
       digestCache.delete(sid);
       workerActCache.delete(sid);
       if (!data.role || data.role === 'user') {
@@ -5722,7 +5728,14 @@ export function createFlowEngine(deps = {}) {
 
   const canvasState=createCanvasState(readKv,patchKv);
   async function handleFlowOverview(args) {
-    if (args?.action==='canvas') return canvasState({id:args.id,canvas:args.canvas});
+    if (args?.action==='canvas') {
+      const result=await canvasState({id:args.id,canvas:args.canvas});
+      if (!args.canvas && Array.isArray(args.visible) && result?.payload) {
+        const rows=await overviewHandler({action:'activity',ids:args.visible});
+        return {...result,payload:{...result.payload,activity:rows.payload}};
+      }
+      return result;
+    }
     const result=await overviewHandler(args);
     const completed=result.payload?.done || (result.payload?.mode ? [args.target] : []);
     if (completed?.length) await canvasState({completed}).catch(()=>{});
@@ -5738,6 +5751,7 @@ export function createFlowEngine(deps = {}) {
   }
   const menuExclusions=new WeakMap();
   const overviewHandler = createOverview({
+    activity,
     rememberMenu:(view,ids)=>menuExclusions.set(view,ids),
     humanOpening:async id=>isRealHumanUserMessage(await openingMessage(id)),
     ownerBlocked,

@@ -42,7 +42,7 @@ export function safeBase(value) {
   return cut(base,36);
 }
 
-function sentence(input,limit=62) {
+export function sentence(input,limit=62) {
   const body=str(input).slice(0,16000)
     .replace(/(?:\x60{3}|~{3})[\s\S]*?(?:\x60{3}|~{3}|$)/g,'\n');
   const lines=visibleText(body).split(/\n+/);
@@ -62,6 +62,7 @@ function sentence(input,limit=62) {
     if (!line || /^(?:[\[{}]|npm |node |git |curl |python3? |at \w+|Traceback)/i.test(line)) continue;
     for (const part of line.split(/[。！？!?]|[.](?=\s|$)/)) {
       const s=part.trim();
+      if (/^(?:正在生成回复|(?:上次)?运行已正常结束|(?:正在)?推进当前任务|generating (?:a )?response|(?:last )?run (?:has )?(?:ended normally|completed successfully))[.…。\s]*$/i.test(s)) continue;
       if (s.length<2 || /^(?:OK|已完成|完成|已交付|已处理|执行中|正在处理|(?:正在)?推进(?:当前)?任务|processing|working on task)$/i.test(s)) continue;
       return cut(s,limit);
     }
