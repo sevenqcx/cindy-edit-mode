@@ -122,7 +122,7 @@ def run(browser, theme):
             if sid=='single':
                 resident.evaluate("""listeners.forEach(fn=>fn({type:'event',name:'did-session-switched',
                     data:{sessionId:'main'}}))""")
-            resident.evaluate("""id=>meta.push({id,title:'校验',phase:'running',kind:'task',
+            resident.evaluate("""id=>meta.push({id,title:'校验',phase:'running',kind:'task',status:'active',userSendAt:100,
               source:'desktop',lastActivityAt:new Date().toISOString()})""",sid)
             p.locator('#flow-refresh-btn').click()
             card(sid).locator('.wf-role-name').click()

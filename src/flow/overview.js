@@ -1,3 +1,4 @@
+import {cascadeLineage, verifyTicket, protectedEntry, parentIds, batchReceipt, MAX_COMPLETIONS} from './cascade.js';
 import { excluded, listed, ownerId, groupOwners, scheduled, actionable, projectBranches } from './inbox.js';
 import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
@@ -110,8 +111,13 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
     let partial = false;
     // list_tasks omits Orca workers; even the last session page may have a live child.
     const missing = new Set(index.keys());
+    const evidence=new Map();
     for (const s of await list('list_sessions','sessions',sessionQuery)) {
       if (!local(s.id)) continue;
+      if (strict) {
+        if (evidence.has(s.id)) throw Error('Duplicate session');
+        evidence.set(s.id,s);
+      }
       if (scheduled(s)) schedules.add(s.id);
       missing.delete(s.id);
       if (!available(s)) { index.delete(s.id); continue; }
@@ -313,7 +319,7 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
     const view={nodes:visible,merges,partial,...overviewLayout(visible,edges)};
     if (display) rememberMenu(view,new Set([...schedules,...suppressed,...[...nodes].filter(([id,n])=>
       n.kind==='partner' || n.kind==='worker' || n.ticketOrigin || ownerId(index.get(id))).map(([id])=>id)]));
-    return {index,active,view};
+    return {index,active,view,evidence};
   }
 
   // The latest input can be a human follow-up, and the host origin filter
@@ -342,12 +348,18 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
   async function safePlan(target, lastId = '', single = false) {
     const epoch=generation();
     if (!local(foreground())) throw Error('Missing foreground');
-    const {index,view,active} = await collect(true);
+    const {index,view,active,evidence} = await collect(true);
     await blockActiveAncestors(index,active);
     const merge = view.merges.find(m => m.target === target && m.done);
     if (!single && !merge) throw Error();
     const selected=single ? cached?.view.nodes.find(n=>n.sessionId===target) : null;
     const inbox=selected?.inbox===true;
+    const cascade=single && selected?.kind==='session' && !selected.ownerId && !selected.ticketOrigin;
+    const lineage=cascade ? await cascadeLineage(index,evidence,limited,must,dispatchSource) : null;
+    if (lineage?.parents.has(target)) throw Error('Root changed');
+    const verifiedParent=new Map();
+    const eligible=(id,t)=>local(id) && id!==foreground() && !protectedRoot({id}) &&
+      !protectedEntry(t) && !completionConflict(t) && !ownerBlocked(t);
     const protect=t=>inbox ? inboxProtected(t) : protectedRoot(t);
     if (single) {
       const item=index.get(target);
@@ -362,11 +374,18 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
     if (!index.get(target)?.lastActivityAt) throw Error('Missing activity');
     const checked = new Set();
     const safe = async (id,path=new Set()) => {
-      if (path.has(id)) return false;
+      if (path.has(id) || (cascade && checked.size+path.size>=MAX_COMPLETIONS && !checked.has(id))) return false;
       if (checked.has(id)) return true;
       const t = index.get(id);
       if (!t || active.has(id) || t.errored || t.waiting || pending(t).length || ownerBlocked(t)) return false;
+      if (cascade) {
+        const session=evidence.get(id);
+        if (!session || session.status!=='active' || session.source!=='desktop' ||
+            !t.verified || t.kind!=='task' || !t.lastActivityAt || !eligible(id,t) ||
+            !eligible(id,session) || (t.attention && !t.unread)) return false;
+      }
       const d = await must('get_task_digest',{session_id:id});
+      if (cascade && (!eligible(id,d) || parentIds(d).some(x=>x!==verifiedParent.get(id)))) return false;
       // Worker metadata has no phase. Require both a quiet live queue and a
       // fresh, explicitly finished digest. Idle alone never proves completion.
       if (workerSession(t) && !t.phase) {
@@ -378,9 +397,9 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
           pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
-      if (inbox) {
+      if (inbox || (cascade && (id!==target || lineage.children.has(id)))) {
         const q=await must('list_session_queue',{session_id:id});
-        if (q.session_id!==id || q.active!==false || q.queued_count!==0 || !Array.isArray(q.queue) ||
+        if ((cascade && !eligible(id,{...q,phase:undefined})) || q.session_id!==id || q.active!==false || q.queued_count!==0 || !Array.isArray(q.queue) ||
             q.queue.length || q.queue_block || q.queue_stall || q.queue_paused || q.graceful_stop_state ||
             !['idle','done'].includes(phase(q.phase)) || d.device || d.tool_in_flight || d.currentTurnActive ||
             d.active || d.running || d.pending_question!==null || d.queue_block || d.shared_task ||
@@ -395,9 +414,15 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       if (outcome && !['done','passed','succeeded'].includes(outcome)) return false;
       if (d.session_id !== id || !available(d) || d.error || d.queued_count !== 0 ||
           (d.activity?.phase && phase(d.activity.phase)!=='done') || d.queue_paused) return false;
+      if (cascade && id!==target) {
+        const messages=await list('get_chat_history','messages',{session_ids:[id],roles:['user'],
+          order:'asc',limit:100,include_rewound:false,include_full_history:false});
+        if (!verifyTicket(id,verifiedParent.get(id),t,messages,dispatchSource)) return false;
+      }
       const children = await list('list_tasks','tasks',{view:'all',origin_session_id:id,limit:100});
       // A child outside the verified group must be checked, even when it was hidden on the canvas.
       const descendants = new Set([...index.values()].filter(c=>c.parentSessionId===id || c.inferredLead===id).map(c=>c.id));
+      for (const child of lineage?.children.get(id) || []) descendants.add(child);
       if (single) {
         for (const [from,to] of cached.view.links) {
           if (from!==key(id)) continue;
@@ -407,10 +432,19 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
         }
       }
       for (const c of children.filter(available)) {
+        if (cascade && (!eligible(c.id,c) || parentIds(c).some(p=>p!==id))) return false;
         if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c) || ownerBlocked(c)) return false;
         descendants.add(c.id);
       }
-      for (const child of descendants) if (!await safe(child,new Set([...path,id]))) return false;
+      for (const child of descendants) {
+        if (cascade) {
+          const origins=lineage.parents.get(child);
+          const direct=lineage.direct.get(child);
+          if (origins?.size!==1 || !origins.has(id) || direct?.size!==1) return false;
+          verifiedParent.set(child,[...direct][0]);
+        }
+        if (!await safe(child,new Set([...path,id]))) return false;
+      }
       checked.add(id);
       return true;
     };
@@ -428,14 +462,29 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
       // catches workers added without a task event or visible inbox entry.
       const finalRows=await list('list_sessions','sessions',sessionQuery);
       const finalIndex=new Map(finalRows.filter(available).map(s=>[s.id,s]));
+      const connectedBridges=new Set();
+      for (let parent of verifiedParent.values()) {
+        while (lineage.bridges.has(parent) && !connectedBridges.has(parent)) {
+          connectedBridges.add(parent);
+          parent=parentIds(lineage.bridges.get(parent))[0];
+        }
+      }
+      for (const id of connectedBridges) {
+        const old=lineage.bridges.get(id);
+        const bridge=finalRows.find(r=>r.id===id);
+        if (bridge?.status!=='archived' || JSON.stringify(parentIds(bridge))!==JSON.stringify(parentIds(old)))
+          throw Error('Archived parent changed');
+      }
       for (const id of checked) {
         const s=finalIndex.get(id);
+        if (cascade && (!s || !eligible(id,s) || s.status!=='active' || s.source!=='desktop' ||
+            JSON.stringify(parentIds(s))!==JSON.stringify(parentIds(evidence.get(id))))) throw Error('Protected descendant');
         if (!s || ownerBlocked(s) || (single && id===target && (partnerName(s) || protect(s) || s.isCurrent)) ||
             s.pinned || completionConflict(s) || s.lastActivityAt!==index.get(id).sessionStamp ||
             s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
       }
       for (const s of finalIndex.values()) {
-        if (checked.has(s.parentSessionId) && !checked.has(s.id)) throw Error('New child');
+        if (parentIds(s).some(parent=>checked.has(parent) || connectedBridges.has(parent)) && !checked.has(s.id)) throw Error('New child');
         if (inbox && workerSession(s) && !s.parentSessionId && !checked.has(s.id)) {
           const prior=index.get(s.id);
           if (!prior?.inferredLead || checked.has(prior.inferredLead) ||
@@ -452,6 +501,15 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
         if (checked.has(child.id) && (ownerBlocked(child) || phase(child.phase)!=='done' || completionConflict(child) ||
             child.lastActivityAt!==index.get(child.id).lastActivityAt)) throw Error('Subtree changed');
       }
+      if (cascade) {
+        for (const id of checked) {
+          const match=rows.filter(t=>t.id===id);
+          if (match.length!==1 || !eligible(id,match[0]) || match[0].kind!=='task' ||
+              match[0].section!==index.get(id).section || match[0].attention && !match[0].unread)
+            throw Error('Changed descendant');
+        }
+        if (rows.some(t=>!checked.has(t.id) && parentIds(t).some(x=>checked.has(x)))) throw Error('New task');
+      }
       const matches=rows.filter(t=>t.id===target), t=matches[0];
       if (matches.length!==1 || t.kind!=='task' || t.section!=='inbox' || excluded(t) ||
           t.isCurrent || t.pinned || t.lastActivityAt!==index.get(target).lastActivityAt ||
@@ -459,7 +517,10 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
           protect(t) || (t.attention && !t.unread)) throw Error('Inbox changed');
     }
     if (generation()!==epoch) throw Error('Session state changed');
-    return {target,choices,stamp:index.get(target).lastActivityAt};
+    // Set insertion is postorder: every verified child precedes its parent.
+    const ids=cascade ? [...checked] : [target];
+    return {target,choices,stamp:index.get(target).lastActivityAt,ids,
+      proof:ids.map(id=>[id,verifiedParent.get(id),index.get(id).lastActivityAt,index.get(id).sessionStamp])};
   }
 
   async function dismissOrphan(node) {
@@ -604,12 +665,23 @@ export function createOverview({ humanOpening, rememberMenu, ownerBlocked, recon
         if (node.phase!=='done' || !['ticket','session'].includes(node.kind)) return fail();
         if (node.current || target===foreground()) return reply({code:'CURRENT'});
         if (node.section!==undefined && !node.inbox) return fail();
-        const epoch=generation();
+        const epoch=generation(), started=now();
         const plan=await safePlan(target,target,true);
         if (plan.choices.length!==1 || generation()!==epoch || foreground()===target ||
             (node.inbox ? inboxProtected : protectedRoot)(plan.choices[0]) || stampMs(plan.stamp)!==node.lastActivityAt) return fail();
+        const ids=plan.ids;
+        if (ids.length>1) {
+          const fresh=await safePlan(target,target,true);
+          if (JSON.stringify(fresh)!==JSON.stringify(plan) || generation()!==epoch ||
+              ids.length>MAX_COMPLETIONS || ids.at(-1)!==target ||
+              ids.some(id=>id===foreground() || protectedRoot({id}))) return fail();
+        }
+        if (now()-started>25000) return fail();
         cached=null;
-        return reply(completionReceipt(await write('complete_sessions',{session_ids:[target]}),target));
+        try {
+          const raw=await write('complete_sessions',{session_ids:ids});
+          return reply(ids.length>1 ? batchReceipt(raw,ids) : completionReceipt(raw,target));
+        } catch { return reply({code:'NO_RECEIPT',total:ids.length}); }
       }
       if (action === 'preview' || action === 'complete') {
         const old = approvals.get(target);

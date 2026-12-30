@@ -575,7 +575,7 @@ def worker_names(browser,width,theme):
         f.locator('.wf-drawer-dismiss-btn').wait_for(state='detached')
         assert f.evaluate('writes')==[],conflict
     print('Conflicting digest zero writes PASS',width,theme)
-    f.evaluate("meta.push({id:'single',title:'独立对话',phase:'running',kind:'task',source:'desktop',lastActivityAt:new Date().toISOString()})")
+    f.evaluate("meta.push({id:'single',title:'独立对话',phase:'running',kind:'task',status:'active',source:'desktop',lastActivityAt:new Date().toISOString()})")
     f.locator('#flow-refresh-btn').click()
     chat=f.locator('[data-node-id=global-single]')
     chat.locator('.wf-role-name').click()

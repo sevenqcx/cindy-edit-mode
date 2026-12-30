@@ -5724,7 +5724,7 @@ export function createFlowEngine(deps = {}) {
   async function handleFlowOverview(args) {
     if (args?.action==='canvas') return canvasState({id:args.id,canvas:args.canvas});
     const result=await overviewHandler(args);
-    const completed=result.payload?.mode ? [args.target] : result.payload?.done;
+    const completed=result.payload?.done || (result.payload?.mode ? [args.target] : []);
     if (completed?.length) await canvasState({completed}).catch(()=>{});
     return result;
   }

@@ -131,7 +131,7 @@ with sync_playwright() as pw:
         createdAt:50,lastActivityAt:1000,userSendAt:100,status:'active',source:'desktop',queuedCount:0,...extra});
       meta.push(row('rh',{title:'定制原生体验：rhTV-ai',unread:true,attention:true}),
         row('zh',{createdAt:10,title:'知微 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
-        row('deliver',{title:'独立待办',ownerBotId:'bot',phase:'running'}),row('done',{parentSessionId:'rh',section:null}),
+        row('deliver',{title:'独立待办',ownerBotId:'bot',phase:'running'}),row('done',{parentSessionId:'rh',section:null}),row('leaf',{parentSessionId:'done',section:null}),
         row('quiet',{kind:'companion',section:null,phase:'idle',companion:{id:'quiet',role:'canonical'}}),
         row('temp',{phase:'running',section:'working'}),
         row('clock',{phase:'running',source:'scheduler',ownerBotId:'quiet'}),
@@ -164,10 +164,19 @@ with sync_playwright() as pw:
         if(name==='get_task_digest')return reply({session_id:id,phase:'finished',queued_count:0,pending_question:null});
         if(name==='list_session_queue')return reply({session_id:id,active:t.phase==='running',phase:t.phase,queued_count:0,queue:[]});
         if(name==='complete_sessions'){
-          writes.push(id);
-          if(id==='rh')t.status='archived';
-          else t.section='handled';
-          return reply({count:1,changed:[{session_id:id,mode:id==='rh'?'archived':'handled'}]});
+          writes.push(args.session_ids);
+          if(window.partial) {
+            const first=args.session_ids[0];
+            find(first).status='archived';
+            return {isError:true,structuredContent:{ok:false,data:{partial:true,changed:[{session_id:first,mode:'archived'}]}}};
+          }
+          const changed=args.session_ids.map(session_id=>{
+            const record=find(session_id);
+            if(session_id==='deliver')record.section='handled';
+            else record.status='archived';
+            return {session_id,mode:session_id==='deliver'?'handled':'archived'};
+          });
+          return reply({count:changed.length,changed});
         }
         throw Error(name);
       };
@@ -265,10 +274,11 @@ with sync_playwright() as pw:
     refresh(main)
     hide(main,'rh')
     card(side,'rh').wait_for(state='detached',timeout=9000)
-    assert host.evaluate('writes')==['rh']
+    assert host.evaluate('writes')==[['leaf','done','rh']]
+    assert host.evaluate("['leaf','done','rh'].every(id=>find(id).status==='archived')")
     assert not main.locator('[data-flow-action=open-wrapped]').count()
     hide(main,'deliver')
-    assert host.evaluate('writes')==['rh','deliver']
+    assert host.evaluate('writes')==[['leaf','done','rh'],['deliver']]
     host.evaluate("find('zh').phase='idle'")
     refresh(main)
     card(main,'zh').wait_for(state='detached')
@@ -285,4 +295,36 @@ with sync_playwright() as pw:
     assert host.evaluate("async()=>Object.keys((await bridge('flow_overview',{action:'canvas'})).structuredContent.dismissed).length")==0
     assert not errors,errors
     print('Chromium PASS inbox, partner, switcher, silent invalidations/polling, manual success/failure/overlap, zero residue')
+    side.locator('#flow-task-btn').click()
+    side.locator('#wf-scope button').last.click()
+    host.evaluate('''()=>{
+      writes.length=0;
+      window.makeTree=(id,phase)=>{
+        const item={kind:'task',source:'desktop',status:'active',createdAt:5,lastActivityAt:2000,
+          userSendAt:100,queuedCount:0,phase:'completed',section:'inbox'};
+        meta.push({...item,id,title:id},{...item,id:id+'Sub',title:'工单',userSendAt:null,parentSessionId:id},
+          {...item,id:id+'Leaf',title:'孙工单',phase,userSendAt:null,parentSessionId:id+'Sub'});
+      };
+      makeTree('busyTree','running');
+      makeTree('waitTree','waiting');
+      makeTree('goodTree','completed');
+    }''')
+    for p in [side,main]:refresh(p)
+    assert card(main,'goodTreeLeaf').count()==1 and card(side,'goodTreeLeaf').count()==0
+    hide(main,'busyTree')
+    hide(side,'waitTree')
+    assert host.evaluate('writes')==[]
+    hide(side,'goodTree')
+    assert host.evaluate('writes')==[['goodTreeLeaf','goodTreeSub','goodTree']]
+    assert '2 个子工单已全部归档' in side.locator('#toast').inner_text()
+    refresh(main)
+    for sid in ['goodTree','goodTreeSub','goodTreeLeaf']:assert not card(main,sid).count()
+    host.evaluate("()=>{window.partial=true;makeTree('partialTree','completed')}")
+    refresh(main)
+    card(main,'partialTree').locator('.wf-role-name').click()
+    main.locator('.wf-drawer-dismiss-btn').click()
+    main.locator('#toast').get_by_text('仅确认处理 1/3 项，请核对左侧收件箱').wait_for()
+    assert host.evaluate("writes.length===2 && find('partialTree').status==='active' && find('partialTreeLeaf').status==='archived'")
+    assert not errors,errors
+    print('Chromium PASS visible and folded subtree, pending/running zero writes, partial receipt, no retry')
     browser.close()

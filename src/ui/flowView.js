@@ -1846,9 +1846,10 @@ export function createFlowViewController({
             </button>
           ` : ''}
           ${node.kind !== 'lead' && !node.approvalGroup ? `
-            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? overview.t('符合条件的任务会同步标为已处理，其余仅在全局画布收起','Mark eligible tasks handled. Otherwise hide on the global canvas only.') : txt.btnDismissTip)}">
+            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? overview.t('收起主对话时，核验通过后将一并处理全部完工子工单。核验不通过时仅隐藏卡片','Mark eligible tasks handled. Otherwise hide on the global canvas only.') : txt.btnDismissTip)}">
               <span>${esc(state.global && node.inbox && node.phase==='done' && node.kind!=='partner' && !node.current ?
-                overview.t('收起并标为已处理','Hide and mark handled') : txt.btnDismiss)}</span>
+                (node.kind==='session' ? overview.t('收起主对话及子工单','Close conversation and tickets') :
+                  overview.t('收起并标为已处理','Hide and mark handled')) : txt.btnDismiss)}</span>
             </button>
           ` : ''}
         </div>
@@ -3486,7 +3487,7 @@ export function createFlowViewController({
         const original=state.overview?.nodes.find(n=>n.id===nid) || {...node,children:[]};
         if (!target || original.approvalGroup) return;
         const at=Date.now();
-        let mode, message=txt.dismissedToast;
+        let mode, result, message=txt.dismissedToast;
         const orphan=['error','interrupted','stopped'].includes(original.phase) &&
           ['worker','session','ticket'].includes(original.kind);
         if (original.current && original.phase==='done') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
@@ -3494,23 +3495,35 @@ export function createFlowViewController({
         if (!original.current && !state.overview.partial && !original.archived && original.lastActivityAt &&
             (orphan || (original.phase==='done' && ['ticket','session'].includes(original.kind)))) {
           dismissing.add(target);
-          let result;
           try {
             result=await callTool('flow_overview',{action:'dismiss',target,id:String(original.lastActivityAt)});
             if (['archived','handled'].includes(result?.mode)) mode=result.mode;
           } catch {} finally { dismissing.delete(target); }
-          if (mode==='archived') message=orphan ? overview.t('已收起并自动归档无主停摆任务','Hidden and archived the stopped orphan task.') : txt.archivedToast;
+          if (mode && result?.total>1) {
+            const count=result.total, archived=result.archivedCount;
+            message=archived===count
+              ? overview.t('主对话和 '+(count-1)+' 个子工单已全部归档','Archived the conversation and '+(count-1)+' tickets.')
+              : overview.t('已归档 '+archived+' 项，另有 '+(count-archived)+' 项仅标为已处理',archived+' archived, '+(count-archived)+' marked handled only.');
+          } else if (mode==='archived') message=orphan ? overview.t('已收起并自动归档无主停摆任务','Hidden and archived the stopped orphan task.') : txt.archivedToast;
           else if (mode==='handled') message=txt.handledToast;
           else if (result?.code==='CURRENT') message=overview.t('仅在画布收起，当前对话请到左侧标为已处理','Hidden only. Handle the current chat in the sidebar.');
           else if (result?.code==='UNVERIFIED' && !orphan) message=overview.t('仅在画布收起，未通过安全核验，左侧状态不变','Hidden only. Safety checks did not pass.');
           else if (result?.code==='HOST_REFUSED') message=overview.t('已收起，宿主未确认归档','Hidden. Host did not confirm archival.');
           else if (!orphan || result?.code!=='UNVERIFIED') message=txt.localToast;
         }
+        if (result?.code==='PARTIAL' || (result?.code==='NO_RECEIPT' && result.total>1)) {
+          const count=result.done?.length || 0;
+          onToast(overview.t('仅确认处理 '+count+'/'+result.total+' 项，请核对左侧收件箱',
+            'Confirmed '+count+'/'+result.total+' items. Check the inbox.'),5000);
+          void overview.read(true);
+          return;
+        }
         if (mode) {
+          const removed=new Set(result.done || [target]);
           const map=dismissStore.readMap(GLOBAL_KEY);
-          delete map[nid];
+          for (const id of removed) delete map['global-'+id];
           dismissStore.writeMap(GLOBAL_KEY,map);
-          if (state.overview) state.overview.nodes=state.overview.nodes.filter(n=>n.id!==nid);
+          if (state.overview) state.overview.nodes=state.overview.nodes.filter(n=>!removed.has(n.sessionId));
           void syncCanvas();
         } else {
           const record=dismissStore.dismissNode(GLOBAL_KEY,original,at,null,true);

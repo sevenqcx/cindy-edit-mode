@@ -16,7 +16,7 @@ function setup() {
   ];
   const get=id=>rows.find(r=>r.id===id);
   let kv={},writes=[];
-  const f={rows,get,writes,task};
+  const f={rows,get,writes,task,batches:[]};
   const host={async call(_,tool,a) {
     const id=a.session_id||a.session_ids?.[0], t=get(id);
     const ok=data=>({structuredContent:{ok:true,...data}});
@@ -32,11 +32,16 @@ function setup() {
       return ok({session_id:id,phase:'finished',queued_count:0,pending_question:null,...f.digest?.[id]});
     }
     if(tool==='complete_sessions'){
-      writes.push(id);
+      f.batches.push(a.session_ids);
+      writes.push(...a.session_ids);
       if(f.refuse)return {isError:true};
-      t.section=f.handled?'handled':'archived';
-      if(!f.handled)t.status='archived';
-      return ok({count:1,changed:[{session_id:id,mode:f.handled?'handled':'archived'}]});
+      const changed=a.session_ids.map(sid=>{
+        const row=get(sid);
+        row.section=f.handled?'handled':'archived';
+        if(!f.handled) row.status='archived';
+        return {session_id:sid,mode:f.handled?'handled':'archived'};
+      });
+      return ok({count:changed.length,changed});
     }
     throw Error(tool);
   }};
@@ -91,7 +96,7 @@ for (const id of ['main','owned']) {
   const record=createDismissStore({storage:null}).dismissNode('x',node,123,null,true);
   await f.run('canvas',{canvas:{dismissed:{[node.id]:record}}});
   assert.equal((await f.dismiss(id)).mode,f.handled?'handled':'archived');
-  assert.deepEqual(f.writes,[id]);
+  assert.deepEqual(f.batches,[id==='main'?['closed','main']:[id]]);
   assert.deepEqual((await f.run('canvas')).dismissed,{});
   assert(!(await f.run('read')).nodes.some(n=>n.sessionId===id));
 }
@@ -209,3 +214,86 @@ for(const phase of ['idle','completed','running','queued','waiting','error','nee
   assert.deepEqual(f.writes,[]);
 }
 console.log('Partner activity gate, scheduled tasks, archived parents and orphan fallback PASS');
+
+// One host call, in postorder, even for a folded or temporarily hidden
+// child. The origin filter in this fixture omits history-only descendants.
+{
+  const f=setup();
+  f.rows.push(f.task('leaf',{userSendAt:null,parentSessionId:'closed'}),
+    f.task('old',{userSendAt:null}),f.task('grand',{userSendAt:null}),
+    f.task('already',{status:'archived',parentSessionId:'main'}));
+  f.first={old:'main',grand:'old'};
+  const view=await f.run('read');
+  for (const id of ['leaf','old','grand']) {
+    const node=view.nodes.find(n=>n.sessionId===id);
+    const r=createDismissStore({storage:null}).dismissNode('x',node,123,null,true);
+    await f.run('canvas',{canvas:{dismissed:{[node.id]:r}}});
+  }
+  const result=await f.dismiss('main');
+  assert.deepEqual(f.batches,[['leaf','closed','grand','old','main']]);
+  assert.equal(result.archivedCount,5);
+  assert.deepEqual((await f.run('canvas')).dismissed,{});
+  assert(!(await f.run('read')).nodes.some(n=>result.done.includes(n.sessionId)));
+}
+for (const risk of ['running','queued','waiting','error','current','pinned','protected','partner','worker',
+  'snoozed','following','worktree','shared','schedule','history','owner','remote','missingQueue',
+  'race','lateGrandchild','overLimit','cycle']) {
+  const f=setup();
+  const leaf=f.task('leaf',{parentSessionId:'closed',userSendAt:null,section:null});
+  f.rows.push(leaf);
+  await f.run('read');
+  if(['running','queued','waiting','error'].includes(risk))leaf.phase=risk;
+  if(risk==='current')leaf.isCurrent=true;
+  if(risk==='pinned')leaf.pinned=true;
+  if(risk==='protected')leaf.protected=true;
+  if(risk==='partner')leaf.companion={id:'bot',role:'canonical'};
+  if(risk==='worker')leaf.orcaRole='worker';
+  if(risk==='snoozed')leaf.section='snoozed';
+  if(risk==='following')leaf.following=true;
+  if(risk==='worktree')leaf.worktreePath='/synthetic';
+  if(risk==='shared')leaf.shared_task=true;
+  if(risk==='schedule')leaf.source='scheduler';
+  if(risk==='history')f.first={leaf:'another'};
+  if(risk==='owner')leaf.ownerBotId='bot';
+  if(risk==='remote')leaf.deviceId='other';
+  if(risk==='missingQueue')f.queue={leaf:{active:null}};
+  if(risk==='cycle')f.get('main').parentSessionId='leaf';
+  if(risk==='race')f.change=()=>{leaf.pinned=true;};
+  if(risk==='lateGrandchild')f.change=()=>{if(!f.get('late'))f.rows.push(f.task('late',{parentSessionId:'closed',phase:'running'}));};
+  if(risk==='overLimit')for(let i=0;i<48;i++)f.rows.push(f.task('extra'+i,{parentSessionId:'main'}));
+  await f.dismiss('main');
+  assert.deepEqual(f.batches,[],risk);
+}
+{
+  const f=setup();
+  for(let i=0;i<48;i++)f.rows.push(f.task('extra'+i,{parentSessionId:'main'}));
+  await f.run('read');
+  const result=await f.dismiss('main');
+  assert.equal(result.archivedCount,50);
+  assert.equal(f.batches.length,1);
+  assert.equal(f.batches[0].at(-1),'main');
+}
+const {batchReceipt}=await import('../src/flow/cascade.js');
+{
+  const ids=['leaf','closed','main'];
+  const changed=ids.map(session_id=>({session_id,mode:'archived'}));
+  const partial={ok:false,data:{partial:true,changed:changed.slice(0,1)}};
+  assert.deepEqual(batchReceipt({isError:true,content:[{type:'text',text:JSON.stringify(partial)}]},ids),
+    {code:'PARTIAL',total:3,done:['leaf']});
+  for(const rows of [[changed[2]],changed.slice(1),[changed[0],changed[0],changed[2]],[...changed].reverse()]){
+    assert.equal(batchReceipt({structuredContent:{ok:true,count:3,changed:rows}},ids).code,'NO_RECEIPT');
+  }
+  changed[1].mode='handled';
+  assert.equal(batchReceipt({structuredContent:{ok:true,count:3,changed}},ids).archivedCount,2);
+}
+console.log('Cascade PASS: full tree postorder, receipt handling, 50/51 boundary and 22 zero-write guards');
+
+for(const phase of ['running','completed']) {
+  const f=setup();
+  f.get('closed').status='archived';
+  f.rows.push(f.task('leaf',{phase,userSendAt:null,parentSessionId:'closed'}));
+  await f.run('read');
+  await f.dismiss('main');
+  assert.deepEqual(f.batches,phase==='running'?[]:[['leaf','main']]);
+}
+console.log('Archived intermediate: live grandchild veto, finished grandchild only, no redundant archive PASS');
