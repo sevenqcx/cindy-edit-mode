@@ -4128,3 +4128,77 @@ textarea.sel-note-textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* v3.11.0 Item 26: Manual Card Dismiss (Hide) & Restore in Completed Drawer */
+.wf-foot-right {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.wf-card-dismiss {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--paper-bg);
+  color: var(--text-2, #64748b);
+  font: 500 10.5px/1.3 var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s, border-color 0.14s, color 0.14s, background 0.14s;
+}
+.wf-card:hover .wf-card-dismiss,
+.wf-card:focus-within .wf-card-dismiss,
+.wf-card.is-selected .wf-card-dismiss,
+.wf-card-dismiss:focus {
+  opacity: 1;
+  pointer-events: auto;
+}
+.wf-card:hover .wf-foot-more,
+.wf-card:focus-within .wf-foot-more,
+.wf-card.is-selected .wf-foot-more {
+  opacity: 0;
+  pointer-events: none;
+}
+.wf-card-dismiss:hover {
+  border-color: var(--border-strong);
+  color: var(--text-0);
+  background: var(--surface-1, rgba(148, 163, 184, 0.12));
+}
+.wf-dismissed-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font: 500 10px/1.35 var(--font-sans);
+  background: var(--surface-1, rgba(148, 163, 184, 0.14));
+  color: var(--text-2, #64748b);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.wf-dismissed-sub {
+  font-size: 10.5px;
+  color: var(--text-2, #64748b);
+  flex-shrink: 0;
+}
+.wf-restore-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: 600 11px/1.3 var(--font-sans);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: filter 0.14s, background 0.14s;
+}
+.wf-restore-btn:hover {
+  filter: brightness(0.95);
+}

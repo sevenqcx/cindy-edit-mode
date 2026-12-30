@@ -10,6 +10,7 @@ import {
   resolveColumnCount,
   walkWorkflowTree,
 } from '../flow/layout.js';
+import { createDismissStore } from '../flow/dismissStore.js';
 
 const FLOW_TEXT = {
   'zh-CN': {
@@ -84,6 +85,13 @@ const FLOW_TEXT = {
     kindSwarm: '蜂群',
     tagCurrent: '当前',
     tagArchived: '已归档',
+    tagManualDismissed: '手动收起',
+    btnDismiss: '收起',
+    btnDismissTip: '收起卡片至已收尾（不中断后台任务）',
+    btnRestore: '恢复显示',
+    dismissedToast: '已收起至已收尾，不中断后台任务；有新待确认/报错会自动恢复',
+    restoredToast: '已恢复显示到工作流画布',
+    dismissedSubCount: (n) => `含 ${n} 项子层`,
     upstreamParentView: '已回到主会话全局 · 直达主会话',
     upstreamMiddlePrefix: '来自主会话：',
     roundBadge: (n) => `第 ${n} 轮`,
@@ -233,6 +241,13 @@ const FLOW_TEXT = {
     kindSwarm: 'Swarm',
     tagCurrent: 'Current',
     tagArchived: 'Archived',
+    tagManualDismissed: 'Hidden',
+    btnDismiss: 'Hide',
+    btnDismissTip: 'Hide card to Completed (keeps running in background)',
+    btnRestore: 'Restore',
+    dismissedToast: 'Hidden to Completed (runs in background); auto-restores on new approval/error',
+    restoredToast: 'Restored to workflow canvas',
+    dismissedSubCount: (n) => `+${n} sub`,
     upstreamParentView: 'Viewing Lead workflow · Open Lead',
     upstreamMiddlePrefix: 'From Lead: ',
     roundBadge: (n) => `Round ${n}`,
@@ -601,6 +616,7 @@ export function createFlowViewController({
   const cardElById = new Map();
   const subtreeElById = new Map();
   const manualCollapsedMap = new Map();
+  const dismissStore = createDismissStore();
   let leadCardEl = null;
   let lastWireGeometryKey = '';
   let lastWireStyleKey = '';
@@ -727,6 +743,20 @@ export function createFlowViewController({
     return displayedRootSessionId() || state.snapshot?.sessionId || effectiveSessionId() || '';
   }
 
+  function dismissRootKey() {
+    if (state.snapshot?.upstreamSession?.mode === 'parent-view' && state.snapshot?.parentSessionId) {
+      return state.snapshot.parentSessionId;
+    }
+    return state.snapshot?.lead?.sessionId || state.snapshot?.sessionId || displayedRootSessionId() || 'default';
+  }
+
+  function getProjectedSnapshot() {
+    if (!state.snapshot) return null;
+    const key = dismissRootKey();
+    const res = dismissStore.applyToSnapshot(key, state.snapshot, { manualCollapsedMap });
+    return res.snapshot;
+  }
+
   function setRefreshSpinning(spinning) {
     if (refreshBtnEl) refreshBtnEl.classList.toggle('is-spinning', Boolean(spinning));
   }
@@ -770,13 +800,13 @@ export function createFlowViewController({
     return effectiveSessionId();
   }
 
-  function updateHeaderIndicators() {
+  function updateHeaderIndicators(projectedSnap = null) {
     const txt = tr();
-    const snap = state.snapshot;
+    const snap = projectedSnap || getProjectedSnapshot() || state.snapshot;
     const allWorkers = allTreeWorkers(snap?.workers);
     const activeWaitingCnt = allWorkers.length > 0
       ? allWorkers.filter((w) => !w.archived && (getCalmVisualState(w) === 'waiting' || (Array.isArray(w.pendingInteractions) && w.pendingInteractions.length > 0))).length
-      : Number(snap?.stats?.treeWaitingNodes ?? snap?.stats?.waitingWorkers ?? 0);
+      : (Array.isArray(snap?.workers) ? 0 : Number(snap?.stats?.treeWaitingNodes ?? snap?.stats?.waitingWorkers ?? 0));
     if (tabAlertDotEl) tabAlertDotEl.hidden = activeWaitingCnt <= 0;
 
     if (taskLabelEl) {
@@ -1276,7 +1306,10 @@ export function createFlowViewController({
             }
             <span class="wf-meta-pill">${esc(roundText)}</span>
           </div>
-          <span class="wf-foot-more">${esc(txt.detailLink)}</span>
+          <div class="wf-foot-right">
+            <button type="button" class="wf-card-dismiss" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" data-flow-stop="1" title="${esc(txt.btnDismissTip)}" aria-label="${esc(txt.btnDismiss)}">${esc(txt.btnDismiss)}</button>
+            <span class="wf-foot-more">${esc(txt.detailLink)}</span>
+          </div>
         </div>
       </article>
     `;
@@ -1633,7 +1666,14 @@ export function createFlowViewController({
       }
       setTextIfChanged(pillSpan, roundText);
     }
-    setTextIfChanged(el.querySelector(':scope > .wf-card-foot > .wf-foot-more'), txt.detailLink);
+    const dismissBtn = el.querySelector('.wf-card-dismiss');
+    if (dismissBtn) {
+      setAttrIfChanged(dismissBtn, 'data-dismiss-node-id', node.id);
+      setAttrIfChanged(dismissBtn, 'title', txt.btnDismissTip);
+      setAttrIfChanged(dismissBtn, 'aria-label', txt.btnDismiss);
+      setTextIfChanged(dismissBtn, txt.btnDismiss);
+    }
+    setTextIfChanged(el.querySelector('.wf-foot-more'), txt.detailLink);
   }
 
   function leadSessionId() {
@@ -1707,6 +1747,11 @@ export function createFlowViewController({
               ${uiIcon('doc', 12)}<span>${esc(txt.btnOpenDoc)}</span>
             </button>
           ` : ''}
+          ${node.kind !== 'lead' ? `
+            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(txt.btnDismissTip)}">
+              <span>${esc(txt.btnDismiss)}</span>
+            </button>
+          ` : ''}
         </div>
         <button type="button" class="flow-trace-toggle" data-flow-action="toggle-trace">
           ${esc(state.traceOpen ? txt.rawLogsOpen : txt.rawLogsClosed)}
@@ -1721,10 +1766,11 @@ export function createFlowViewController({
     `;
   }
 
-  function renderWrappedDrawer() {
+  function renderWrappedDrawer(projectedSnap = null) {
     if (!state.wrappedDrawerOpen) return '';
     const txt = tr();
-    const list = Array.isArray(state.snapshot?.wrappedWorkers) ? state.snapshot.wrappedWorkers : [];
+    const snap = projectedSnap || getProjectedSnapshot() || state.snapshot;
+    const list = Array.isArray(snap?.wrappedWorkers) ? snap.wrappedWorkers : [];
     return `
       <div class="flow-drawer flow-wrapped-drawer" data-flow-stop="1">
         <div class="flow-drawer-head">
@@ -1738,14 +1784,22 @@ export function createFlowViewController({
             const rel = formatFriendlyTime(w.lastActivityAt, txt);
             const kTag = kindBadgeLabel(w.kind, txt);
             const wRounds = Math.max(1, Number(w.roundCount || 1));
+            const subHint = w.manuallyDismissed && Number(w.descendantCount || 0) > 0
+              ? `<span class="wf-dismissed-sub">${esc(txt.dismissedSubCount(w.descendantCount))}</span>`
+              : '';
             return `
-              <div class="wf-wrapped-row" ${w.sessionId ? `data-feed-session="${esc(w.sessionId)}" data-feed-role="${esc(w.role || '')}" data-feed-kind="${esc(w.kind || 'ticket')}"` : ''} ${w.sessionUrl ? `data-session-url="${esc(w.sessionUrl)}"` : ''} ${(w.sessionId || w.sessionUrl) ? `title="${esc(txt.wrappedDblTip)}"` : ''}>
+              <div class="wf-wrapped-row ${w.manuallyDismissed ? 'is-manually-dismissed' : ''}" data-wrapped-id="${esc(w.id)}" ${w.sessionId ? `data-feed-session="${esc(w.sessionId)}" data-feed-role="${esc(w.role || '')}" data-feed-kind="${esc(w.kind || 'ticket')}"` : ''} ${w.sessionUrl ? `data-session-url="${esc(w.sessionUrl)}"` : ''} ${(w.sessionId || w.sessionUrl) ? `title="${esc(txt.wrappedDblTip)}"` : ''}>
                 <div class="wf-wrapped-main">
                   <span class="wf-kind-chip kind-${esc(w.kind || 'ticket')}">${esc(kTag)}</span>
+                  ${w.manuallyDismissed ? `<span class="wf-dismissed-chip">${esc(txt.tagManualDismissed)}</span>` : ''}
                   ${w.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
                   <span class="wf-wrapped-title" title="${esc(w.role)}">${esc(w.role)}</span>
+                  ${subHint}
                 </div>
                 <div class="wf-wrapped-right">
+                  ${w.manuallyDismissed ? `
+                    <button type="button" class="wf-restore-btn" data-flow-action="restore-node" data-restore-node-id="${esc(w.id)}" data-flow-stop="1">${esc(txt.btnRestore)}</button>
+                  ` : ''}
                   <span class="wf-meta-pill">${esc(txt.roundBadge(wRounds))}</span>
                   ${rel ? `<span class="wf-wrapped-time">${esc(rel)}</span>` : ''}
                   ${w.relatedDocPath ? `
@@ -2205,7 +2259,8 @@ export function createFlowViewController({
 
   function render() {
     if (!stageEl) return;
-    updateHeaderIndicators();
+    const projectedSnap = getProjectedSnapshot();
+    updateHeaderIndicators(projectedSnap);
     syncLockButtonUi();
     renderTaskPopover();
 
@@ -2236,12 +2291,12 @@ export function createFlowViewController({
       return;
     }
 
-    const orderedSnapshot = state.snapshot
-      ? { ...state.snapshot, workers: applySavedWorkerOrder(state.snapshot.workers, orderSessionKey()) }
+    const orderedSnapshot = projectedSnap
+      ? { ...projectedSnap, workers: applySavedWorkerOrder(projectedSnap.workers, orderSessionKey()) }
       : null;
     const tiers = buildWorkflowTiers(orderedSnapshot);
     currentTiers = tiers;
-    const wrappedWorkers = Array.isArray(state.snapshot?.wrappedWorkers) ? state.snapshot.wrappedWorkers : [];
+    const wrappedWorkers = Array.isArray(projectedSnap?.wrappedWorkers) ? projectedSnap.wrappedWorkers : [];
     const wrappedCount = wrappedWorkers.length;
     const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.feedOpen);
 
@@ -2285,7 +2340,7 @@ export function createFlowViewController({
               ` : ''}
             </div>
           </div>
-          ${renderWrappedDrawer()}
+          ${renderWrappedDrawer(projectedSnap)}
           ${renderAddDrawer()}
           ${renderFeedModal()}
         </div>
@@ -2509,7 +2564,7 @@ export function createFlowViewController({
     // Reconcile Overlays (drawers & feed modal) separately without touching canvas viewport!
     const overlayHost = shell.querySelector(':scope > .wf-overlays-host');
     if (overlayHost) {
-      const nextOverlayHtml = `${renderSelectedDrawer(tiers)}${renderWrappedDrawer()}${renderAddDrawer()}${renderFeedModal()}`;
+      const nextOverlayHtml = `${renderSelectedDrawer(tiers)}${renderWrappedDrawer(projectedSnap)}${renderAddDrawer()}${renderFeedModal()}`;
       if (nextOverlayHtml !== lastOverlayHtml) {
         const savedFocus = captureOverlayFocus(overlayHost);
         lastOverlayHtml = nextOverlayHtml;
@@ -3132,6 +3187,33 @@ export function createFlowViewController({
       }
       return;
     }
+    if (act === 'dismiss-node') {
+      const nid = el.getAttribute('data-dismiss-node-id') || '';
+      const node = nid ? findNodeMetaById(nid) : null;
+      if (node && node.kind !== 'lead') {
+        dismissStore.dismissNode(dismissRootKey(), node, Date.now());
+        if (state.selectedNodeId === nid) {
+          clearDetail();
+          state.selectedNodeId = null;
+          state.traceOpen = false;
+        }
+        render();
+        onToast(txt.dismissedToast);
+      }
+      return;
+    }
+    if (act === 'restore-node') {
+      const nid = el.getAttribute('data-restore-node-id') || '';
+      if (nid && dismissStore.restoreNode(dismissRootKey(), nid)) {
+        const afterSnap = getProjectedSnapshot();
+        if (state.wrappedDrawerOpen && (!afterSnap?.wrappedWorkers || afterSnap.wrappedWorkers.length === 0)) {
+          state.wrappedDrawerOpen = false;
+        }
+        render();
+        onToast(txt.restoredToast);
+      }
+      return;
+    }
     // Any explicit user interaction resets idle poll backoff to high-responsiveness mode
     resetPollBackoff({ immediate: false });
 
@@ -3595,8 +3677,8 @@ export function createFlowViewController({
 
   listen(stageEl, 'dblclick', (e) => {
     if (!state.orderLocked) return;
-    // Ignore double-clicks on direct document buttons, corner seal, subtree toggle, or action buttons so they never trigger modal
-    if (e.target.closest('.wf-approve-seal, .wf-subtree-toggle, .wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
+    // Ignore double-clicks on direct document buttons, corner seal, subtree toggle, dismiss button, or action buttons so they never trigger modal
+    if (e.target.closest('.wf-approve-seal, .wf-subtree-toggle, .wf-card-dismiss, .wf-restore-btn, .wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
     const targetEl = e.target.closest('[data-feed-session]');
     if (!targetEl) return;
     const feedSid = targetEl.getAttribute('data-feed-session') || '';

@@ -573,6 +573,133 @@ with sync_playwright() as pw:
     assert 'state-done' in (b.locator('[data-node-id="hr-l1"]').get_attribute('class') or '')
     assert b.locator('[data-node-id="hr-l1"] .wf-state-pill').inner_text() == '已交付'
     print('v3.11.0 Item 25 Hard Rule Browser PASS: finished coordinator never shows done while L3 active, recovers done once all finish')
+    # v3.11.0 Item 26 Browser Regression: Manual dismiss (hover + drawer), persistence across refresh & reopen, one-click restore, all-dismissed empty fallback & deep-child auto-wake
+    b.evaluate("""() => {
+      localStorage.removeItem('sidecar-studio-dismissed-v1:dm-l0');
+      const mk=(id,role,phase,depth,parentId,cardSummary,extra={})=>({
+        id,role,sessionId:id,sessionUrl:'cindy://session/'+id,kind:'ticket',stage:1,
+        depth,parentId,roundCount:1,phase,cardSummary,startedAt:Date.now()-20000,lastActivityAt:Date.now()-5000,
+        pendingInteractions:[],children:[],hasChildren:false,...extra
+      });
+      const l3 = mk('dm-l3','三级压测执行','running',3,'dm-l2','正在执行深层并发压测。');
+      const l2 = mk('dm-l2','二级联调统筹','running',2,'dm-l1a','统筹中 · 下属 1 推进中',{
+        ownPhase:'done',isCoordinating:true,hasChildren:true,children:[l3],
+        descendantCounts:{running:1,waiting:0,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:1,total:1}
+      });
+      const l1a = mk('dm-l1a','一级研发支线','running',1,'dm-l0','统筹中 · 下属 1 推进中',{
+        ownPhase:'done',isCoordinating:true,hasChildren:true,children:[l2],
+        descendantCounts:{running:1,waiting:0,queued:0,failed:0,needsFix:0,interrupted:0,stopped:0,done:0,active:1,total:2}
+      });
+      const l1b = mk('dm-l1b','一级文档归档','done',1,'dm-l0','文档已整理归档。');
+      window.dmSnap = {
+        sessionId:'dm-l0',revision:40,
+        lead:{id:'dm-l0',sessionId:'dm-l0',sessionUrl:'cindy://session/dm-l0',kind:'lead',depth:0,parentId:null,role:'主控',title:'手动收起回归总控',phase:'running',roundCount:2,maxDepth:3,hasChildren:true},
+        workers:[l1a,l1b],wrappedWorkers:[],
+        stats:{workerCount:2,wrappedCount:0,maxDepth:3,treeRunningNodes:1}
+      };
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.dmSnap);
+    }""")
+    assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l1b"]').is_visible()
+    # 1) Hover light button dismiss on dm-l1b (must stopPropagation & NOT open detail drawer)
+    b.locator('[data-node-id="dm-l1b"]').hover()
+    b.locator('[data-node-id="dm-l1b"] .wf-card-dismiss').click()
+    assert b.locator('[data-node-id="dm-l1b"]').count() == 0, 'Dismissed card must disappear from main canvas'
+    assert b.locator('.flow-drawer:not(.flow-wrapped-drawer)').count() == 0, 'Card dismiss button must not open detail drawer'
+    assert '已收起至已收尾' in (b.locator('#toast').inner_text() or '')
+    assert '已收尾 1' in b.locator('[data-flow-action="open-wrapped"]').inner_text()
+    b.locator('[data-flow-action="open-wrapped"]').click()
+    assert b.locator('[data-wrapped-id="dm-l1b"] .wf-dismissed-chip').inner_text() == '手动收起'
+    assert b.locator('[data-wrapped-id="dm-l1b"] .wf-restore-btn').inner_text() == '恢复显示'
+    assert 'dm-l1b' in (b.evaluate("localStorage.getItem('sidecar-studio-dismissed-v1:dm-l0')") or '')
+    b.locator('.flow-wrapped-drawer [data-flow-action="close-drawer"]').click()
+    # 2) Same-state snapshot refresh AND brand-new sidebar view instance (frame c sharing localStorage) must keep dm-l1b hidden
+    b.evaluate("""() => {
+      const same = structuredClone(window.dmSnap);
+      same.revision = 41;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(same);
+    }""")
+    assert b.locator('[data-node-id="dm-l1b"]').count() == 0, 'Same-state snapshot refresh must not bounce back dismissed card'
+    c.evaluate("""(snap) => {
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(snap);
+    }""", b.evaluate("window.dmSnap"))
+    assert c.locator('[data-node-id="dm-l1b"]').count() == 0, 'Reopened sidebar instance sharing localStorage must keep card dismissed'
+    assert '已收尾 1' in c.locator('[data-flow-action="open-wrapped"]').inner_text()
+    # 3) One-click restore from wrapped drawer brings dm-l1b right back to canvas and clears storage
+    b.locator('[data-flow-action="open-wrapped"]').click()
+    b.locator('[data-restore-node-id="dm-l1b"]').click()
+    assert b.locator('[data-node-id="dm-l1b"]').is_visible(), 'Restore button must bring card back onto main canvas immediately'
+    assert b.evaluate("localStorage.getItem('sidecar-studio-dismissed-v1:dm-l0')") is None
+    # 4) Dismiss multi-level subtree via detail drawer button -> hides dm-l1a, dm-l2, dm-l3 together & shows subtree count in wrapped drawer
+    b.locator('[data-node-id="dm-l1a"] .wf-card-head').click()
+    assert b.locator('.flow-drawer .wf-drawer-dismiss-btn').is_visible()
+    b.locator('.flow-drawer .wf-drawer-dismiss-btn').click()
+    assert b.locator('[data-node-id="dm-l1a"]').count() == 0
+    assert b.locator('[data-node-id="dm-l2"]').count() == 0
+    assert b.locator('[data-node-id="dm-l3"]').count() == 0
+    b.locator('[data-flow-action="open-wrapped"]').click()
+    assert '含 2 项子层' in b.locator('[data-wrapped-id="dm-l1a"]').inner_text()
+    b.locator('.flow-wrapped-drawer [data-flow-action="close-drawer"]').click()
+    # 5) Dismissing ALL remaining L1 cards keeps empty-canvas「查看已收尾 (2)」entry & allows restoring
+    b.locator('[data-node-id="dm-l1b"]').hover()
+    b.locator('[data-node-id="dm-l1b"] .wf-card-dismiss').click()
+    assert '查看已收尾 (2)' in b.locator('[data-flow-action="open-wrapped"]').inner_text()
+    b.locator('[data-flow-action="open-wrapped"]').click()
+    b.locator('[data-restore-node-id="dm-l1b"]').click()
+    assert b.locator('[data-node-id="dm-l1b"]').is_visible()
+    b.locator('.flow-wrapped-drawer [data-flow-action="close-drawer"]').click()
+    # 6) Deep L3 auto-wake on: (a) new waiting + unseen approval ref, (b) no false-wake when re-dismissed with same state, (c) new error, (d) new roundCount
+    b.evaluate("""() => {
+      const s = structuredClone(window.dmSnap);
+      s.revision = 42;
+      const l3 = s.workers[0].children[0].children[0];
+      l3.phase = 'waiting';
+      l3.pendingInteractions = [{companionId:'comp-dm',ref:'ref-perm1',kind:'permission',title:'批准执行'}];
+      l3.lastActivityAt = Date.now() + 2000;
+      window.dmSnapWait = s;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(s);
+    }""")
+    assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l2"]').is_visible() and b.locator('[data-node-id="dm-l3"]').is_visible()
+    assert b.locator('[data-node-id="dm-l3"] .wf-approve-seal').count() == 1
+    # Re-dismiss dm-l1a while L3 is already waiting, then re-inject identical snapshot -> MUST stay hidden (no false-wake!)
+    b.locator('[data-node-id="dm-l1a"]').hover()
+    b.locator('[data-node-id="dm-l1a"] .wf-card-dismiss').click()
+    assert b.locator('[data-node-id="dm-l1a"]').count() == 0
+    b.evaluate("""() => {
+      const same = structuredClone(window.dmSnapWait);
+      same.revision = 43;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(same);
+    }""")
+    assert b.locator('[data-node-id="dm-l1a"]').count() == 0, 'Re-injecting unchanged waiting state must NOT false-wake'
+    # Trigger (c): deep L3 enters error -> auto-wakes full ancestor chain!
+    b.evaluate("""() => {
+      const s = structuredClone(window.dmSnapWait);
+      s.revision = 44;
+      const l3 = s.workers[0].children[0].children[0];
+      l3.phase = 'error';
+      l3.outcome = 'failed';
+      l3.pendingInteractions = [];
+      l3.lastActivityAt = Date.now() + 4000;
+      window.dmSnapErr = s;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(s);
+    }""")
+    assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l3"]').is_visible()
+    # Trigger (d): re-dismiss dm-l1a, then deep L3 roundCount increases -> auto-wakes full ancestor chain!
+    b.locator('[data-node-id="dm-l1a"]').hover()
+    b.locator('[data-node-id="dm-l1a"] .wf-card-dismiss').click()
+    assert b.locator('[data-node-id="dm-l1a"]').count() == 0
+    b.evaluate("""() => {
+      const s = structuredClone(window.dmSnapErr);
+      s.revision = 45;
+      const l3 = s.workers[0].children[0].children[0];
+      l3.roundCount = 2;
+      l3.phase = 'running';
+      l3.outcome = null;
+      l3.lastActivityAt = Date.now() + 6000;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(s);
+    }""")
+    assert b.locator('[data-node-id="dm-l1a"]').is_visible() and b.locator('[data-node-id="dm-l2"]').is_visible() and b.locator('[data-node-id="dm-l3"]').is_visible()
+    assert b.locator('[data-node-id="dm-l3"] .wf-meta-pill').inner_text() == '第 2 轮'
+    print('v3.11.0 Item 26 Browser Regression PASS: hover/drawer dismiss, localStorage persistence across reopen, restore, empty fallback & deep L3 auto-wake (waiting/error/round)')
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()

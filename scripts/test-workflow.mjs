@@ -20,6 +20,13 @@ import {
   resolveColumnCount,
 } from '../src/flow/layout.js';
 import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
+import {
+  DISMISS_STORAGE_PREFIX,
+  captureSubtreeWatermark,
+  shouldAutoWakeDismissed,
+  applyDismissalsToSnapshot,
+  createDismissStore,
+} from '../src/flow/dismissStore.js';
 
 // 1. Humanizer: strict no-code-jargon translation & substantive outcome extraction
 {
@@ -2769,7 +2776,186 @@ import { createFlowEngine, buildSessionUrl } from '../src/flow/flowEngine.js';
   assert.equal(sDone.stats.doneWorkers, 1, 'L1 now cleanly counts as delivered');
 }
 
-console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (31/31)');
+// 32. Item 26: Pure view-layer manual card dismiss/hide, per-root-session persistence, anti-false-wake, manual restore & full auto-wake + ancestor chain unfold
+{
+  const backing = new Map();
+  const fakeStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => { backing.set(k, String(v)); },
+    removeItem: (k) => { backing.delete(k); },
+  };
+  const mkNode = (id, role, phase, depth, parentId, extra = {}) => ({
+    id,
+    sessionId: id,
+    sessionUrl: `cindy://session/${id}`,
+    kind: 'ticket',
+    role,
+    phase,
+    ownPhase: phase,
+    depth,
+    parentId,
+    roundCount: 1,
+    lastActivityAt: 1000,
+    cardSummary: `${role} 摘要`,
+    pendingInteractions: [],
+    children: [],
+    hasChildren: false,
+    descendantCounts: { running: 0, waiting: 0, queued: 0, failed: 0, needsFix: 0, interrupted: 0, stopped: 0, done: 0, active: 0, total: 0 },
+    ...extra,
+  });
+
+  const makeSnap = () => {
+    const l3 = mkNode('dm-l3', 'L3深度执行', 'running', 3, 'dm-l2');
+    const l2 = mkNode('dm-l2', 'L2模块统筹', 'running', 2, 'dm-l1a', {
+      ownPhase: 'done',
+      isCoordinating: true,
+      children: [l3],
+      hasChildren: true,
+      descendantCounts: { running: 1, waiting: 0, queued: 0, failed: 0, needsFix: 0, interrupted: 0, stopped: 0, done: 0, active: 1, total: 1 },
+    });
+    const l1a = mkNode('dm-l1a', 'L1分支甲', 'running', 1, 'dm-root', {
+      ownPhase: 'done',
+      isCoordinating: true,
+      children: [l2],
+      hasChildren: true,
+      descendantCounts: { running: 1, waiting: 0, queued: 0, failed: 0, needsFix: 0, interrupted: 0, stopped: 0, done: 0, active: 1, total: 2 },
+    });
+    const l1b = mkNode('dm-l1b', 'L1分支乙', 'done', 1, 'dm-root');
+    return {
+      sessionId: 'dm-root',
+      lead: mkNode('dm-root', '主控', 'running', 0, null, { kind: 'lead' }),
+      workers: [l1a, l1b],
+      wrappedWorkers: [],
+      stats: { workerCount: 2, wrappedCount: 0 },
+    };
+  };
+
+  const store1 = createDismissStore({ storage: fakeStorage });
+  const baseSnap = makeSnap();
+
+  // Lead node must NEVER be dismissible
+  assert.equal(store1.dismissNode('root-A', baseSnap.lead, 2000), null, 'Lead node must not be dismissible');
+
+  // Dismiss L1-A subtree -> persisted under per-root key with full subtree watermark
+  const rec = store1.dismissNode('root-A', baseSnap.workers[0], 2000);
+  assert.ok(rec && rec.dismissedAt === 2000);
+  assert.ok(rec.watermark.nodes['dm-l1a'] && rec.watermark.nodes['dm-l2'] && rec.watermark.nodes['dm-l3'], 'Watermark must cover node and all descendants');
+  assert.ok(backing.has(`${DISMISS_STORAGE_PREFIX}root-A`), 'Must persist under per-root storage key');
+
+  // Projection moves L1-A subtree to wrappedWorkers with manuallyDismissed=true; root-B is completely isolated
+  const projA = store1.applyToSnapshot('root-A', baseSnap);
+  assert.equal(projA.changed, false);
+  assert.deepEqual(projA.wokenIds, []);
+  assert.deepEqual(projA.snapshot.workers.map((w) => w.id), ['dm-l1b']);
+  assert.equal(projA.snapshot.wrappedWorkers.length, 1);
+  assert.equal(projA.snapshot.wrappedWorkers[0].id, 'dm-l1a');
+  assert.equal(projA.snapshot.wrappedWorkers[0].manuallyDismissed, true);
+  assert.equal(projA.snapshot.wrappedWorkers[0].descendantCount, 2);
+  assert.equal(projA.snapshot.stats.wrappedCount, 1);
+
+  const projB = store1.applyToSnapshot('root-B', baseSnap);
+  assert.equal(projB.snapshot.workers.length, 2, 'Root session isolation: root-B must not be affected by root-A dismissal');
+
+  // Anti-false-wake & persistence across brand-new store instance (simulates sidebar reopen)
+  const store2 = createDismissStore({ storage: fakeStorage });
+  const projReopen = store2.applyToSnapshot('root-A', makeSnap());
+  assert.equal(projReopen.changed, false, 'Identical refresh after reopen must NOT false-wake');
+  assert.deepEqual(projReopen.snapshot.workers.map((w) => w.id), ['dm-l1b']);
+
+  // Anti-false-wake even when dismissed node was ALREADY waiting/error at dismissal moment
+  const alreadyBadSnap = makeSnap();
+  alreadyBadSnap.workers[1].phase = 'waiting';
+  alreadyBadSnap.workers[1].pendingInteractions = [{ companionId: 'c1', ref: 'old-ref' }];
+  store2.dismissNode('root-A', alreadyBadSnap.workers[1], 2500);
+  const projAllDismissed = store2.applyToSnapshot('root-A', alreadyBadSnap);
+  assert.equal(projAllDismissed.wokenIds.length, 0, 'Pre-existing waiting/pendingRef present at dismiss time must NOT false-wake');
+  assert.equal(projAllDismissed.snapshot.workers.length, 0, 'All L1 dismissed leaves visible workers empty');
+  assert.equal(projAllDismissed.snapshot.wrappedWorkers.length, 2, 'Both manually dismissed L1 entries stay accessible in wrappedWorkers');
+  assert.equal(projAllDismissed.snapshot.stats.wrappedCount, 2);
+
+  // Manual restore clears persistence and restores node immediately
+  assert.equal(store2.restoreNode('root-A', 'dm-l1b'), true);
+  const projRestoredB = store2.applyToSnapshot('root-A', alreadyBadSnap);
+  assert.deepEqual(projRestoredB.snapshot.workers.map((w) => w.id), ['dm-l1b']);
+  assert.equal(projRestoredB.snapshot.wrappedWorkers.length, 1);
+
+  // Auto-Wake 1: Deep L3 new roundCount increase wakes L1-A
+  {
+    const s = makeSnap();
+    s.workers[0].children[0].children[0].roundCount = 2;
+    const r = applyDismissalsToSnapshot(s, store2.readMap('root-A'));
+    assert.equal(r.changed, true);
+    assert.ok(r.wokenIds.includes('dm-l1a'), 'Deep L3 roundCount increase must auto-wake dismissed L1-A');
+    assert.equal(r.snapshot.workers.length, 2);
+  }
+
+  // Auto-Wake 2: Deep new child spawned under L2 wakes L1-A
+  {
+    const s = makeSnap();
+    s.workers[0].children[0].children.push(mkNode('dm-l3-new', 'L3新增并发', 'running', 3, 'dm-l2'));
+    const r = applyDismissalsToSnapshot(s, store2.readMap('root-A'));
+    assert.equal(r.changed, true);
+    assert.ok(r.wokenIds.includes('dm-l1a'), 'New child spawned in dismissed subtree must auto-wake');
+  }
+
+  // Auto-Wake 3: Deep L3 new waiting + unseen approval ref wakes BOTH dismissed L2 & L1-A AND unfolds collapsed ancestors!
+  {
+    const s = makeSnap();
+    const collapsed = new Map([['dm-l1a', true], ['dm-l2', true]]);
+    const nestedDismissed = {
+      'dm-l1a': { id: 'dm-l1a', dismissedAt: 2000, watermark: captureSubtreeWatermark(baseSnap.workers[0]) },
+      'dm-l2': { id: 'dm-l2', dismissedAt: 2000, watermark: captureSubtreeWatermark(baseSnap.workers[0].children[0]) },
+    };
+    const l3 = s.workers[0].children[0].children[0];
+    l3.phase = 'waiting';
+    l3.pendingInteractions = [{ companionId: 'comp-3', ref: 'ref-new-1', kind: 'permission' }];
+    l3.lastActivityAt = 3000;
+    const r = applyDismissalsToSnapshot(s, nestedDismissed, { manualCollapsedMap: collapsed });
+    assert.equal(r.changed, true);
+    assert.ok(r.wokenIds.includes('dm-l1a') && r.wokenIds.includes('dm-l2'), 'Auto-wake must clear dismissal across entire ancestor chain');
+    assert.equal(r.nextDismissedMap['dm-l1a'], undefined);
+    assert.equal(r.nextDismissedMap['dm-l2'], undefined);
+    assert.equal(collapsed.get('dm-l1a'), false, 'Auto-wake must unfold collapsed L1 ancestor');
+    assert.equal(collapsed.get('dm-l2'), false, 'Auto-wake must unfold collapsed L2 ancestor');
+  }
+
+  // Auto-Wake 4: Deep L3 new error/failed wakes L1-A
+  {
+    const s = makeSnap();
+    const l3 = s.workers[0].children[0].children[0];
+    l3.phase = 'error';
+    l3.outcome = 'failed';
+    const wakeCheck = shouldAutoWakeDismissed(store2.readMap('root-A')['dm-l1a'], s.workers[0]);
+    assert.equal(wakeCheck.wake, true);
+    assert.equal(wakeCheck.reason, 'new_error');
+  }
+
+  // Auto-Wake 5: Deep L2 new needs_fix wakes L1-A
+  {
+    const s = makeSnap();
+    const l2 = s.workers[0].children[0];
+    l2.phase = 'needs_fix';
+    l2.reviewStatus = 'needs_fix';
+    const wakeCheck = shouldAutoWakeDismissed(store2.readMap('root-A')['dm-l1a'], s.workers[0]);
+    assert.equal(wakeCheck.wake, true);
+    assert.equal(wakeCheck.reason, 'new_needs_fix');
+  }
+
+  // Auto-Wake 6: Dismissed completed node restarted into running/queued wakes immediately & persists removal
+  {
+    const sDone = makeSnap();
+    store2.dismissNode('root-A', sDone.workers[1], 3000); // dm-l1b is 'done'
+    const sRestarted = makeSnap();
+    sRestarted.workers[1].phase = 'running';
+    sRestarted.workers[1].lastActivityAt = 4000;
+    const res = store2.applyToSnapshot('root-A', sRestarted);
+    assert.equal(res.changed, true);
+    assert.ok(res.wokenIds.includes('dm-l1b'), 'Completed node restarted to running must auto-wake');
+    assert.equal(store2.readMap('root-A')['dm-l1b'], undefined, 'Auto-wake must persist cleared dismissal to storage');
+  }
+}
+
+console.log('ALL V3.11.0 WORKFLOW TESTS PASSED (32/32)');
 
 await import('../tests/companion-follow.mjs');
 
