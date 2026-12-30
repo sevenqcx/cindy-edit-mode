@@ -912,7 +912,7 @@ export function createFlowViewController({
           const childCnt = Number(s.activeChildCount || 0);
           const badge = childCnt > 0
             ? `<span class="flow-pop-badge">${esc(txt.collabCountTag(childCnt))}</span>`
-            : s.pendingCount || s.phase==='waiting'
+            : (s.pendingCount && !(s.isPartner && ['running','queued'].includes(s.phase))) || s.phase==='waiting'
               ? `<span class="flow-pop-badge pending">${esc(overview.t('待处理','Pending'))}</span>`
               : ['running','queued'].includes(s.phase) || s.section==='working'
                 ? `<span class="flow-pop-badge">${esc(overview.t('进行中','Working'))}</span>` : '';

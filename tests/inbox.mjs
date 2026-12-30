@@ -52,11 +52,11 @@ function setup() {
   const f=setup();
   const v=await f.run('read');
   assert(v.nodes.some(n=>n.sessionId==='main' && n.phase==='done' && n.inbox));
-  assert(v.links.some(([a,b])=>a==='global-zh' && b==='global-owned'));
+  assert(!v.nodes.some(n=>['zh','owned'].includes(n.sessionId)));
   assert(!v.nodes.some(n=>['ignore','mute','closed'].includes(n.sessionId)));
   const menu=await f.menu();
-  assert.equal(menu[0].title,'知微 📖');
-  for(const id of ['zh','main']){
+  assert(!menu.some(n=>n.id==='zh'));
+  for(const id of ['main']){
     const row=menu.find(r=>r.id===id);
     assert.equal(row.activeChildCount,0);
     assert.equal(row.pendingCount,1);
@@ -65,7 +65,10 @@ function setup() {
   assert(!menu.some(r=>r.id==='owned'));
   for (const phase of ['running','waiting_interaction','queued']){
     f.get('owned').phase=phase;
-    assert.equal((await f.menu())[0].activeChildCount,1);
+    const first=(await f.menu())[0];
+    assert.equal(first.title,'知微 📖');
+    assert.equal(first.activeChildCount,1);
+    assert((await f.run('read')).links.some(([a,b])=>a==='global-zh' && b==='global-owned'));
   }
   f.get('owned').section='snoozed';
   f.get('main').section='handled';
@@ -75,12 +78,14 @@ function setup() {
   f.get('owned').phase='completed';
   f.get('owned').companion={id:'bot',role:'clone'};
   delete f.get('owned').ownerBotId;
+  f.get('zh').phase='running';
   assert.equal((await f.menu())[0].pendingCount,1);
   assert.equal((await f.dismiss('owned')).mode,'archived');
 }
 for (const id of ['main','owned']) {
   const f=setup();
   f.handled=id==='owned';
+  if (f.handled) f.get('zh').phase='error';
   const view=await f.run('read');
   const node=view.nodes.find(n=>n.sessionId===id);
   const record=createDismissStore({storage:null}).dismissNode('x',node,123,null,true);
@@ -119,6 +124,7 @@ for(const conflict of [{activity:{reviewStatus:'rejected'}},{state:{pendingQuest
 }
 for(const risk of ['current','live','queue','canonical','approval','snooze','owner','approvalUnknown']) {
   const f=setup();
+  f.get('zh').phase='running';
   if(risk==='current')f.get('main').isCurrent=true;
   if(risk==='live')f.get('closed').phase='running';
   if(risk==='queue')f.queue={main:{queued_count:1}};
@@ -151,3 +157,55 @@ for (const unread of [false,true]) {
   assert.equal((await f.menu()).find(r=>r.id==='main').pendingCount,1);
 }
 console.log('Inbox, partner grouping, switcher, receipts, cleanup and 72 safety cases PASS');
+
+// A stale child never becomes an inbox root. Its parent may have been
+// removed from the task index, archived, snoozed or hidden on this canvas.
+for(const phase of ['completed','idle','done','running','queued','waiting','error','needs_fix']) {
+  for (const lineage of ['first','parent','worker']) {
+    const f=setup();
+    f.get('main').status='archived';
+    const id='old';
+    f.rows.push(f.task(id,{phase,userSendAt:null,...(lineage==='worker'?{orcaRole:'worker'}:{}),
+      ...(lineage==='first'?{}:{parentSessionId:'main'})}));
+    if(lineage==='first') f.first={old:'main'};
+    const show=!['completed','idle','done'].includes(phase);
+    const v=await f.run('read');
+    assert.equal(v.nodes.some(n=>n.sessionId===id),show,phase+lineage);
+    assert.equal((await f.menu()).some(n=>n.id===id),show,phase+lineage);
+    assert.deepEqual(f.writes,[]);
+  }
+}
+{
+  const f=setup();
+  f.rows.push(f.task('old',{userSendAt:null}),f.task('grand',{userSendAt:null,parentSessionId:'old'}));
+  f.first={old:'main'};
+  const before=await f.run('read');
+  assert(before.links.some(([a,b])=>a==='global-main' && b==='global-old'));
+  assert(before.links.some(([a,b])=>a==='global-old' && b==='global-grand'));
+  const {globalCanvas}=await import('../src/flow/globalCanvas.js');
+  const hidden=globalCanvas(before,before.nodes.filter(n=>n.sessionId!=='main'),new Set());
+  assert(!hidden.roots.some(n=>['old','grand'].includes(n.sessionId)));
+  f.get('main').status='archived';
+  f.get('grand').phase='waiting';
+  const next=await f.run('read');
+  assert(!next.nodes.some(n=>n.sessionId==='old'));
+  assert(next.nodes.some(n=>n.sessionId==='grand'));
+}
+for(const phase of ['idle','completed','running','queued','waiting','error','needs_fix']) {
+  const f=setup(),shouldShow=!['idle','completed'].includes(phase);
+  Object.assign(f.get('zh'),{phase,section:'inbox',unread:true,attention:true});
+  f.rows.push(f.task('clock',{source:'scheduler',ownerBotId:'bot',phase:'running'}),
+    f.task('clock2',{title:'[Schedule] 自动巡检',parentSessionId:'zh',phase:'error'}),
+    f.task('scheduledChild',{parentSessionId:'clock',phase:'running'}),
+    f.task('scheduledTicket',{phase:'running',userSendAt:null}));
+  f.first={scheduledTicket:'clock2'};
+  const v=await f.run('read'),menu=await f.menu();
+  for (const ids of [v.nodes.map(n=>n.sessionId),menu.map(n=>n.id)]) {
+    assert.equal(ids.includes('zh'),shouldShow,phase);
+    assert(ids.includes('main'));
+    assert(!ids.some(id=>/^(clock|scheduled)/.test(id)));
+  }
+  assert.equal(menu[0].id==='zh',shouldShow);
+  assert.deepEqual(f.writes,[]);
+}
+console.log('Partner activity gate, scheduled tasks, archived parents and orphan fallback PASS');

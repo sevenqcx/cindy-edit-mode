@@ -26,8 +26,9 @@ export function globalCanvas(view, workers, expanded, saved = []) {
     (a.id<b.id?-1:a.id>b.id?1:0);
   for (const n of byId.values()) n.children.sort(byCreation);
   const custom = new Map(saved.map((id,i)=>[id,i]));
-  const roots = [...byId.values()].filter(n=>!incoming.has(n.id))
-    .sort((a,b)=> (custom.get(a.id) ?? Infinity)-(custom.get(b.id) ?? Infinity) || byCreation(a,b));
+  const roots = [...byId.values()].filter(n=>!incoming.has(n.id) && n.canStandAlone!==false)
+    .sort((a,b)=> (custom.get(a.id) ?? Infinity)-(custom.get(b.id) ?? Infinity) ||
+      Number(b.kind==='partner')-Number(a.kind==='partner') || byCreation(a,b));
   const visible = new Set(roots);
   for (const n of visible) {
     const descendants = new Set(n.children);

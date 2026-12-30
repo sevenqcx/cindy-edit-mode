@@ -1,4 +1,4 @@
-import { excluded, listed, ownerId, groupOwners } from './inbox.js';
+import { excluded, listed, ownerId, groupOwners, scheduled, actionable, projectBranches } from './inbox.js';
 import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
 import { safeOrphanIdentity, safeOrphanRuntime, completionReceipt, isFinishedNode } from './completion.js';
@@ -74,7 +74,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ humanOpening, rememberMenu, ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -104,6 +104,7 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
     await refresh(strict);
     const tasks = await list('list_tasks','tasks',{view:'all',limit:100});
     const suppressed=new Set(tasks.filter(excluded).map(t=>t.id));
+    const schedules=new Set(tasks.filter(scheduled).map(t=>t.id));
     const index = new Map(tasks.filter(t => local(t.id) && available(t) && ['task','companion'].includes(t.kind)).map(t => [t.id,t]));
     // list_tasks provides live state. Session metadata supplies queued-only tasks and Orca lineage.
     let partial = false;
@@ -111,6 +112,7 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
     const missing = new Set(index.keys());
     for (const s of await list('list_sessions','sessions',sessionQuery)) {
       if (!local(s.id)) continue;
+      if (scheduled(s)) schedules.add(s.id);
       missing.delete(s.id);
       if (!available(s)) { index.delete(s.id); continue; }
       if (strict || index.has(s.id) || s.queuedCount || workerSession(s) || s.companion || partnerName(s)) {
@@ -122,7 +124,9 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
     }
     if (strict && missing.size) throw Error('Incomplete sessions');
     partial = missing.size>0;
-    if (display) for (const id of suppressed) index.delete(id);
+    if (display) {
+      for (const id of [...suppressed,...schedules]) index.delete(id);
+    }
     // Recover lead identity even after a later human follow-up replaced the
     // latest sender. list_tasks omits Workers, including unparented ones.
     const unlinked=[...index.values()].filter(t=>workerSession(t) && !t.parentSessionId);
@@ -130,6 +134,23 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
       const parent=await firstDispatch(t.id,strict);
       if (local(parent) && parent!==t.id) t.inferredLead=parent;
     });
+    if (display && schedules.size) {
+      await limited([...index.values()].filter(t=>!t.parentSessionId && !workerSession(t) &&
+        !partnerName(t) && (listed(t) || live(phase(t.phase)) || t.queuedCount)),async t=>{
+        t.displayParent=await firstDispatch(t.id);
+      });
+      // A schedule may have launched an Orca subtree. Do not promote the
+      // descendants when the scheduled root itself is excluded.
+      const children=new Map();
+      for (const t of index.values()) {
+        const parent=t.parentSessionId || t.inferredLead || t.displayParent;
+        if (!parent) continue;
+        if (!children.has(parent)) children.set(parent,[]);
+        children.get(parent).push(t.id);
+      }
+      for (const id of schedules) for (const child of children.get(id)||[]) schedules.add(child);
+      for (const id of schedules) index.delete(id);
+    }
     const nodes = new Map(), edges = [], merges = [];
     // Companion refs are scoped to the companion, not necessarily the canonical chat.
     const owners = new Map(), shared = new Map();
@@ -147,8 +168,8 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
         shared.get(x.companionId).set(x.ref,x);
         return false;
       });
-      const p = interactions.length || t.waiting || t.phase==='waiting_interaction' ? 'waiting' : t.errored ? 'error' : phase(t.phase);
-      const state = !live(p) && t.queuedCount ? 'queued' : t.phase==='blocked' && !live(p) ? 'error' : p;
+      const p = interactions.length || t.waiting || t.pendingQuestion || t.pending_question || t.pendingApproval || t.pending_approval || t.pendingInteractions?.length || t.pending_interactions?.length || t.pendingApprovals?.length || t.pending_approvals?.length || t.phase==='waiting_interaction' ? 'waiting' : t.errored ? 'error' : phase(t.phase);
+      const state = !actionable(p) && (t.queuedCount || t.queued_count) ? 'queued' : t.phase==='blocked' && !live(p) ? 'error' : p;
       const partner=partnerName(t);
       const worker=workerSession(t);
       nodes.set(t.id,{id:key(t.id),sessionId:t.id,createdAt:stampMs(t.createdAt),role:partner || t.fullTitle || t.title || t.id,sessionUrl:'cindy://session/'+t.id,
@@ -199,6 +220,8 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
       } catch { partial = true; return null; }
     });
     if (strict && partial) throw Error('Incomplete');
+    // Capture actual runtime before any coordinating ancestors are promoted.
+    const work=new Set([...nodes].filter(([,n])=>actionable(n.phase)).map(([id])=>id));
     for (const item of details.filter(Boolean)) {
       const {target,rows,anchor} = item;
       const sources = new Set(rows.map(x=>x.source).filter(Boolean));
@@ -251,7 +274,9 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
         const ancestry = await limited(frontier, async id=>{
           const t=index.get(id);
           if (nodes.get(id).kind==='partner') return null;
-          const parent=t.parentSessionId || t.inferredLead || (!workerSession(t) && await firstDispatch(id));
+          const parent=t.parentSessionId || t.inferredLead || (t.displayParent ?? (!workerSession(t) && await firstDispatch(id)));
+          if (!parent && !workerSession(t) && !t.userSendAt && !t.user_send_at && listed(t))
+            t.humanOpening=await humanOpening(id);
           return local(parent) && parent!==id ? {id,parent,explicit:!!t.parentSessionId} : null;
         });
         frontier=[];
@@ -271,7 +296,11 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
         }
       }
     }
-    if (display) groupOwners(index,nodes,active,edges,shared);
+    if (display) {
+      groupOwners(index,nodes,active,edges,shared);
+      for (const n of nodes.values()) if (n.pendingInteractions.length) work.add(n.sessionId);
+      projectBranches(index,nodes,active,edges,work);
+    }
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {
       const items=[...refs.values()];
@@ -281,7 +310,10 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
     }
     const children = new Set(edges.map(([,child])=>child));
     for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind==='ticket') n.kind='session';
-    return {index,active,view:{nodes:visible,merges,partial,...overviewLayout(visible,edges)}};
+    const view={nodes:visible,merges,partial,...overviewLayout(visible,edges)};
+    if (display) rememberMenu(view,new Set([...schedules,...suppressed,...[...nodes].filter(([id,n])=>
+      n.kind==='partner' || n.kind==='worker' || n.ticketOrigin || ownerId(index.get(id))).map(([id])=>id)]));
+    return {index,active,view};
   }
 
   // The latest input can be a human follow-up, and the host origin filter
@@ -319,7 +351,7 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
     const protect=t=>inbox ? inboxProtected(t) : protectedRoot(t);
     if (single) {
       const item=index.get(target);
-      if (!item || excluded(item) || partnerName(item) || protect(item) || item.source!=='desktop') throw Error();
+      if (!item || scheduled(item) || excluded(item) || partnerName(item) || protect(item) || item.source!=='desktop') throw Error();
       if (inbox && (item.section!=='inbox' || item.kind!=='task' || ownerId(item)!==selected.ownerId ||
           item.attention && !item.unread)) throw Error();
       if (item.parentSessionId || (selected?.kind==='ticket' && !selected.ownedTask)) {
@@ -453,12 +485,12 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
       const found=rows.filter(x=>x.id===target);
       if (!found.length) return node.kind==='worker' && workerSession(t) && !task;
       const row=found[0];
-      return found.length===1 && !excluded(row) && available(row) && !excluded(t) &&
+      return found.length===1 && !scheduled(row) && !excluded(row) && available(row) && !excluded(t) &&
         row.section===node.section && ownerId(row)===node.ownerId && !orphanProtected(row) &&
         !partnerName(row) && safeOrphanIdentity({...t,...row}) &&
         Math.max(stampMs(t.lastActivityAt),stampMs(row.lastActivityAt))===node.lastActivityAt;
     };
-    if (matches.length!==1 || !validListing(tasks) || excluded(t) || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length ||
+    if (matches.length!==1 || scheduled(t) || !validListing(tasks) || excluded(t) || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length ||
         (task && (!safeOrphanIdentity({...t,...task}) || orphanProtected(task) || pending(task).length || partnerName(task))) ||
         Math.max(stampMs(t.lastActivityAt),stampMs(task?.lastActivityAt))!==node.lastActivityAt ||
         children.some(available) || tasks.filter(x=>x.id===target).length>1) return blocked;
@@ -537,7 +569,7 @@ export function createOverview({ ownerBlocked, reconcile, inboxProtected, orphan
         // unrelated historical sessions, or infer success from inactivity.
         const prior=cached?.view.nodes.find(n=>n.id===id);
         const finished=index.get(prior?.sessionId);
-        if (prior && prior.section===undefined && prior.kind!=='partner' && finished && !excluded(finished) && phase(finished.phase)==='done' && !finished.errored &&
+        if (prior && prior.kind!=='worker' && !prior.ownerId && (!prior.ticketOrigin || view.nodes.some(n=>n.sessionId===finished?.parentSessionId)) && prior.section===undefined && prior.kind!=='partner' && finished && !excluded(finished) && phase(finished.phase)==='done' && !finished.errored &&
             !view.nodes.some(n=>n.id===id)) {
           view.nodes.push({...prior,phase:'done',isCoordinating:false,pendingInteractions:[],
             lastActivityAt:stampMs(finished.lastActivityAt)});

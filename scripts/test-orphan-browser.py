@@ -131,9 +131,17 @@ with sync_playwright() as pw:
         createdAt:50,lastActivityAt:1000,userSendAt:100,status:'active',source:'desktop',queuedCount:0,...extra});
       meta.push(row('rh',{title:'定制原生体验：rhTV-ai',unread:true,attention:true}),
         row('zh',{createdAt:10,title:'知微 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
-        row('deliver',{title:'独立待办',ownerBotId:'bot'}),row('done',{parentSessionId:'rh',section:null}),
+        row('deliver',{title:'独立待办',ownerBotId:'bot',phase:'running'}),row('done',{parentSessionId:'rh',section:null}),
         row('quiet',{kind:'companion',section:null,phase:'idle',companion:{id:'quiet',role:'canonical'}}),
-        row('temp',{phase:'running',section:'working'}));
+        row('temp',{phase:'running',section:'working'}),
+        row('clock',{phase:'running',source:'scheduler',ownerBotId:'quiet'}),
+        row('daily',{title:'[Schedule] 每天巡检',phase:'error',ownerBotId:'quiet'}),
+        row('oldtopic',{ownerBotId:'quiet',attention:true,unread:true}),
+        row('archivedroot',{status:'archived'}),
+        row('oldticket',{title:'只读深度体检',userSendAt:null,parentSessionId:'archivedroot'}),
+        row('firstonly',{title:'阶段0',userSendAt:null}),
+        row('stilllive',{userSendAt:null,phase:'running',parentSessionId:'archivedroot'}),
+        row('askagain',{userSendAt:null,phase:'waiting',parentSessionId:'archivedroot'}));
       window.find=id=>meta.find(x=>x.id===id);
       cindy.companions.list=async()=>({companions:[{id:'bot',name:'知微 📖',interactions:[]}]});
       window.reads=0;
@@ -149,6 +157,7 @@ with sync_playwright() as pw:
           return reply({tasks:meta.filter(x=>x.status!=='archived'&&(!args.origin_session_id||x.parentSessionId===args.origin_session_id))});
         }
         if(name==='list_sessions')return reply({sessions:meta.map(({section,ownerBotId,phase,...x})=>x)});
+        if(name==='get_chat_history' && id==='firstonly')return reply({messages:[{role:'user',id:'first',agentMeta:{origin:{kind:'session',senderSessionId:'deleted'}}}]});
         if(name==='get_chat_history')return reply({messages:id==='nested'?
           [args.order==='asc'?{id:'start',role:'user',agentMeta:{origin:{kind:'session',senderSessionId:'ancestor'}}}:
             {id:'tail',role:'user',content:'follow up'}]:[]});
@@ -181,7 +190,10 @@ with sync_playwright() as pw:
         card(p,'rh').wait_for()
         assert '待处理' in card(p,'rh').inner_text()
         assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-zh'
-        assert not card(p,'quiet').count()
+        for sid in ['quiet','clock','daily','oldtopic','oldticket','firstonly','archivedroot']:
+            assert not card(p,sid).count(),sid
+        for sid in ['stilllive','askagain']:
+            assert card(p,sid).get_attribute('data-depth')=='1'
         assert card(p,'deliver').count()==int(p is main)
         watch(p)
     host.evaluate("()=>{window.slow=true;find('rh').section='snoozed';for(let i=0;i<10;i++)invalidate()}")
@@ -223,15 +235,27 @@ with sync_playwright() as pw:
     menu()
     assert side.locator('.flow-pop-item').first.get_attribute('data-session-id')=='zh'
     assert item('zh').locator('.partner').count()==1
-    for sid in ['rh','zh']:
-        assert '待处理' in item(sid).inner_text() and '协同中' not in item(sid).inner_text()
-    assert not item('quiet').count()
+    assert '待处理' in item('rh').inner_text() and '协同中' not in item('rh').inner_text()
+    for sid in ['quiet','clock','daily','oldtopic','oldticket','firstonly','archivedroot']:
+        assert not item(sid).count(),sid
+    for sid in ['stilllive','askagain']:
+        assert item(sid).count()==1,sid
     host.evaluate("find('deliver').phase='running'")
     item('zh').get_by_text('协同中 · 1').wait_for(timeout=13000)
     host.evaluate("find('deliver').phase='completed'")
+    item('zh').wait_for(state='detached',timeout=13000)
+    refresh(main)
+    assert not card(main,'zh').count() and not card(main,'deliver').count()
+    host.evaluate("find('zh').phase='error'")
     item('zh').get_by_text('待处理').wait_for(timeout=13000)
     side.locator('#flow-task-btn').click()
     side.locator('#wf-scope button').last.click()
+    for phase in ['waiting','error']:
+        host.evaluate("phase=>find('zh').phase=phase",phase)
+        for p in [side,main]:
+            refresh(p)
+            assert p.locator('.wf-card').first.get_attribute('data-node-id')=='global-zh'
+            assert card(p,'deliver').count()==int(p is main)
     host.evaluate("()=>meta.push({...find('rh'),id:'ancestor',title:'首派来源'},{...find('temp'),id:'nested',title:'追问后子单'})")
     refresh(main)
     card(main,'nested').wait_for()
@@ -245,6 +269,8 @@ with sync_playwright() as pw:
     assert not main.locator('[data-flow-action=open-wrapped]').count()
     hide(main,'deliver')
     assert host.evaluate('writes')==['rh','deliver']
+    host.evaluate("find('zh').phase='idle'")
+    refresh(main)
     card(main,'zh').wait_for(state='detached')
     assert not main.locator('[data-flow-action=open-wrapped]').count()
     hide(main,'temp')

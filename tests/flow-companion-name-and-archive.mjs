@@ -216,7 +216,7 @@ import { createFlowEngine } from '../src/flow/flowEngine.js';
   const legacySnap = await legacyEngine.handleFlowSnapshot({ sessionId: rootSid, forceRefresh: true, locale: 'zh-CN' });
   assert.equal(legacySnap.payload.lead.title, '总控伙伴 🌾', 'Metadata companionName must override stale title when companions API is unavailable');
   const legacySessions = await legacyEngine.handleFlowSessions({ limit: 40, sessionId: rootSid });
-  assert.equal(legacySessions.payload.sessions.find((s) => s.id === rootSid)?.title, '总控伙伴 🌾');
+  assert(!legacySessions.payload.sessions.some(s=>s.id===rootSid),'Even a selected idle companion must retire');
 }
 
 // 2. Bug 2: Archived ticket with 2nd-round follow-up dispatch (lastDispatchAt > lastReportAt) MUST NOT show running & MUST wrap up

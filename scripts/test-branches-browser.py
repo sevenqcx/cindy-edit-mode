@@ -62,7 +62,7 @@ with sync_playwright() as pw:
             p.locator('#flow-refresh-btn').click()
             p.locator('#flow-refresh-btn.is-spinning').wait_for(state='detached')
         card('root').wait_for()
-        assert ids(1)==['root','partner','newer'],ids(1)
+        assert ids(1)==['partner','root','newer'],ids(1)
         assert card('root').locator('.wf-kind-chip').inner_text()=='总控'
         name=card('root').locator('.wf-role-name')
         assert name.inner_text()==host.evaluate("meta.find(t=>t.id==='root').title")
@@ -108,7 +108,7 @@ with sync_playwright() as pw:
         for id in ['workA','edit','nestedW']:assert card(id).locator('.wf-kind-chip').inner_text()=='协同'
         host.evaluate("()=>{meta.reverse();meta.forEach((t,i)=>t.lastActivityAt=i*1234);meta.find(t=>t.id==='workA').phase='error';addRoot()}")
         refresh()
-        assert ids(1)==['root','partner','newer','fresh']
+        assert ids(1)==['partner','root','newer','fresh']
         assert ids(2)==['ticketA','workA','ticketB','workB']
         assert '1 路报错' in toggle('root').inner_text()
         host.evaluate("()=>{Object.assign(meta.find(t=>t.id==='root'),{action:'',preview:'上轮已交付',live:'正在复核新一轮数据'});meta.find(t=>t.id==='ticketB').phase='completed'}")
@@ -135,11 +135,11 @@ with sync_playwright() as pw:
         p.locator('#flow-lock-btn').click()
         card('newer').locator('.wf-role-name').drag_to(name)
         p.locator('#flow-lock-btn').click()
-        assert ids(1)==['newer','root','partner','fresh']
+        assert ids(1)==['partner','newer','root','fresh']
         host.wait_for_function("async()=> (await bridge('flow_overview',{action:'canvas'})).structuredContent.order[0]==='global-newer'")
         p.reload()
         card('root').wait_for()
-        assert ids(1)==['newer','root','partner','fresh']
+        assert ids(1)==['partner','newer','root','fresh']
         assert len(ids(5))==2
         fitted()
         for size in [15,18,36]:

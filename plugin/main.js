@@ -30,20 +30,20 @@
         channel.postMessage({ type: "reply", id, error: String(e?.message || "Unavailable") });
       }
     };
-    let scheduled = false;
+    let scheduled2 = false;
     return function notify(type = "invalidate") {
       if (type === "locale") return channel.postMessage({ type });
-      if (scheduled) return;
-      scheduled = true;
+      if (scheduled2) return;
+      scheduled2 = true;
       setTimeout(() => {
-        scheduled = false;
+        scheduled2 = false;
         channel.postMessage({ type });
       }, 800);
     };
   }
 
   // src/flow/inbox.js
-  var ownerId = (t) => t?.companion?.id || t?.ownerBotId || "";
+  var ownerId = (t) => t?.companion?.id || t?.companionId || t?.ownerBotId || t?.owner_bot_id || (typeof t?.companion === "string" ? t.companion : "");
   var excluded = (t) => ["archived", "handled", "snoozed"].includes(t?.section) || t?.archived || t?.handled || t?.snoozed || !!t?.snoozedUntil;
   var listed = (t) => !excluded(t) && (["inbox", "working", "needs_attention"].includes(t.section) || t.attention === true || t.unread === true);
   function groupOwners(index, nodes, active, edges, shared) {
@@ -90,7 +90,7 @@
     }
     const roots = [];
     for (const n of byId.values()) {
-      if (nested.has(n.id) || !n.sessionId || n.kind === "worker") continue;
+      if (nested.has(n.id) || !n.sessionId) continue;
       const ids = /* @__PURE__ */ new Set([n.id]);
       let activeChildCount = 0, pendingCount = 0, selected = false;
       for (const id of ids) {
@@ -119,6 +119,35 @@
       });
     }
     return roots;
+  }
+  var scheduled = (t) => t?.source === "scheduler" || t?.taskKind === "scheduler" || [t?.title, t?.fullTitle, t?.rawTitle].some((title) => /^\s*\[Schedule\]/i.test(title || ""));
+  var actionable = (phase) => ["running", "queued", "waiting", "error", "needs_fix"].includes(phase);
+  function projectBranches(index, nodes, active, edges, work) {
+    const byKey = new Map([...nodes.values()].map((n) => [n.id, n]));
+    const up = /* @__PURE__ */ new Map(), down = /* @__PURE__ */ new Map();
+    for (const [a, b] of edges) {
+      const parent = byKey.get(a)?.sessionId, child = byKey.get(b)?.sessionId;
+      if (!parent || !child) continue;
+      if (!up.has(child)) up.set(child, /* @__PURE__ */ new Set());
+      if (!down.has(parent)) down.set(parent, /* @__PURE__ */ new Set());
+      up.get(child).add(parent);
+      down.get(parent).add(child);
+    }
+    const relevant = new Set(work);
+    for (const id of relevant) for (const parent of up.get(id) || []) relevant.add(parent);
+    const visible = /* @__PURE__ */ new Set();
+    for (const id of active) {
+      const t = index.get(id), n = nodes.get(id);
+      const partner = n.kind === "partner";
+      const derived = n.ticketOrigin || n.kind === "worker" || !!ownerId(t) || up.has(id);
+      const human = t.userSendAt || t.user_send_at || t.humanOpening;
+      n.canStandAlone = partner ? relevant.has(id) : work.has(id) || !derived && (human && listed(t) || relevant.has(id) && t.section !== null);
+      if (n.canStandAlone) visible.add(id);
+    }
+    for (const parent of visible) for (const child of down.get(parent) || []) {
+      if (active.has(child) && nodes.get(child).kind !== "partner") visible.add(child);
+    }
+    for (const id of active) if (!visible.has(id)) active.delete(id);
   }
 
   // src/flow/canvasState.js
@@ -538,7 +567,7 @@
     }
     return { groups, links };
   }
-  function createOverview({ ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+  function createOverview({ humanOpening, rememberMenu, ownerBlocked, reconcile, inboxProtected, orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
     let cached, updating, busy = false;
     const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
     const must = async (tool, args) => {
@@ -566,11 +595,13 @@
       await refresh(strict);
       const tasks = await list("list_tasks", "tasks", { view: "all", limit: 100 });
       const suppressed = new Set(tasks.filter(excluded).map((t) => t.id));
+      const schedules = new Set(tasks.filter(scheduled).map((t) => t.id));
       const index = new Map(tasks.filter((t) => local(t.id) && available(t) && ["task", "companion"].includes(t.kind)).map((t) => [t.id, t]));
       let partial = false;
       const missing = new Set(index.keys());
       for (const s of await list("list_sessions", "sessions", sessionQuery)) {
         if (!local(s.id)) continue;
+        if (scheduled(s)) schedules.add(s.id);
         missing.delete(s.id);
         if (!available(s)) {
           index.delete(s.id);
@@ -592,12 +623,28 @@
       }
       if (strict && missing.size) throw Error("Incomplete sessions");
       partial = missing.size > 0;
-      if (display) for (const id of suppressed) index.delete(id);
+      if (display) {
+        for (const id of [...suppressed, ...schedules]) index.delete(id);
+      }
       const unlinked = [...index.values()].filter((t) => workerSession(t) && !t.parentSessionId);
       await limited(unlinked, async (t) => {
         const parent = await firstDispatch(t.id, strict);
         if (local(parent) && parent !== t.id) t.inferredLead = parent;
       });
+      if (display && schedules.size) {
+        await limited([...index.values()].filter((t) => !t.parentSessionId && !workerSession(t) && !partnerName(t) && (listed(t) || live(phase(t.phase)) || t.queuedCount)), async (t) => {
+          t.displayParent = await firstDispatch(t.id);
+        });
+        const children2 = /* @__PURE__ */ new Map();
+        for (const t of index.values()) {
+          const parent = t.parentSessionId || t.inferredLead || t.displayParent;
+          if (!parent) continue;
+          if (!children2.has(parent)) children2.set(parent, []);
+          children2.get(parent).push(t.id);
+        }
+        for (const id of schedules) for (const child of children2.get(id) || []) schedules.add(child);
+        for (const id of schedules) index.delete(id);
+      }
       const nodes = /* @__PURE__ */ new Map(), edges = [], merges = [];
       const owners = /* @__PURE__ */ new Map(), shared = /* @__PURE__ */ new Map();
       for (const t of index.values()) {
@@ -614,8 +661,8 @@
           shared.get(x.companionId).set(x.ref, x);
           return false;
         });
-        const p = interactions.length || t.waiting || t.phase === "waiting_interaction" ? "waiting" : t.errored ? "error" : phase(t.phase);
-        const state = !live(p) && t.queuedCount ? "queued" : t.phase === "blocked" && !live(p) ? "error" : p;
+        const p = interactions.length || t.waiting || t.pendingQuestion || t.pending_question || t.pendingApproval || t.pending_approval || t.pendingInteractions?.length || t.pending_interactions?.length || t.pendingApprovals?.length || t.pending_approvals?.length || t.phase === "waiting_interaction" ? "waiting" : t.errored ? "error" : phase(t.phase);
+        const state = !actionable(p) && (t.queuedCount || t.queued_count) ? "queued" : t.phase === "blocked" && !live(p) ? "error" : p;
         const partner = partnerName(t);
         const worker = workerSession(t);
         nodes.set(t.id, {
@@ -686,6 +733,7 @@
         }
       });
       if (strict && partial) throw Error("Incomplete");
+      const work = new Set([...nodes].filter(([, n]) => actionable(n.phase)).map(([id]) => id));
       for (const item of details.filter(Boolean)) {
         const { target, rows, anchor } = item;
         const sources = new Set(rows.map((x) => x.source).filter(Boolean));
@@ -738,7 +786,9 @@
           const ancestry = await limited(frontier, async (id) => {
             const t = index.get(id);
             if (nodes.get(id).kind === "partner") return null;
-            const parent = t.parentSessionId || t.inferredLead || !workerSession(t) && await firstDispatch(id);
+            const parent = t.parentSessionId || t.inferredLead || (t.displayParent ?? (!workerSession(t) && await firstDispatch(id)));
+            if (!parent && !workerSession(t) && !t.userSendAt && !t.user_send_at && listed(t))
+              t.humanOpening = await humanOpening(id);
             return local(parent) && parent !== id ? { id, parent, explicit: !!t.parentSessionId } : null;
           });
           frontier = [];
@@ -758,7 +808,11 @@
           }
         }
       }
-      if (display) groupOwners(index, nodes, active, edges, shared);
+      if (display) {
+        groupOwners(index, nodes, active, edges, shared);
+        for (const n of nodes.values()) if (n.pendingInteractions.length) work.add(n.sessionId);
+        projectBranches(index, nodes, active, edges, work);
+      }
       const visible = [...active].map((id) => nodes.get(id));
       for (const refs of shared.values()) {
         const items = [...refs.values()];
@@ -774,7 +828,9 @@
       }
       const children = new Set(edges.map(([, child]) => child));
       for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind === "ticket") n.kind = "session";
-      return { index, active, view: { nodes: visible, merges, partial, ...overviewLayout(visible, edges) } };
+      const view = { nodes: visible, merges, partial, ...overviewLayout(visible, edges) };
+      if (display) rememberMenu(view, /* @__PURE__ */ new Set([...schedules, ...suppressed, ...[...nodes].filter(([id, n]) => n.kind === "partner" || n.kind === "worker" || n.ticketOrigin || ownerId(index.get(id))).map(([id]) => id)]));
+      return { index, active, view };
     }
     async function blockActiveAncestors(index, active) {
       let frontier = [...active];
@@ -813,7 +869,7 @@
       const protect = (t) => inbox ? inboxProtected(t) : protectedRoot(t);
       if (single) {
         const item = index.get(target);
-        if (!item || excluded(item) || partnerName(item) || protect(item) || item.source !== "desktop") throw Error();
+        if (!item || scheduled(item) || excluded(item) || partnerName(item) || protect(item) || item.source !== "desktop") throw Error();
         if (inbox && (item.section !== "inbox" || item.kind !== "task" || ownerId(item) !== selected.ownerId || item.attention && !item.unread)) throw Error();
         if (item.parentSessionId || selected?.kind === "ticket" && !selected.ownedTask) {
           const sender = await firstDispatch(target, true);
@@ -939,9 +995,9 @@
         const found = rows.filter((x) => x.id === target);
         if (!found.length) return node.kind === "worker" && workerSession(t) && !task;
         const row = found[0];
-        return found.length === 1 && !excluded(row) && available(row) && !excluded(t) && row.section === node.section && ownerId(row) === node.ownerId && !orphanProtected(row) && !partnerName(row) && safeOrphanIdentity({ ...t, ...row }) && Math.max(stampMs(t.lastActivityAt), stampMs(row.lastActivityAt)) === node.lastActivityAt;
+        return found.length === 1 && !scheduled(row) && !excluded(row) && available(row) && !excluded(t) && row.section === node.section && ownerId(row) === node.ownerId && !orphanProtected(row) && !partnerName(row) && safeOrphanIdentity({ ...t, ...row }) && Math.max(stampMs(t.lastActivityAt), stampMs(row.lastActivityAt)) === node.lastActivityAt;
       };
-      if (matches.length !== 1 || !validListing(tasks) || excluded(t) || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length || task && (!safeOrphanIdentity({ ...t, ...task }) || orphanProtected(task) || pending(task).length || partnerName(task)) || Math.max(stampMs(t.lastActivityAt), stampMs(task?.lastActivityAt)) !== node.lastActivityAt || children.some(available) || tasks.filter((x) => x.id === target).length > 1) return blocked;
+      if (matches.length !== 1 || scheduled(t) || !validListing(tasks) || excluded(t) || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length || task && (!safeOrphanIdentity({ ...t, ...task }) || orphanProtected(task) || pending(task).length || partnerName(task)) || Math.max(stampMs(t.lastActivityAt), stampMs(task?.lastActivityAt)) !== node.lastActivityAt || children.some(available) || tasks.filter((x) => x.id === target).length > 1) return blocked;
       const parents = (x) => [
         x?.parentSessionId,
         x?.parent_session_id,
@@ -1011,7 +1067,7 @@
         if (!updating) updating = collect(false, true).then(async ({ view, index }) => {
           const prior = cached?.view.nodes.find((n) => n.id === id);
           const finished = index.get(prior?.sessionId);
-          if (prior && prior.section === void 0 && prior.kind !== "partner" && finished && !excluded(finished) && phase(finished.phase) === "done" && !finished.errored && !view.nodes.some((n) => n.id === id)) {
+          if (prior && prior.kind !== "worker" && !prior.ownerId && (!prior.ticketOrigin || view.nodes.some((n) => n.sessionId === finished?.parentSessionId)) && prior.section === void 0 && prior.kind !== "partner" && finished && !excluded(finished) && phase(finished.phase) === "done" && !finished.errored && !view.nodes.some((n) => n.id === id)) {
             view.nodes.push({
               ...prior,
               phase: "done",
@@ -6018,6 +6074,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
       }
       const sessions = localView ? menuRoots(localView, currentScope.scopedId) : [];
+      const excludedIds = menuExclusions.get(localView);
+      const canKeepCurrent = (row) => row && !scheduled(row) && !excluded(row) && !excludedIds?.has(row.id) && !isCompanionRoot(row) && !ownerId(row) && !isOrcaMember(row) && !row.parentSessionId;
       const selected = sessions.find((r) => r.selected);
       if (selected) effectiveCurrentRootId = selected.id;
       const known = new Set(sessions.map((r) => r.id));
@@ -6032,7 +6090,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       for (const r of fallback) for (const id of descendants(r.id)) probes.add(id);
       await mapLimited([...probes], async (id) => {
         const meta = probeIndex.get(id);
-        if (!meta || excluded(meta)) return;
+        if (!meta || excluded(meta) || scheduled(meta)) return;
         let row = meta;
         if (!row.phase && !row.queuedCount) {
           const result = await hostCall("cindy_helper", "get_task_digest", { session_id: id }).catch(() => null);
@@ -6041,15 +6099,17 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         const phase = mapPhaseString(row.phase);
         if (["running", "queued", "waiting"].includes(phase) || row.phase === "waiting_interaction" || row.queuedCount > 0 || row.queued_count > 0 || row.pending_question) runtime.set(id, "active");
-        else if (listed(row) || phase === "error") runtime.set(id, "pending");
+        else if (phase === "error" || phase === "needs_fix") runtime.set(id, "error");
+        else if (listed(row) && !ownerId(meta) && !isCompanionRoot(meta) && !isOrcaMember(meta) && !meta.parentSessionId) runtime.set(id, "pending");
       });
       for (const r of rootCandidates) {
         if (known.has(r.id)) continue;
-        const current = r.id === effectiveCurrentRootId;
+        const current = r.id === effectiveCurrentRootId && canKeepCurrent(probeIndex.get(r.id));
+        if (scheduled(probeIndex.get(r.id))) continue;
         if (localView && r.isLocal && !current) continue;
         const ids = [...descendants(r.id)];
         const activeChildCount = ids.filter((id) => id !== r.id && runtime.get(id) === "active").length;
-        const pendingCount = ids.filter((id) => runtime.get(id) === "pending").length;
+        const pendingCount = ids.filter((id) => runtime.get(id) === "error" || id === r.id && runtime.get(id) === "pending").length;
         if (!current && !activeChildCount && !pendingCount && !runtime.has(r.id)) continue;
         sessions.push({
           ...r,
@@ -6062,7 +6122,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
       if (currentScope.scopedId && !effectiveCurrentRootId && !known.has(currentScope.scopedId)) {
         const row = probeIndex.get(currentScope.scopedId);
-        if (row && !["deleted", "archived"].includes(row.status)) {
+        if (canKeepCurrent(row) && !["deleted", "archived"].includes(row.status)) {
           effectiveCurrentRootId = currentScope.scopedId;
           sessions.push({
             id: row.id,
@@ -6638,7 +6698,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
       );
       return !!(t.companion && !ids.length) || ids.some((id) => !companionsState.verified || companionsState.denied || !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
     }
+    const menuExclusions = /* @__PURE__ */ new WeakMap();
     const overviewHandler = createOverview({
+      rememberMenu: (view, ids) => menuExclusions.set(view, ids),
+      humanOpening: async (id) => isRealHumanUserMessage(await openingMessage(id)),
       ownerBlocked,
       overviewRounds,
       completionConflict,
@@ -6659,6 +6722,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
       async firstDispatch(id, force = false) {
         const first = await openingMessage(id, force);
         if (first?.agentMeta?.origin?.kind === "orca") return dispatchSource(first);
+        if (!force && !excludedTurn(first)) {
+          const parent = reviewEnvelope(first.agentMeta)?.request?.sessionId;
+          if (parent) return parent;
+        }
         if (!isDispatchTurn(first) || !["session", "ticket"].includes(first.agentMeta?.origin?.kind)) return "";
         return dispatchSource(first);
       },

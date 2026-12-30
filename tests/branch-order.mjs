@@ -8,10 +8,10 @@ const links=[['z','w2'],['t1','waiting'],['z','t2'],['z','t1'],['t1','stopped'],
 const render=(saved=[],rows=nodes)=>globalCanvas({links,merges:[]},rows,new Set(['z','t1']),saved);
 for (const sample of [nodes,[...nodes].reverse(),nodes.slice(3).concat(nodes.slice(0,3))]) {
   const view=render([],sample.map((n,i)=>({...n,lastActivityAt:3000-i})));
-  assert.deepEqual(view.roots.map(n=>n.id),['z','partner','a']);
-  assert.deepEqual(view.groups[0][1],['t1','w1','t2','w2']);
-  assert.deepEqual(view.groups[0][2],['stopped','waiting']);
-  const group=branchSummary(view.roots[0]);
+  assert.deepEqual(view.roots.map(n=>n.id),['partner','z','a']);
+  assert.deepEqual(view.groups[1][1],['t1','w1','t2','w2']);
+  assert.deepEqual(view.groups[1][2],['stopped','waiting']);
+  const group=branchSummary(view.roots[1]);
   assert.equal(group.label,'2 个协同 · 2 个工单正在运行中');
   assert.match(group.detail,/下级待拍板/);
   assert.match(group.detail,/下级报错/);

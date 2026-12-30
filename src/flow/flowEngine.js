@@ -1,4 +1,4 @@
-import {menuRoots,excluded,listed} from './inbox.js';
+import {menuRoots,excluded,listed,scheduled,ownerId} from './inbox.js';
 import { createCanvasState } from './canvasState.js';
 import { parseWorkerTitle } from './workerName.js';
 import { safeBase, toolInput, visibleText } from './feedText.js';
@@ -5078,6 +5078,9 @@ export function createFlowEngine(deps = {}) {
 
     // Local rows come from the global inbox projection. Resolve remote and legacy runtimes separately.
     const sessions=localView ? menuRoots(localView,currentScope.scopedId) : [];
+    const excludedIds=menuExclusions.get(localView);
+    const canKeepCurrent=row=>row && !scheduled(row) && !excluded(row) && !excludedIds?.has(row.id) &&
+      !isCompanionRoot(row) && !ownerId(row) && !isOrcaMember(row) && !row.parentSessionId;
     const selected=sessions.find(r=>r.selected);
     if (selected) effectiveCurrentRootId=selected.id;
     const known=new Set(sessions.map(r=>r.id));
@@ -5092,7 +5095,7 @@ export function createFlowEngine(deps = {}) {
     for (const r of fallback) for (const id of descendants(r.id)) probes.add(id);
     await mapLimited([...probes],async id=>{
       const meta=probeIndex.get(id);
-      if (!meta || excluded(meta)) return;
+      if (!meta || excluded(meta) || scheduled(meta)) return;
       let row=meta;
       if (!row.phase && !row.queuedCount) {
         const result=await hostCall('cindy_helper','get_task_digest',{session_id:id}).catch(()=>null);
@@ -5102,22 +5105,24 @@ export function createFlowEngine(deps = {}) {
       const phase=mapPhaseString(row.phase);
       if (['running','queued','waiting'].includes(phase) || row.phase==='waiting_interaction' ||
           row.queuedCount>0 || row.queued_count>0 || row.pending_question) runtime.set(id,'active');
-      else if (listed(row) || phase==='error') runtime.set(id,'pending');
+      else if (phase==='error' || phase==='needs_fix') runtime.set(id,'error');
+      else if (listed(row) && !ownerId(meta) && !isCompanionRoot(meta) && !isOrcaMember(meta) && !meta.parentSessionId) runtime.set(id,'pending');
     });
     for (const r of rootCandidates) {
       if (known.has(r.id)) continue;
-      const current=r.id===effectiveCurrentRootId;
+      const current=r.id===effectiveCurrentRootId && canKeepCurrent(probeIndex.get(r.id));
+      if (scheduled(probeIndex.get(r.id))) continue;
       if (localView && r.isLocal && !current) continue;
       const ids=[...descendants(r.id)];
       const activeChildCount=ids.filter(id=>id!==r.id && runtime.get(id)==='active').length;
-      const pendingCount=ids.filter(id=>runtime.get(id)==='pending').length;
+      const pendingCount=ids.filter(id=>runtime.get(id)==='error' || (id===r.id && runtime.get(id)==='pending')).length;
       if (!current && !activeChildCount && !pendingCount && !runtime.has(r.id)) continue;
       sessions.push({...r,activeChildCount,pendingCount,hasCollab:activeChildCount>0,
         phase:runtime.get(r.id)==='active'?'running':'idle',isPartner:isCompanionRoot(probeIndex.get(r.id))});
     }
     if (currentScope.scopedId && !effectiveCurrentRootId && !known.has(currentScope.scopedId)) {
       const row=probeIndex.get(currentScope.scopedId);
-      if (row && !['deleted','archived'].includes(row.status)) {
+      if (canKeepCurrent(row) && !['deleted','archived'].includes(row.status)) {
         effectiveCurrentRootId=currentScope.scopedId;
         sessions.push({id:row.id,title:row.title || row.id,isLocal:!currentScope.isRemote,
           isPartner:isCompanionRoot(row),workingDir:row.workingDir,activeChildCount:0});
@@ -5731,7 +5736,10 @@ export function createFlowEngine(deps = {}) {
     return !!(t.companion && !ids.length) || ids.some(id=>!companionsState.verified || companionsState.denied ||
       !companionsState.map.has(id) || companionsState.map.get(id).interactions.length);
   }
+  const menuExclusions=new WeakMap();
   const overviewHandler = createOverview({
+    rememberMenu:(view,ids)=>menuExclusions.set(view,ids),
+    humanOpening:async id=>isRealHumanUserMessage(await openingMessage(id)),
     ownerBlocked,
     overviewRounds, completionConflict,
     reconcile: (nodes,at)=>canvasState({reconcile:{ids:new Set(nodes.map(n=>n.id)),at}}).catch(()=>{}),
@@ -5753,6 +5761,10 @@ export function createFlowEngine(deps = {}) {
     async firstDispatch(id, force=false) {
       const first = await openingMessage(id,force);
       if (first?.agentMeta?.origin?.kind==='orca') return dispatchSource(first);
+      if (!force && !excludedTurn(first)) {
+        const parent=reviewEnvelope(first.agentMeta)?.request?.sessionId;
+        if (parent) return parent;
+      }
       if (!isDispatchTurn(first) || !['session','ticket'].includes(first.agentMeta?.origin?.kind)) return '';
       return dispatchSource(first);
     },

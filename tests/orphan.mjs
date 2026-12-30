@@ -68,10 +68,11 @@ async function scenario(risk) {
   engine.updateForegroundSession(risk==='current'?'w':'fg','');
   const run=async args=>(await engine.handleFlowOverview(args)).payload;
   const view=await run({action:'read'});
+  if(risk==='stopped'){assert(!view.nodes.some(x=>x.sessionId==='w'));assert.deepEqual(writes,[]);return;}
   if(!risk.startsWith('page') && !['partial','cloud','failedCloud'].includes(risk))assert(view.nodes.some(x=>x.sessionId==='w'),risk);
   assert.deepEqual(writes,[]);
   const receipt=await run({action:'dismiss',target:'w',id:risk==='stale'?'999':'1000'});
-  const allowed=['gone','archived','ticket','stopped','handled','reject','pageValid'].includes(risk);
+  const allowed=['gone','archived','ticket','handled','reject','pageValid'].includes(risk);
   assert.deepEqual(writes,allowed?['w']:[],risk);
   assert.equal(receipt.mode,!allowed || risk==='reject'?undefined:risk==='handled'?'handled':'archived',risk);
 }

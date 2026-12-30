@@ -1,6 +1,6 @@
 // The host classifies inbox visibility independently of runtime phase.
 // Never infer ownership from a title, working directory or creator alone.
-export const ownerId=t=>t?.companion?.id || t?.ownerBotId || '';
+export const ownerId=t=>t?.companion?.id || t?.companionId || t?.ownerBotId || t?.owner_bot_id || (typeof t?.companion==='string'?t.companion:'');
 export const excluded=t=>['archived','handled','snoozed'].includes(t?.section) ||
   t?.archived || t?.handled || t?.snoozed || !!t?.snoozedUntil;
 export const listed=t=>!excluded(t) && (['inbox','working','needs_attention'].includes(t.section) ||
@@ -54,7 +54,7 @@ export function menuRoots(view,current) {
   }
   const roots=[];
   for (const n of byId.values()) {
-    if (nested.has(n.id) || !n.sessionId || n.kind==='worker') continue;
+    if (nested.has(n.id) || !n.sessionId) continue;
     const ids=new Set([n.id]);
     let activeChildCount=0, pendingCount=0, selected=false;
     for (const id of ids) {
@@ -72,4 +72,39 @@ export function menuRoots(view,current) {
       selected,hasCollab:activeChildCount>0,phase:n.phase,section:n.section});
   }
   return roots;
+}
+
+export const scheduled=t=>t?.source==='scheduler' || t?.taskKind==='scheduler' ||
+  [t?.title,t?.fullTitle,t?.rawTitle].some(title=>/^\s*\[Schedule\]/i.test(title || ''));
+export const actionable=phase=>['running','queued','waiting','error','needs_fix'].includes(phase);
+
+// Visibility is not completion authority. Seed the tree with genuine work
+// and user inbox roots. Only descend into static tickets from a shown parent.
+export function projectBranches(index,nodes,active,edges,work) {
+  const byKey=new Map([...nodes.values()].map(n=>[n.id,n]));
+  const up=new Map(),down=new Map();
+  for (const [a,b] of edges) {
+    const parent=byKey.get(a)?.sessionId, child=byKey.get(b)?.sessionId;
+    if (!parent || !child) continue;
+    if (!up.has(child)) up.set(child,new Set());
+    if (!down.has(parent)) down.set(parent,new Set());
+    up.get(child).add(parent);
+    down.get(parent).add(child);
+  }
+  const relevant=new Set(work);
+  for (const id of relevant) for (const parent of up.get(id)||[]) relevant.add(parent);
+  const visible=new Set();
+  for (const id of active) {
+    const t=index.get(id), n=nodes.get(id);
+    const partner=n.kind==='partner';
+    const derived=n.ticketOrigin || n.kind==='worker' || !!ownerId(t) || up.has(id);
+    const human=t.userSendAt || t.user_send_at || t.humanOpening;
+    n.canStandAlone=partner ? relevant.has(id) : work.has(id) ||
+      (!derived && ((human && listed(t)) || (relevant.has(id) && t.section!==null)));
+    if (n.canStandAlone) visible.add(id);
+  }
+  for (const parent of visible) for (const child of down.get(parent)||[]) {
+    if (active.has(child) && nodes.get(child).kind!=='partner') visible.add(child);
+  }
+  for (const id of active) if (!visible.has(id)) active.delete(id);
 }
