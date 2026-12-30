@@ -1,5 +1,195 @@
 (() => {
+  // src/flow/feedText.js
+  var sensitive = /(?:(?:\b|_)(?:[tmh]?otp|2fa|mfa|pin)(?:\b|_)|one[-_ ]?time[-_ ]?(?:pass(?:code|word)?|code)|(?:security|verification|login|sms|confirmation|authentication|authorization)[-_ ]?code|passcode|动态码|校验码|安全码|短信码|二次验证|登录码|认证码|授权口令|授权码|验证码|授权密钥|authorization|proxy-authorization|bearer\b|basic\s+[a-z0-9+/]+=*|cookie\b|api[-_ ]?key|access[-_ ]?key|token(?:\b|[_-])|auth[-_ ]?(?:key|code)|(?:^|[?&\s])(?:key|pwd)\s*[:=]|pass(?:word|wd)|secret|credential|private[-_ ]?key|签名参数|密码|口令|密钥|秘钥|令牌|凭据|(?:sk|rk|gh[pousr]|xox[baprs])[-_][\w-]{5,}|github_pat_|AKIA[A-Z0-9]{12,}|eyJ[\w-]+\.[\w.-]+|[\w-]{32,}|[a-z]+:\/\/[^\s/]*@|[?&](?:key|sig|auth|code)=)/i;
+  function normalizedValue(value) {
+    return String(value || "").normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
+  }
+  function privateValue(value) {
+    const normalized = normalizedValue(value);
+    return sensitive.test(normalized) || /^\s*["'\x60*]*(?:\d[ -]?){4,8}["'\x60*.，。]*\s*$/.test(normalized);
+  }
+  var str = (value) => typeof value === "string" ? value.trim() : "";
+  var cut = (text, n) => {
+    const chars = Array.from(text);
+    return chars.length > n ? chars.slice(0, n - 1).join("").trimEnd() + "\u2026" : text;
+  };
+  function visibleText(input) {
+    let maskNext = false;
+    return str(input).replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, "[\u2022\u2022\u2022]").split(/\r\n|[\n\r\u2028\u2029]/).map((line) => {
+      const marked = privateValue(line);
+      const continuation = maskNext;
+      if (continuation && !/[\p{L}\p{N}]/u.test(line.replace(/^\s*(?:\x60{3}|~{3})\w*$/, ""))) return "[\u2022\u2022\u2022]";
+      maskNext = marked && sensitive.test(normalizedValue(line)) && !/[:=：]\s*["'\x60*]*[\p{L}\p{N}][^:=：]*$/u.test(line);
+      if (continuation) return "[\u2022\u2022\u2022]";
+      if (!marked) return line;
+      const first = line.match(/^.*?[。！？]/)?.[0];
+      return first && !privateValue(first) ? first + " [\u2022\u2022\u2022]" : "[\u2022\u2022\u2022]";
+    }).join("\n");
+  }
+  function safeBase(value) {
+    const path = str(value);
+    if (!path || privateValue(path) || /[:][/][/]|[?#\r\n]/.test(path)) return "";
+    const base = path.split(/[\\/]/).filter(Boolean).pop() || "";
+    if (!/^[\p{L}\p{N}_.@()（） -]+$/u.test(base) || /^\.{1,2}$|^\.env\b|^id_(rsa|ed25519)/i.test(base)) return "";
+    return cut(base, 36);
+  }
+  function sentence(input, limit = 62) {
+    const body = str(input).slice(0, 16e3).replace(/(?:\x60{3}|~{3})[\s\S]*?(?:\x60{3}|~{3}|$)/g, "\n");
+    const lines = visibleText(body).split(/\n+/);
+    const hasBody = lines.some((x) => x.trim() && !/^\s*#/.test(x));
+    for (let line of lines) {
+      if (/^\s*#{1,6}\s/.test(line) && !/[。！？]/.test(line) && hasBody) continue;
+      line = line.replace(/!?\[([^\]]{1,100})\]\([^)]+\)/g, "$1").replace(/(?:https?|cindy|file):\/\/[^\s，。！？)]+/gi, "").replace(/(?:[a-z]:[\\/]|(?:\.{1,2}\/)|~\/|(?<!\d)\/)[^\s\x60，。！？；）)]+/gi, "").replace(/(?:receipt_status|errorCode|error_code|session_id|worker_id|task_id|status_code)\s*[:=：]\s*["']?[\w-]+["']?/gi, "").replace(/\b(?:[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+|EACCES|ENOENT|ETIMEDOUT|ECONNREFUSED)\b/g, "").replace(/^(?:\[?\s*(?:HTTP\s+)?[45]\d\d\]?|Error|错误|异常)\s*[:：-]\s*/i, "").replace(/(?:\[•••\]|[#*\x60>]|^\s*(?:[-•+]|[0-9]+[.)、])\s*)/g, " ").replace(/\s+/g, " ").trim().replace(/^(?:(?:好的|收到|明白了?|没问题|辛苦了|大七|感谢|任务已完成|已完成交付|结论|结果如下|核心结论|最终结论|汇报如下|sure|thank you|thanks|done\b|summary\b|result\b)[,，。.!！:：\s]*)+/i, "").replace(/^[\s，,：:；;、。-]+/, "").trim();
+      if (!line || /^(?:[\[{}]|npm |node |git |curl |python3? |at \w+|Traceback)/i.test(line)) continue;
+      for (const part of line.split(/[。！？!?]|[.](?=\s|$)/)) {
+        const s = part.trim();
+        if (s.length < 2 || /^(?:OK|已完成|完成|已交付|已处理|执行中|正在处理|(?:正在)?推进(?:当前)?任务|processing|working on task)$/i.test(s)) continue;
+        return cut(s, limit);
+      }
+    }
+    return "";
+  }
+  function toolInput(content = {}) {
+    const raw = content?.input ?? content?.arguments ?? content?.args ?? content?.params ?? content?.toolInput ?? content?.rawInput;
+    let input = raw;
+    if (typeof raw === "string" && raw.length < 64e3 && raw.trimStart().startsWith("{")) {
+      try {
+        input = JSON.parse(raw);
+      } catch {
+      }
+    }
+    return {
+      ...typeof input === "object" && input ? input : { code: str(input) },
+      toolSummary: content?.toolSummary || input?.toolSummary || content?.summary || ""
+    };
+  }
+  function toolPhrase(rawKey, inp, en) {
+    const pick = (zh, english) => en ? english : zh;
+    let key2 = str(rawKey).replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().split(/__|[:/.]/).pop().replace(/^(?:(?:mcp|functions|codex|acp|cindy|tools)[_-])+/, "").replace(/-/g, "_");
+    for (let i = 0; i < 3 && /^(?:call_tool|run_tool|ghost_call|tool_call|invoke|call)$/.test(key2); i++) {
+      const inner = str(inp.tool || inp.name || inp.toolName);
+      if (!inner) break;
+      key2 = inner.split(/__|[:/.]/).pop().toLowerCase().replace(/-/g, "_");
+      inp = toolInput(inp);
+    }
+    const code = str(inp.code || inp.patch || inp.diff || inp.input || inp.patchText).slice(0, 16e3);
+    if (key2 === "exec" && code) {
+      const inner = code.match(/\btools\.([\w]+)\s*\(/)?.[1];
+      if (inner) key2 = inner.split("__").pop().toLowerCase();
+    }
+    const cmd = str((Array.isArray(inp.command) ? inp.command.join(" ") : inp.command) || inp.cmd || inp.CommandLine || inp.commandLine || code.match(/\b(?:cmd|command)\s*:\s*["'\x60]([^"'\x60]+)/)?.[1] || code).slice(0, 16e3);
+    const file = safeBase(inp.path || inp.Path || inp.file_path || inp.filePath || inp.TargetFile || inp.AbsolutePath || inp.filename || inp.file || inp.payload?.path || inp.fileName || inp.targetPath || code.match(/\*\*\* (?:Update|Add|Delete) File:\s*([^\r\n]+)/)?.[1]);
+    const query = str(inp.query || inp.Query || inp.keyword || inp.pattern || inp.search_query?.[0]?.q || inp.q);
+    const term = (v) => !privateValue(v) && /^[\p{L}\p{N}_. -]{2,42}$/u.test(v) ? "\u300C" + cut(v, 22) + "\u300D" : "";
+    const action = str(inp.action || inp.op || inp.method).toLowerCase();
+    const operation = key2 + "_" + action;
+    if (privateValue(str(rawKey))) return pick("\u8C03\u7528\u53D7\u4FDD\u62A4\u5DE5\u5177", "Run protected tool");
+    if (/^(?:send_to_|invoke_subagent|spawn_agent|create_workers?|start_team|run_workflow|swarm|task$|agent$|subtask$)/.test(key2)) {
+      if (rawKey === key2) return "";
+      return pick({
+        send_to_session: "\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355",
+        send_to_worker: "\u5206\u6D3E\u534F\u540C\u4EFB\u52A1",
+        send_to_lead: "\u63D0\u4EA4\u8FDB\u5C55\u62A5\u544A",
+        start_team: "\u7EC4\u5EFA\u534F\u540C\u56E2\u961F",
+        create_worker: "\u521B\u5EFA\u534F\u540C\u6210\u5458",
+        create_workers: "\u521B\u5EFA\u534F\u540C\u6210\u5458"
+      }[key2] || "\u5206\u6D3E\u534F\u540C\u4EFB\u52A1", "Coordinate team tasks");
+    }
+    if (/^(?:exec|bash|exec_command|run_command|run_terminal_command|shell|shell_command|terminal_start|execute_command|terminal|command|run_in_terminal|shell_tool|cli|execute)$/.test(key2)) {
+      const search = cmd.match(/(?:^|[;&|]\s*)(?:rg|grep)\s+(?:-[\w-]+\s+)*["']?([^"'\s|;&]+)/);
+      if (search) return pick("\u641C\u7D22", "Search ") + (!privateValue(cmd) && term(search[1]) || pick("\u9879\u76EE\u5185\u5BB9", "project files"));
+      const read = cmd.match(/(?:^|[;&|]\s*)(?:cat|head|tail|sed)\s+(?:-[\w-]+\s+)*(?:['"][^'"]+['"]\s+)?["']?([^"'\s;|&]+)/);
+      if (read) return pick("\u8BFB\u53D6\u6587\u4EF6", "Read file") + (safeBase(read[1]) ? " " + safeBase(read[1]) : "");
+      const types = /* @__PURE__ */ new Set();
+      for (const part of cmd.split(/&&|\|\||[;\n|]/).slice(0, 24)) {
+        const words = part.trim().replace(/^(?:(?:env|sudo|command|[\w]+=\S+)\s+)+/, "").split(/\s+/);
+        const exe = words.shift().split("/").pop().toLowerCase();
+        const sub = words[0] || "";
+        if (exe === "git") {
+          if (["diff", "show"].includes(sub)) types.add(pick("\u6BD4\u5BF9\u4EE3\u7801\u6539\u52A8", "Compare changes"));
+          else if (sub === "status") types.add(pick("\u68C0\u67E5\u5DE5\u4F5C\u533A\u72B6\u6001", "Check working tree"));
+          else if (sub === "log") types.add(pick("\u67E5\u770B\u63D0\u4EA4\u8BB0\u5F55", "Inspect commits"));
+          else types.add(pick("\u6267\u884C\u7248\u672C\u7BA1\u7406\u547D\u4EE4", "Run version control command"));
+          continue;
+        }
+        if (/^(?:ls|pwd|find|tree)$/.test(exe)) {
+          types.add(pick("\u67E5\u770B\u9879\u76EE\u76EE\u5F55", "Inspect project files"));
+          continue;
+        }
+        if (/^(?:curl|wget|http|httpie)$/.test(exe)) {
+          types.add(pick("\u8BF7\u6C42\u7F51\u7EDC\u8D44\u6E90", "Request web resource"));
+          continue;
+        }
+        const npm = /^(?:npm|npx|yarn|pnpm|bun|bunx)$/.test(exe);
+        const script = npm ? /^(?:run|run-script|exec)$/.test(sub) ? words[1] : sub : /^(?:make|cargo|go|gradle|mvn|dotnet)$/.test(exe) ? sub : exe;
+        const runner = /^(?:node|python3?|ruby|sh|zsh|bash)$/.test(exe);
+        const fileName = (sub === "-m" ? words[1] : sub)?.split("/").pop() || "";
+        if (/^(?:build|bundle|pack|compile|esbuild)(?::|$)/.test(script)) types.add(pick("\u6784\u5EFA\u9879\u76EE", "Build project"));
+        else if (/^(?:test|pytest|vitest|jest|mocha|unittest)(?::|$)/.test(script) || runner && /^(?:--test|pytest|unittest|test[-_.].+|.+\.test\.\w+)$/.test(fileName)) types.add(pick("\u8FD0\u884C\u6D4B\u8BD5", "Run tests"));
+        else if (/^(?:lint|check|eslint|tsc|typecheck)(?::|$)/.test(script)) types.add(pick("\u68C0\u67E5\u4EE3\u7801", "Check code"));
+        else if (/^(?:playwright|ego-browser|chromium|screenshot)$/.test(script)) types.add(pick("\u6838\u9A8C\u6D4F\u89C8\u5668\u9875\u9762", "Check browser view"));
+        else if (/^(?:ffmpeg|render)$/.test(script)) types.add(pick("\u6E32\u67D3\u9884\u89C8", "Render preview"));
+        else if (runner) types.add(pick("\u8FD0\u884C\u672C\u5730\u811A\u672C", "Run local script"));
+      }
+      if (types.size) return [...types].slice(0, 3).join(pick("\u5E76", " and "));
+    }
+    if (/(?:screenshot|capture_screen)/.test(operation)) return pick("\u622A\u53D6\u9875\u9762\u9884\u89C8", "Capture screenshot");
+    if (/(?:browser|playwright|page|navigate|click)/.test(operation)) {
+      if (/click/.test(operation)) return pick("\u70B9\u51FB\u9875\u9762\u63A7\u4EF6", "Click page control");
+      if (/navigate|open|goto/.test(operation)) return pick("\u6253\u5F00\u7F51\u9875", "Open webpage");
+      if (/snapshot|inspect|evaluate/.test(operation)) return pick("\u68C0\u67E5\u9875\u9762\u5185\u5BB9", "Inspect page");
+      if (/fill|type/.test(operation)) return pick("\u586B\u5199\u9875\u9762\u8868\u5355", "Fill form");
+    }
+    const names = {
+      list_sessions: ["\u67E5\u770B\u4F1A\u8BDD\u5217\u8868", "List conversations"],
+      list_tasks: ["\u67E5\u770B\u6D3B\u8DC3\u4EFB\u52A1", "List active tasks"],
+      get_task_digest: ["\u6838\u5BF9\u4EFB\u52A1\u8FDB\u5EA6", "Check progress"],
+      get_chat_history: ["\u8BFB\u53D6\u4F1A\u8BDD\u8BB0\u5F55", "Read messages"],
+      list_session_queue: ["\u6838\u5BF9\u6392\u961F\u987A\u5E8F", "Check queue"],
+      list_workers: ["\u67E5\u770B\u534F\u540C\u6210\u5458", "List team"],
+      read_report: ["\u67E5\u770B\u9A8C\u6536\u62A5\u544A", "Read report"],
+      write_stdin: ["\u67E5\u770B\u547D\u4EE4\u8F93\u51FA", "Read command output"],
+      update_plan: ["\u66F4\u65B0\u6267\u884C\u8BA1\u5212", "Update plan"],
+      ghost_info: ["\u6838\u5BF9\u63D2\u4EF6\u80FD\u529B", "Check plugin capabilities"],
+      list_tools: ["\u67E5\u770B\u53EF\u7528\u5DE5\u5177", "List tools"],
+      wait: ["\u7B49\u5F85\u64CD\u4F5C\u7ED3\u679C", "Wait for results"],
+      list_dir: ["\u67E5\u770B\u6587\u4EF6\u76EE\u5F55", "List directory"],
+      list_directory: ["\u67E5\u770B\u6587\u4EF6\u76EE\u5F55", "List directory"],
+      view_image: ["\u67E5\u770B\u56FE\u7247", "View image"],
+      file_search: ["\u67E5\u627E\u6587\u4EF6", "Find files"]
+    };
+    if (Object.hasOwn(names, key2)) return pick(...names[key2]) + (file ? " " + file : "");
+    if (/search|grep|find|glob/.test(operation) || query) return pick("\u641C\u7D22", "Search ") + (term(query) || pick("\u76F8\u5173\u8D44\u6599", "references"));
+    const verbs = [
+      [/delete|remove/, "\u79FB\u9664", "Remove"],
+      [/patch|edit|change|replace|update|modify/, "\u4FEE\u6539", "Edit"],
+      [/write|create|add_file|save/, "\u5199\u5165", "Write"],
+      [/read|view|open|inspect|load/, "\u8BFB\u53D6", "Read"],
+      [/export/, "\u5BFC\u51FA", "Export"],
+      [/validate|check|verify/, "\u68C0\u67E5", "Check"],
+      [/convert/, "\u8F6C\u6362", "Convert"]
+    ];
+    const verb = verbs.find(([re]) => re.test(operation));
+    if (file) return (verb ? pick(verb[1], verb[2]) : pick("\u5904\u7406", "Process")) + " " + file;
+    const rawHint = str(inp.toolSummary || inp.description || inp.Description);
+    const hint = privateValue(rawHint) ? "" : sentence(rawHint, 32);
+    if (hint && !/[{}=;$]|^[-/]|(?:mcp__|functions\.|tool_call)/i.test(hint)) return hint;
+    if (/audio|sound/.test(key2)) return pick("\u5904\u7406\u97F3\u9891", "Process audio");
+    if (/image|design/.test(key2)) return pick("\u5904\u7406\u56FE\u50CF", "Process image");
+    if (verb) return pick(verb[1] + "\u6587\u4EF6", verb[2] + " file");
+    if (/^(?:browser|fetch|web)$/.test(key2)) return pick("\u67E5\u770B\u7F51\u9875\u5185\u5BB9", "Inspect webpage");
+    if (key2 === "exec" || key2 === "exec_command" || key2 === "bash") return pick("\u8FD0\u884C\u672C\u5730\u547D\u4EE4", "Run local command");
+    if (/^[a-z][a-z0-9_-]{1,26}$/.test(action) && !privateValue(action)) return pick("\u6267\u884C ", "Run ") + action.replace(/[_-]/g, " ");
+    if (/^(?:tool|call_tool|ghost_call|unknown)?$/.test(key2) || privateValue(key2) || !/^[a-z][a-z0-9_]{1,40}$/i.test(key2)) {
+      return pick("\u8C03\u7528\u672A\u547D\u540D\u5DE5\u5177", "Run unnamed tool");
+    }
+    return pick("\u8C03\u7528 ", "Run ") + key2.replace(/_/g, " ");
+  }
+
   // src/flow/completion.js
+  function isFinishedNode(n) {
+    return !(n.phase !== "done" || n.ownPhase && n.ownPhase !== "done" || n.runtimeState && !["idle", "done"].includes(n.runtimeState) || n.outcome && n.outcome !== "succeeded" || n.reviewStatus && !["passed", "approved"].includes(n.reviewStatus) || n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 || n.hasChildren && !n.children?.length);
+  }
   function completionTree(snapshot, target, foreground = "") {
     const root = snapshot?.lead?.sessionId;
     const sid = target?.sessionId;
@@ -18,7 +208,7 @@
       if (!n || seen.has(n)) return null;
       seen.add(n);
       if (!n.archived) {
-        if (!valid(n.sessionId) || device(n.sessionId) !== device(root) || nodes.has(n.sessionId) || n.sessionId === root || n.phase !== "done" || n.ownPhase && n.ownPhase !== "done" || n.runtimeState && !["idle", "done"].includes(n.runtimeState) || n.outcome && n.outcome !== "succeeded" || n.reviewStatus && !["passed", "approved"].includes(n.reviewStatus) || n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 || n.hasChildren && !n.children?.length) return null;
+        if (!valid(n.sessionId) || device(n.sessionId) !== device(root) || nodes.has(n.sessionId) || n.sessionId === root || !isFinishedNode(n)) return null;
         nodes.set(n.sessionId, n);
       }
       for (const child of n.children || []) stack.push(child);
@@ -41,6 +231,405 @@
     return { mode: row.mode };
   }
 
+  // src/flow/overview.js
+  var local = (id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id);
+  var available = (x) => x && !x.archived && !["deleted", "archived"].includes(x.status);
+  var key = (n) => "global-" + n;
+  var live = (p) => ["running", "queued", "waiting", "error", "needs_fix"].includes(p);
+  function dispatchSource(message) {
+    const meta = message?.agentMeta, o = meta?.origin;
+    if (!["session", "orca", "ticket"].includes(o?.kind) || meta.scheduled || meta.isScheduled || meta.cron || meta.timer || meta.receipt_status || o.receipt_status || message.content?.receipt_status || meta.dispatchReceipt || o.dispatchReceipt || o.reportOutcome || o.reportSummary || message.content?.orcaSource === "worker" || o.role === "worker" || o.orcaRole === "worker") return "";
+    return o.senderSessionId || o.leadSessionId || o.sessionId || "";
+  }
+  function queueRows(q, index) {
+    if (!Array.isArray(q?.queue) || q.ok === false || q.queued_count !== q.queue.length) return null;
+    const ids = new Set(q.queue.map((x) => x.queued_message_id));
+    if (ids.size !== q.queue.length || q.queue.some((x) => !x.queued_message_id)) return null;
+    return [...q.queue].sort((a, b) => a.position - b.position).map((x, i) => {
+      const source = x.source === "session" ? x.source_label : "";
+      const known = local(source) && index.has(source) && source !== q.session_id;
+      const valid = x.position === i && x.consuming === false && !x.protected && !x.held && typeof x.queued_message_id === "string" && !!x.queued_message_id;
+      const canCancel = !!(known && valid && !q.queue_block && !q.queue_paused && !q.queue_stall && x.can_cancel !== false);
+      return {
+        source: known ? source : "",
+        title: known ? index.get(source).title : "",
+        id: x.queued_message_id,
+        rank: i + 1,
+        canCancel
+      };
+    });
+  }
+  function overviewLayout(nodes, edges) {
+    const children = new Map(nodes.map((n) => [n.id, /* @__PURE__ */ new Set()]));
+    const parents = new Map(nodes.map((n) => [n.id, /* @__PURE__ */ new Set()]));
+    const links = [];
+    for (const [a, b] of edges) {
+      if (!children.has(a) || !children.has(b) || children.get(a).has(b)) continue;
+      const seen = /* @__PURE__ */ new Set([b]);
+      for (const id of seen) for (const child of children.get(id)) seen.add(child);
+      if (seen.has(a)) continue;
+      children.get(a).add(b);
+      parents.get(b).add(a);
+      links.push([a, b]);
+    }
+    const groups = [], levels = /* @__PURE__ */ new Map();
+    for (const { id } of nodes) {
+      if (levels.has(id)) continue;
+      const part = /* @__PURE__ */ new Set([id]), rows = [];
+      for (const k of part) for (const other of [...children.get(k), ...parents.get(k)]) part.add(other);
+      while (part.size) {
+        const ready = [...part].filter((k) => [...parents.get(k)].every((p) => levels.has(p)));
+        for (const k of ready) {
+          const depth = Math.max(0, ...[...parents.get(k)].map((p) => levels.get(p) + 1));
+          levels.set(k, depth);
+          (rows[depth] ||= []).push(k);
+          part.delete(k);
+        }
+      }
+      groups.push(rows);
+    }
+    return { groups, links };
+  }
+  function createOverview({ overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+    let cached, updating, busy = false;
+    const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
+    const must = async (tool, args) => {
+      const r = await read(tool, args);
+      if (!r?.ok || !r.data || r.data.ok === false) throw Error("Unavailable");
+      return r.data;
+    };
+    async function list(tool, field, args) {
+      const rows = [], cursors = /* @__PURE__ */ new Set();
+      let cursor;
+      do {
+        const page = await must(tool, { ...args, ...cursor ? { cursor } : {} });
+        if (!Array.isArray(page[field])) throw Error("Missing index");
+        rows.push(...page[field]);
+        cursor = page.nextCursor;
+        if (cursors.size >= 50 || page.hasMore && !cursor || cursor && cursors.has(cursor) || !cursor && page.totalMatching > rows.length) throw Error("Incomplete index");
+        cursors.add(cursor);
+      } while (cursor);
+      return rows;
+    }
+    const sessionQuery = { limit: 200, time_field: "activity", order: "desc", include_deleted: false };
+    async function collect(strict = false, display = false) {
+      await refresh(strict);
+      const tasks = await list("list_tasks", "tasks", { view: "all", limit: 100 });
+      const index = new Map(tasks.filter((t) => local(t.id) && available(t) && ["task", "companion"].includes(t.kind)).map((t) => [t.id, t]));
+      let partial = false;
+      const missing = new Set(index.keys());
+      for (const s of await list("list_sessions", "sessions", sessionQuery)) {
+        if (!local(s.id)) continue;
+        missing.delete(s.id);
+        if (!available(s)) {
+          index.delete(s.id);
+          continue;
+        }
+        if (strict || index.has(s.id) || s.queuedCount || s.orcaRole === "worker" || s.companion) {
+          index.set(s.id, { ...s, ...index.get(s.id), verified: true, sessionStamp: s.lastActivityAt });
+        }
+      }
+      if (strict && missing.size) throw Error("Incomplete sessions");
+      partial = missing.size > 0;
+      const nodes = /* @__PURE__ */ new Map(), edges = [], merges = [];
+      const owners = /* @__PURE__ */ new Map(), shared = /* @__PURE__ */ new Map();
+      for (const t of index.values()) {
+        for (const x of pending(t)) {
+          if (!owners.has(x.companionId)) owners.set(x.companionId, /* @__PURE__ */ new Set());
+          owners.get(x.companionId).add(t.id);
+        }
+      }
+      for (const t of index.values()) {
+        const interactions = pending(t).filter((x) => {
+          if (owners.get(x.companionId).size === 1) return true;
+          if (!shared.has(x.companionId)) shared.set(x.companionId, /* @__PURE__ */ new Map());
+          shared.get(x.companionId).set(x.ref, x);
+          return false;
+        });
+        const p = interactions.length || t.waiting || t.phase === "waiting_interaction" ? "waiting" : t.errored ? "error" : phase(t.phase);
+        const state = !live(p) && t.queuedCount ? "queued" : p;
+        nodes.set(t.id, {
+          id: key(t.id),
+          sessionId: t.id,
+          role: t.title || t.id,
+          sessionUrl: "cindy://session/" + t.id,
+          phase: state,
+          kind: t.orcaRole === "worker" ? "worker" : "ticket",
+          pendingInteractions: interactions,
+          cardSummary: live(state) && typeof t.action === "string" ? t.action : "",
+          lastActivityAt: Date.parse(t.lastActivityAt) || 0
+        });
+      }
+      const active = new Set([...nodes.keys()].filter((id) => live(nodes.get(id).phase)));
+      const candidates = [...index.values()].filter((t) => active.has(t.id) || t.orcaRole === "worker" && !t.phase);
+      const details = await limited(candidates, async (t) => {
+        try {
+          const q = await must("list_session_queue", { session_id: t.id });
+          if (q.session_id !== t.id) throw Error();
+          const rows = queueRows(q, index);
+          if (!rows) throw Error();
+          const n = nodes.get(t.id);
+          if (!t.phase && !n.pendingInteractions.length) {
+            n.phase = phase(q.phase) || n.phase;
+            if (t.orcaRole === "worker") {
+              if (q.active && !live(n.phase)) n.phase = "running";
+              t.workerPhase = n.phase || (q.active === false ? "idle" : "");
+            }
+          }
+          if (!live(n.phase) && !rows.length) return null;
+          active.add(t.id);
+          const history = await must("get_chat_history", {
+            session_ids: [t.id],
+            roles: ["user"],
+            order: "desc",
+            limit: 1,
+            include_rewound: false,
+            include_full_history: false
+          });
+          const latest = history.messages?.[0];
+          t.latestInputId = latest?.id || latest?.clientId;
+          const sender = dispatchSource(latest);
+          const src = sender || (t.orcaRole === "worker" ? t.parentSessionId : "");
+          if (index.has(src) && src !== t.id && n.phase !== "queued") {
+            rows.unshift({ source: src, title: index.get(src).title, rank: 0 });
+          }
+          return { target: t.id, rows, anchor: latest?.id || latest?.clientId };
+        } catch {
+          partial = true;
+          return null;
+        }
+      });
+      if (strict && partial) throw Error("Incomplete");
+      for (const item of details.filter(Boolean)) {
+        const { target, rows, anchor } = item;
+        const sources = new Set(rows.map((x) => x.source).filter(Boolean));
+        for (const s of sources) {
+          const parent = nodes.get(s);
+          if (!live(parent.phase)) {
+            parent.phase = rows.find((r) => r.source === s)?.rank ? "queued" : "running";
+            parent.isCoordinating = true;
+          }
+          active.add(s);
+          edges.push([key(s), key(target)]);
+        }
+        if (sources.size >= 2) {
+          merges.push(item);
+          const previous = recent.get(target);
+          if (!strict && rows[0]?.rank === 0 && anchor) {
+            if (previous?.sources.has(rows[0].source)) {
+              for (const sid of sources) previous.sources.add(sid);
+            } else recent.set(target, { sources, anchor, at: now() });
+          }
+        } else if (!strict && (!rows[0]?.source || !recent.get(target)?.sources.has(rows[0].source))) recent.delete(target);
+      }
+      for (const [target, m] of recent) {
+        if (!index.has(target) || now() - m.at > 18e5) {
+          recent.delete(target);
+          continue;
+        }
+        if (active.has(target) || nodes.get(target).phase !== "done") continue;
+        const history = await must("get_chat_history", {
+          session_ids: [target],
+          roles: ["user"],
+          order: "desc",
+          limit: 100,
+          include_rewound: false,
+          include_full_history: false
+        });
+        const end = history.messages?.findIndex((x) => (x.id || x.clientId) === m.anchor);
+        if (!(end >= 0)) continue;
+        const sent = new Set(history.messages.slice(0, end + 1).map(dispatchSource));
+        if ([...sent].some((id) => !m.sources.has(id))) continue;
+        const rows = [...sent].filter((id) => index.has(id)).reverse().map((source) => ({ source, title: index.get(source).title, done: true }));
+        if (rows.length >= 2 || strict && sent.size >= 2) merges.push({ target, rows, done: true });
+      }
+      if (display) {
+        const incoming = new Set(edges.map(([, child]) => child));
+        const ancestry = await limited([...active], async (id) => {
+          const t = index.get(id);
+          if (t.orcaRole === "worker" || t.companion?.role === "canonical") return null;
+          const parent = t.parentSessionId || await firstDispatch(id);
+          return local(parent) && parent !== id ? { id, parent } : null;
+        });
+        for (const { id, parent } of ancestry.filter(Boolean)) {
+          nodes.get(id).ticketOrigin = true;
+          if (!incoming.has(key(id)) && index.has(parent)) {
+            active.add(parent);
+            edges.push([key(parent), key(id)]);
+            const p = nodes.get(parent);
+            if (!live(p.phase)) {
+              p.phase = nodes.get(id).phase === "queued" ? "queued" : "running";
+              p.isCoordinating = true;
+            }
+          }
+        }
+      }
+      const visible = [...active].map((id) => nodes.get(id));
+      for (const refs of shared.values()) {
+        const items = [...refs.values()];
+        visible.push({
+          id: "companion-group-" + encodeURIComponent(items[0].companionId),
+          sessionId: "",
+          role: items[0].companionName || "Companion",
+          kind: "session",
+          phase: "waiting",
+          approvalGroup: true,
+          pendingInteractions: items
+        });
+      }
+      const children = new Set(edges.map(([, child]) => child));
+      for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind === "ticket") n.kind = "session";
+      return { index, active, view: { nodes: visible, merges, partial, ...overviewLayout(visible, edges) } };
+    }
+    async function safePlan(target, lastId = "") {
+      const epoch = generation();
+      if (!local(foreground())) throw Error("Missing foreground");
+      const { index, view, active } = await collect(true);
+      const merge = view.merges.find((m) => m.target === target && m.done);
+      if (!merge) throw Error();
+      if (!index.get(target)?.lastActivityAt) throw Error("Missing activity");
+      const checked = /* @__PURE__ */ new Set();
+      const safe = async (id, path = /* @__PURE__ */ new Set()) => {
+        if (path.has(id)) return false;
+        if (checked.has(id)) return true;
+        const t = index.get(id);
+        if (!t || active.has(id) || t.errored || t.waiting || pending(t).length) return false;
+        const d = await must("get_task_digest", { session_id: id });
+        if (t.orcaRole === "worker" && !t.phase) {
+          if (!["idle", "done"].includes(t.workerPhase) || phase(d.phase) !== "done") return false;
+          t.phase = "done";
+        }
+        if (d.pinned || d.isCurrent || d.is_current) return false;
+        if (![t, d].every((n) => isFinishedNode({
+          ...n,
+          phase: phase(n.phase),
+          queuedCount: n.queuedCount ?? n.queued_count,
+          reviewStatus: n.reviewStatus || n.review_status,
+          pendingQuestion: n.pendingQuestion || n.pending_question,
+          pendingInteractions: n.pendingInteractions || n.pending_interactions
+        }))) return false;
+        const history = await must("get_chat_history", {
+          session_ids: [id],
+          roles: ["user"],
+          order: "desc",
+          limit: 1,
+          include_rewound: false,
+          include_full_history: false
+        });
+        if (!Array.isArray(history.messages)) return false;
+        const msg = history.messages[0], origin = msg?.agentMeta?.origin;
+        const outcome = msg?.agentMeta?.receipt_status || origin?.receipt_status || origin?.dispatchReceipt?.status || msg?.agentMeta?.dispatchReceipt?.status || msg?.content?.receipt_status;
+        if (outcome && !["done", "passed", "succeeded"].includes(outcome)) return false;
+        if (d.session_id !== id || !available(d) || d.error || d.queued_count !== 0 || d.activity?.phase && phase(d.activity.phase) !== "done" || d.queue_paused) return false;
+        const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
+        const descendants = new Set([...index.values()].filter((c) => c.parentSessionId === id).map((c) => c.id));
+        for (const c of children.filter(available)) {
+          if (!index.has(c.id) || phase(c.phase) !== "done" || c.waiting || c.errored) return false;
+          descendants.add(c.id);
+        }
+        for (const child of descendants) if (!await safe(child, /* @__PURE__ */ new Set([...path, id]))) return false;
+        checked.add(id);
+        return true;
+      };
+      if (!await safe(target)) throw Error();
+      const choices = [];
+      const ordered = merge.rows.slice().sort((a, b) => Number(a.source === lastId) - Number(b.source === lastId));
+      for (const { source: id, title } of ordered) {
+        const t = index.get(id);
+        if (!t.lastActivityAt || !t.title || id === foreground() || t.isCurrent || t.pinned || t.parentSessionId || t.orcaRole === "worker" || protectedRoot(t) || t.source !== "desktop" || !await safe(id)) continue;
+        choices.push({ id, title, stamp: t.lastActivityAt });
+      }
+      if (lastId) {
+        const finalRows = await list("list_sessions", "sessions", sessionQuery);
+        const finalIndex = new Map(finalRows.filter(available).map((s) => [s.id, s]));
+        for (const id of checked) {
+          const s = finalIndex.get(id);
+          if (!s || s.pinned || s.queuedCount || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId) throw Error("Session changed");
+        }
+        for (const s of finalIndex.values()) {
+          if (checked.has(s.parentSessionId) && !checked.has(s.id)) throw Error("New child");
+        }
+        const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: lastId, limit: 100 });
+        if (children.some((c) => available(c) && (!checked.has(c.id) || phase(c.phase) !== "done" || c.waiting || c.errored || c.queuedCount))) throw Error("Children changed");
+      }
+      if (generation() !== epoch) throw Error("Session state changed");
+      return { target, choices, stamp: index.get(target).lastActivityAt };
+    }
+    async function handle(args = {}) {
+      const { action, target, id } = args;
+      const reply = (payload) => ({ ok: true, payload });
+      const fail = () => reply({ code: "UNVERIFIED" });
+      if (action === "read") {
+        if (busy) return fail();
+        if (!args.force && cached && now() - cached.at < 5e3) return reply(cached.view);
+        if (!updating) updating = collect(false, true).then(async ({ view, index }) => {
+          await limited(view.nodes.filter((n) => n.sessionId), async (node) => {
+            Object.assign(node, await overviewRounds(node, index.get(node.sessionId), args.force));
+          });
+          cached = { at: now(), view };
+          return view;
+        }).finally(() => {
+          updating = null;
+        });
+        try {
+          return reply(await updating);
+        } catch {
+          cached = null;
+          return fail();
+        }
+      }
+      if (!local(target) || busy) return fail();
+      busy = true;
+      try {
+        if (updating) await updating;
+        if (action === "preview" || action === "complete") {
+          const old2 = approvals.get(target);
+          approvals.delete(target);
+          const plan = await safePlan(target);
+          if (action === "preview") {
+            approvals.set(target, { plan, at: now() });
+            return reply({ choices: plan.choices });
+          }
+          if (!old2 || now() - old2.at > 6e4 || !plan.choices.length || JSON.stringify(plan) !== JSON.stringify(old2.plan) || JSON.stringify(args.choices) !== JSON.stringify(plan.choices) || plan.choices.some((x) => x.id === foreground())) return fail();
+          const done = [];
+          for (const item of plan.choices) {
+            try {
+              const epoch = generation();
+              const latest = await safePlan(target, item.id);
+              if (!latest.choices.some((x) => JSON.stringify(x) === JSON.stringify(item)) || latest.stamp !== plan.stamp || generation() !== epoch || protectedRoot(item) || foreground() === item.id || now() - old2.at > 6e4) break;
+              const raw2 = await write("complete_sessions", { session_ids: [item.id] });
+              if (!completionReceipt(raw2, item.id).mode) break;
+              done.push(item.id);
+            } catch {
+              break;
+            }
+          }
+          if (done.length === plan.choices.length) recent.delete(target);
+          return reply({ done });
+        }
+        if (action !== "cancel" || !local(args.source) || !id) return fail();
+        const old = cached?.view.merges.find((m) => m.target === target)?.rows.find((x) => x.id === id);
+        if (!old || old.source !== args.source || old.rank !== args.rank) return fail();
+        const { view, index } = await collect();
+        if (view.partial || !index.get(target)?.verified) return fail();
+        const row = view.merges.find((m) => m.target === target)?.rows.find((x) => x.id === id);
+        if (!row || row.source !== old.source || row.rank !== old.rank || !row.canCancel) return fail();
+        const fresh = await must("list_session_queue", { session_id: target });
+        const control = queueRows(fresh, index)?.find((x) => x.id === id);
+        if (fresh.session_id !== target || !control || control.source !== old.source || control.rank !== old.rank || !control.canCancel) return fail();
+        const raw = await write("cancel_session_queued_message", { session_id: target, queued_message_id: id });
+        const result = raw?.structuredContent || JSON.parse(raw?.content?.[0]?.text || "{}");
+        return !raw?.isError && result.ok !== false && result.cancelled === true ? reply({ changed: true }) : fail();
+      } catch {
+        return fail();
+      } finally {
+        busy = false;
+        cached = null;
+      }
+    }
+    return handle;
+  }
+
   // src/flow/humanizer.js
   var DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
   var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -49,8 +638,8 @@
   var MODEL_CODE_RE = /\b(?:claude-[a-z0-9._-]+|gpt-[a-z0-9._-]+|gemini-[a-z0-9._-]+|o[134]-[a-z0-9._-]+|deepseek-[a-z0-9._-]+|qwen[0-9a-z._-]+|glm-[a-z0-9._-]+)\b/gi;
   var RAW_TOOL_TOKEN_RE = /\b(?:read_file|write_file|edit_file|run_command|exec_command|grep_search|find_by_name|list_dir|view_file|apply_patch|replace_file_content|multi_replace_file_content|search_web|send_to_lead|send_to_worker|send_to_session|create_worker|create_workers|list_workers|start_team|invoke_subagent|spawn_agent|run_workflow|get_chat_history|get_task_digest|mcp_[a-z0-9_]+|cindy_[a-z0-9_]+)\b/gi;
   var BRACKET_TAG_RE = /\[(?:From Orca Worker[^\]]*|From Subagent[^\]]*|Subagent[^\]]*|Auto-bridged[^\]]*|flow [^\]]*|af-launch [^\]]*)\]|〔来自伙伴「[^」]+」〕/gi;
-  function clipChars(str, maxLen) {
-    const clean = String(str || "").replace(/\s+/g, " ").trim();
+  function clipChars(str2, maxLen) {
+    const clean = String(str2 || "").replace(/\s+/g, " ").trim();
     if (!clean) return "";
     if (clean.length <= maxLen) return clean;
     return `${clean.slice(0, Math.max(1, maxLen - 1)).trim()}\u2026`;
@@ -103,125 +692,58 @@
     const parts = cleaned.split(/[:/]|__/).filter(Boolean);
     return (parts[parts.length - 1] || cleaned).toLowerCase();
   }
-  function isDocPath(p) {
-    return typeof p === "string" && DOC_EXT_RE.test(p.trim());
-  }
   function humanizeToolAction(rawToolName, inputObj = {}, locale = "zh-CN") {
+    const en = String(locale).toLowerCase().startsWith("en");
+    const input = typeof inputObj === "string" ? { code: inputObj } : inputObj || {};
+    const action = toolPhrase(rawToolName, input, en);
+    if (action) {
+      const detail = en ? action : /^(?:已|正在|等待)/.test(action) ? action : "\u6B63\u5728" + action;
+      return { short: clipChars(action, en ? 28 : 10), detail, action: clipChars(action, 48) };
+    }
+    return teamAction(rawToolName, locale);
+  }
+  function teamAction(rawToolName, locale) {
     const isEn = String(locale || "").toLowerCase().startsWith("en");
-    const key = shortToolKey(rawToolName);
-    const inp = inputObj && typeof inputObj === "object" ? inputObj : {};
-    const targetPath = String(
-      inp.path || inp.Path || inp.file_path || inp.TargetFile || inp.AbsolutePath || ""
-    ).trim();
-    const baseName = targetPath ? targetPath.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "" : "";
-    const docTarget = isDocPath(targetPath);
-    if (key === "read" || key === "read_file" || key === "view_file" || key === "view_file_outline" || key === "view_code_item") {
-      return {
-        short: isEn ? "Reviewing files" : docTarget ? "\u5BA1\u9605\u6587\u7A3F\u7EC6\u8282" : "\u6838\u5BF9\u6587\u4EF6\u7EC6\u8282",
-        detail: isEn ? baseName ? `Reviewing ${baseName} to align details.` : "Reviewing project files and references." : baseName ? `\u6B63\u5728\u67E5\u9605\u300A${baseName}\u300B\uFF0C\u6838\u5BF9\u5173\u952E\u5185\u5BB9\u4E0E\u4E0A\u4E0B\u6587\u3002` : "\u6B63\u5728\u67E5\u9605\u76F8\u5173\u8D44\u6599\u4E0E\u6587\u4EF6\u7EC6\u8282\u3002"
-      };
-    }
-    if (key === "edit" || key === "edit_file" || key === "write" || key === "write_file" || key === "apply_patch" || key === "replace_file_content" || key === "multi_replace_file_content" || key === "patch_document") {
-      const isWrite = key.includes("write");
-      if (docTarget) {
-        return {
-          short: isEn ? isWrite ? "Drafting doc" : "Revising doc" : isWrite ? "\u64B0\u5199\u65B0\u6587\u7A3F" : "\u4FEE\u8BA2\u6587\u7A3F\u5185\u5BB9",
-          detail: isEn ? `${isWrite ? "Drafting" : "Revising"} ${baseName}.` : `\u6B63\u5728${isWrite ? "\u64B0\u5199" : "\u4FEE\u8BA2"}\u300A${baseName}\u300B\u7684\u5185\u5BB9\u4E0E\u6392\u7248\u3002`
-        };
-      }
-      return {
-        short: isEn ? isWrite ? "Creating file" : "Updating work" : isWrite ? "\u751F\u6210\u4EA7\u51FA\u6587\u4EF6" : "\u8C03\u6574\u5B9E\u73B0\u7EC6\u8282",
-        detail: isEn ? baseName ? `Updating ${baseName}.` : "Updating project deliverables." : baseName ? `\u6B63\u5728\u66F4\u65B0\u300A${baseName}\u300B\u7684\u6539\u52A8\u5185\u5BB9\u3002` : "\u6B63\u5728\u4FEE\u6539\u5E76\u5B8C\u5584\u5F53\u524D\u4EA7\u51FA\u5185\u5BB9\u3002"
-      };
-    }
-    if (key === "bash" || key === "run_command" || key === "exec_command" || key === "shell" || key === "terminal_start" || key === "terminal_write") {
-      const cmd = String(inp.command || inp.CommandLine || inp.cmd || "").toLowerCase();
-      if (/\b(?:test|pytest|vitest|jest|mocha|check)\b/.test(cmd)) {
-        return {
-          short: isEn ? "Running checks" : "\u6267\u884C\u6D4B\u8BD5\u9A8C\u6536",
-          detail: isEn ? "Running automated checks to verify quality." : "\u6B63\u5728\u8FD0\u884C\u81EA\u52A8\u5316\u68C0\u67E5\uFF0C\u786E\u8BA4\u6539\u52A8\u7A33\u5B9A\u65E0\u56DE\u5F52\u3002"
-        };
-      }
-      if (/\b(?:build|bundle|pack|compile|tsc|vite|esbuild)\b/.test(cmd)) {
-        return {
-          short: isEn ? "Building output" : "\u6267\u884C\u6821\u9A8C\u6784\u5EFA",
-          detail: isEn ? "Building and validating the deliverable package." : "\u6B63\u5728\u7F16\u8BD1\u6253\u5305\u5E76\u6838\u9A8C\u6700\u65B0\u4EA7\u7269\u3002"
-        };
-      }
-      if (/\b(?:screenshot|playwright|chrome|ffmpeg|render)\b/.test(cmd)) {
-        return {
-          short: isEn ? "Rendering preview" : "\u6E32\u67D3\u9884\u89C8\u6838\u9A8C",
-          detail: isEn ? "Rendering preview assets for visual inspection." : "\u6B63\u5728\u6E32\u67D3\u6700\u65B0\u9884\u89C8\u6548\u679C\u4EE5\u4FBF\u590D\u6838\u68C0\u67E5\u3002"
-        };
-      }
-      return {
-        short: isEn ? "Running check" : "\u6267\u884C\u672C\u5730\u6838\u9A8C",
-        detail: isEn ? "Executing verification steps in the workspace." : "\u6B63\u5728\u672C\u5730\u6267\u884C\u6821\u9A8C\u4E0E\u73AF\u5883\u68C0\u67E5\u6B65\u9AA4\u3002"
-      };
-    }
-    if (key === "grep" || key === "grep_search" || key === "find" || key === "glob" || key === "find_by_name" || key === "ls" || key === "list_dir") {
-      return {
-        short: isEn ? "Searching repo" : "\u68C0\u7D22\u9879\u76EE\u8D44\u6599",
-        detail: isEn ? "Searching the workspace for relevant files and clues." : "\u6B63\u5728\u68B3\u7406\u76EE\u5F55\u7ED3\u6784\u5E76\u5B9A\u4F4D\u5173\u8054\u6587\u4EF6\u3002"
-      };
-    }
-    if (key === "search_web" || key === "browser" || key === "fetch") {
-      return {
-        short: isEn ? "Researching web" : "\u68C0\u7D22\u53C2\u8003\u8D44\u6599",
-        detail: isEn ? "Gathering external references and live information." : "\u6B63\u5728\u8054\u7F51\u68C0\u7D22\u5916\u90E8\u53C2\u8003\u8D44\u6599\u4E0E\u6700\u65B0\u4FE1\u606F\u3002"
-      };
-    }
-    if (key === "invoke_subagent" || key === "spawn_agent" || key === "agent" || key === "task" || key === "subtask") {
+    const key2 = shortToolKey(rawToolName);
+    if (key2 === "invoke_subagent" || key2 === "spawn_agent" || key2 === "agent" || key2 === "task" || key2 === "subtask") {
       return {
         short: isEn ? "Splitting subtask" : "\u62C6\u5206\u5E76\u884C\u5B50\u6D3B",
         detail: isEn ? "Delegating parallel helper subtasks to speed up delivery." : "\u6B63\u5728\u62C6\u5206\u72EC\u7ACB\u5B50\u4EFB\u52A1\u5E76\u884C\u52A0\u901F\u63A8\u8FDB\u3002"
       };
     }
-    if (key === "send_to_session") {
+    if (key2 === "send_to_session") {
       return {
         short: isEn ? "Dispatching ticket" : "\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355",
         detail: isEn ? "Handing off work to an independent ticket or collaborator session." : "\u6B63\u5728\u6D3E\u53D1\u72EC\u7ACB\u5DE5\u5355\u6216\u8DE8\u4F1A\u8BDD\u534F\u540C\u4EFB\u52A1\u3002"
       };
     }
-    if (key === "run_workflow") {
+    if (key2 === "run_workflow") {
       return {
         short: isEn ? "Running workflow" : "\u8FD0\u884C\u7F16\u6392\u6D41\u7A0B",
         detail: isEn ? "Running a multi-step automated workflow script." : "\u6B63\u5728\u8FD0\u884C\u591A\u9636\u6BB5\u7F16\u6392\u5DE5\u4F5C\u6D41\u811A\u672C\u3002"
       };
     }
-    if (key === "swarm") {
+    if (key2 === "swarm") {
       return {
         short: isEn ? "Coordinating swarm" : "\u62C9\u8D77\u5E76\u884C\u8702\u7FA4",
         detail: isEn ? "Spawning parallel swarm workers to divide the workload." : "\u6B63\u5728\u62C9\u8D77\u5E76\u884C\u8702\u7FA4\u6210\u5458\u5206\u7247\u63A8\u8FDB\u3002"
       };
     }
-    if (key === "create_worker" || key === "create_workers" || key === "start_team" || key === "send_to_worker") {
+    if (key2 === "create_worker" || key2 === "create_workers" || key2 === "start_team" || key2 === "send_to_worker") {
       return {
         short: isEn ? "Coordinating team" : "\u62C6\u6D3E\u6210\u5458\u63A8\u8FDB",
         detail: isEn ? "Assigning and coordinating team members across stages." : "\u6B63\u5728\u7EDF\u7B79\u5206\u5DE5\u5E76\u5411\u6210\u5458\u6D3E\u53D1\u6267\u884C\u4EFB\u52A1\u3002"
       };
     }
-    if (key === "send_to_lead") {
+    if (key2 === "send_to_lead") {
       return {
         short: isEn ? "Submitting report" : "\u6C47\u603B\u63D0\u4EA4\u8FDB\u5C55",
         detail: isEn ? "Organizing deliverables and reporting back to Lead." : "\u6B63\u5728\u6C47\u603B\u9636\u6BB5\u4EA7\u51FA\u4E0E\u9A8C\u8BC1\u7ED3\u679C\u5E76\u63D0\u4EA4\u6C47\u62A5\u3002"
       };
     }
-    if (key.includes("sound") || key.includes("audio")) {
-      return {
-        short: isEn ? "Tuning audio" : "\u7B5B\u9009\u8C03\u6821\u97F3\u9891",
-        detail: isEn ? "Selecting and balancing audio tracks." : "\u6B63\u5728\u7B5B\u9009\u7D20\u6750\u5E76\u7CBE\u7EC6\u8C03\u6821\u97F3\u9891\u5C42\u6B21\u3002"
-      };
-    }
-    if (key.includes("image") || key.includes("design")) {
-      return {
-        short: isEn ? "Crafting visuals" : "\u6253\u78E8\u89C6\u89C9\u65B9\u6848",
-        detail: isEn ? "Refining visual layout and design output." : "\u6B63\u5728\u751F\u6210\u4E0E\u6253\u78E8\u89C6\u89C9\u5448\u73B0\u65B9\u6848\u3002"
-      };
-    }
     return {
-      short: isEn ? "Working on task" : "\u63A8\u8FDB\u5F53\u524D\u4EFB\u52A1",
-      detail: isEn ? "Actively processing the assigned task." : "\u6B63\u5728\u6309\u76EE\u6807\u7A33\u6B65\u63A8\u8FDB\u5F53\u524D\u4EFB\u52A1\u3002"
+      short: isEn ? "Team action" : "\u6267\u884C\u534F\u540C\u64CD\u4F5C",
+      detail: isEn ? "Coordinating team activity." : "\u6B63\u5728\u534F\u8C03\u534F\u540C\u6210\u5458\u7684\u5DE5\u4F5C\u3002"
     };
   }
   function formatDescendantOverview(dc, locale = "zh-CN", prefix = true) {
@@ -303,7 +825,7 @@
     }
     if (!archived && (phase === "running" || runtimeState === "running")) {
       if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
-      return isEn ? "In progress" : "\u6B63\u5728\u63A8\u8FDB\u4EFB\u52A1";
+      return isEn ? "Running" : "\u6267\u884C\u4E2D";
     }
     if (phase === "interrupted" || runtimeState === "interrupted" || outcome === "interrupted" || outcome === "cancelled") {
       return outcome === "cancelled" ? isEn ? "Cancelled" : "\u5DF2\u53D6\u6D88" : isEn ? "Interrupted" : "\u5DF2\u4E2D\u65AD";
@@ -350,7 +872,7 @@
       }
       if (node?.liveToolHuman?.detail) return clipChars(node.liveToolHuman.detail, 48);
       if (goal) return clipChars(isEn ? `Working on: ${goal}` : `\u6B63\u5728\u63A8\u8FDB\uFF1A${goal}`, 48);
-      return isEn ? "Working on assigned deliverables." : "\u6B63\u5728\u6309\u5206\u5DE5\u76EE\u6807\u63A8\u8FDB\u5F53\u524D\u4EA7\u51FA\u3002";
+      return isEn ? "No progress update yet." : "\u5C1A\u65E0\u53EF\u663E\u793A\u7684\u9636\u6BB5\u8BF4\u660E\u3002";
     }
     if (!archived && (phase === "waiting" || runtimeState === "waiting")) {
       const out = extractSubstantiveSummary(node?.latestOutputRaw || "", node?.latestDispatchRaw || "", 48, locale);
@@ -640,10 +1162,10 @@
       ]
     }
   ];
-  function safeJsonParse(str) {
-    if (typeof str !== "string") return null;
+  function safeJsonParse(str2) {
+    if (typeof str2 !== "string") return null;
     try {
-      return JSON.parse(str);
+      return JSON.parse(str2);
     } catch {
       return null;
     }
@@ -1056,24 +1578,26 @@
     }
     return "";
   }
+  function reviewEnvelope(meta) {
+    const value = meta?.autoReviewUserText;
+    return value !== null && typeof value === "object" ? value : null;
+  }
+  function excludedTurn(msg) {
+    if (msg?.role !== "user") return true;
+    const meta = msg.agentMeta;
+    const origin = meta?.origin;
+    const review = reviewEnvelope(meta);
+    const body = typeof msg.content === "string" ? msg.content : msg.content?.text || msg.content?.content || "";
+    return Boolean(
+      structuredReceiptStatus(msg) || meta?.dispatchReceipt || origin?.dispatchReceipt || origin?.reportOutcome || origin?.reportSummary || meta?.senderConversationId || meta?.scheduled || meta?.isScheduled || meta?.cron || meta?.timer || ["scheduler", "scheduled", "cron", "timer", "subagent", "agent", "system", "hook", "automation"].includes(origin?.kind) || review?.kind === "scheduled-continuation" || review?.interrupted || origin?.role === "worker" || origin?.orcaRole === "worker" || msg.content?.orcaSource === "worker" || receiptHeader(body) || /^\s*\[(?:From Orca Worker|(?:From )?Subagent|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(body)
+    );
+  }
   function isRealHumanUserMessage(msg) {
-    if (!msg || msg.role !== "user") return false;
-    if (extractWorkerReportInfos(msg).length > 0) return false;
-    const meta = msg.agentMeta && typeof msg.agentMeta === "object" ? msg.agentMeta : null;
-    const origin = meta?.origin && typeof meta.origin === "object" ? meta.origin : null;
-    const originKind = String(origin?.kind || "").toLowerCase();
-    if (originKind && !["user", "human", "chat", "im", "feishu", "wechat", "discord", "desktop", "mobile"].includes(originKind)) {
-      return false;
-    }
-    if (meta?.isScheduled || meta?.scheduled || meta?.cron || meta?.timer || meta?.autoReviewUserText) {
-      return false;
-    }
-    const rawText = typeof msg.content === "string" ? msg.content : typeof msg.content?.content === "string" ? msg.content.content : typeof msg.content?.text === "string" ? msg.content.text : "";
-    const head = String(rawText || "").trimStart();
-    if (/^\[(?:From Orca|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(head)) {
-      return false;
-    }
-    return true;
+    if (excludedTurn(msg) || reviewEnvelope(msg.agentMeta) || extractWorkerReportInfos(msg).length) return false;
+    const originKind = String(msg.agentMeta?.origin?.kind || "").toLowerCase();
+    if (originKind && !["user", "human", "chat", "im", "feishu", "wechat", "discord", "desktop", "mobile"].includes(originKind)) return false;
+    const body = typeof msg.content === "string" ? msg.content : msg.content?.text || msg.content?.content || "";
+    return msg.content?.orcaSource !== "lead" && !/^\s*\[From Orca\b/i.test(body);
   }
   function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), protectedIds = null } = {}) {
     if (!node || node.kind === "lead") return false;
@@ -1219,7 +1743,7 @@
     const origin = meta?.origin;
     const content = first?.content;
     const body = typeof content === "string" ? content : content?.content || content?.text || "";
-    const auto = meta?.autoReviewUserText?.request;
+    const auto = reviewEnvelope(meta)?.request;
     const prior = priorDispatches(messages, index, scope);
     const creator = findCanonical(index, scope, digest?.creator_bot_id || self?.creatorBotId);
     const creatorHit = creator && parent(creator.id, creator.title);
@@ -1274,22 +1798,26 @@
     return { id, name, description, builtin: Boolean(raw?.builtin), roles };
   }
   function isDispatchTurn(m) {
-    const meta = m?.agentMeta;
-    const origin = meta?.origin;
-    if (m?.role !== "user" || structuredReceiptStatus(m) || meta?.dispatchReceipt || origin?.dispatchReceipt || meta?.scheduled || meta?.isScheduled || meta?.cron || meta?.timer) return false;
-    if (meta?.autoReviewUserText) return Boolean(meta.autoReviewUserText.request?.delegatedText);
+    if (excludedTurn(m)) return false;
+    const origin = m.agentMeta?.origin;
+    const review = reviewEnvelope(m.agentMeta);
     const body = typeof m.content === "string" ? m.content : m.content?.text || m.content?.content || "";
-    if (origin?.role === "lead" || origin?.orcaRole === "lead" || /^\s*\[From Orca Lead\]/i.test(body)) return true;
-    return origin?.role !== "worker" && origin?.orcaRole !== "worker" && !origin?.workerId && !/^\s*\[(?:From Orca Worker|Auto-bridged|Scheduled|Cron|Timer|UI_ACTION_TRIGGER|System)\b/i.test(body);
+    if (origin?.role === "lead" || origin?.orcaRole === "lead" || m.content?.orcaSource === "lead" || /^\s*\[From Orca Lead\]/i.test(body)) return true;
+    if (origin?.workerId) return false;
+    if (review) {
+      if (review.request?.delegatedText) return true;
+      return review.kind === "agent-request" && !review.request && ["session", "ticket", "partner"].includes(origin?.kind) && !!origin.senderSessionId;
+    }
+    return !origin?.kind || ["session", "ticket", "partner", "orca", "user", "human", "chat", "im", "feishu", "wechat", "discord", "desktop", "mobile"].includes(origin.kind);
   }
   var BoundedMap = class extends Map {
     constructor(limit = 256) {
       super();
       this.limit = limit;
     }
-    set(key, value) {
-      this.delete(key);
-      super.set(key, value);
+    set(key2, value) {
+      this.delete(key2);
+      super.set(key2, value);
       if (this.size > this.limit) this.delete(this.keys().next().value);
       return this;
     }
@@ -1331,6 +1859,7 @@
     const liveTaskState = new BoundedMap(512);
     const liveWorkerTrail = new BoundedMap(512);
     let indexGeneration = 0;
+    let overviewGeneration = 0;
     let sessionIndexCache = {
       map: /* @__PURE__ */ new Map(),
       fetchedAt: 0,
@@ -1646,6 +2175,7 @@
       }
     }
     function handleCompanionsChanged(msg) {
+      overviewGeneration++;
       if (!msg || msg.type !== "companions-changed" || !hasCompanionsApi() || companionsState.denied) return;
       if (companionsState.subscriptionId && msg.subscriptionId && msg.subscriptionId !== companionsState.subscriptionId) {
         return;
@@ -1694,14 +2224,14 @@
       if (!c?.host || typeof c.host.call !== "function") {
         throw new Error("Host history capability unavailable.");
       }
-      const key = JSON.stringify([server, toolName, args, toolName === "list_sessions" ? indexGeneration : revisionFor(args.session_id || args.session_ids?.[0])]);
-      if (reads.has(key)) return reads.get(key);
+      const key2 = JSON.stringify([server, toolName, args, toolName === "list_sessions" ? indexGeneration : revisionFor(args.session_id || args.session_ids?.[0])]);
+      if (reads.has(key2)) return reads.get(key2);
       const request = Promise.resolve().then(() => c.host.call(server, toolName, args)).then(unpackHostCall);
-      reads.set(key, request);
+      reads.set(key2, request);
       try {
         return await request;
       } finally {
-        if (reads.get(key) === request) reads.delete(key);
+        if (reads.get(key2) === request) reads.delete(key2);
       }
     }
     async function fetchDigest(scopedSessionId, force = false) {
@@ -1771,7 +2301,7 @@
             } else if (m.role === "tool_use") {
               if (extractNormalizedToolCall(m.content)) hasCollabDispatches = true;
               const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || "tool";
-              const inp = m.content?.input && typeof m.content.input === "object" ? m.content.input : {};
+              const inp = toolInput(m.content);
               const human = humanizeToolAction(rawName, inp);
               latestTool = { rawName, input: inp, human, tsMs: parseTimestampMs(m.createdAt) };
               const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || "";
@@ -2883,9 +3413,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const returnPairs = /* @__PURE__ */ new Map();
       for (const ev of events) {
         if (!ev.stamp || !ev.stamp.ref || ev.stamp.kind !== "return" || !ev.workerId) continue;
-        const key = `${ev.stamp.feature}::${ev.stamp.ref}`;
-        if (!returnPairs.has(key)) returnPairs.set(key, { fromIds: /* @__PURE__ */ new Set(), toIds: /* @__PURE__ */ new Set() });
-        const bucket = returnPairs.get(key);
+        const key2 = `${ev.stamp.feature}::${ev.stamp.ref}`;
+        if (!returnPairs.has(key2)) returnPairs.set(key2, { fromIds: /* @__PURE__ */ new Set(), toIds: /* @__PURE__ */ new Set() });
+        const bucket = returnPairs.get(key2);
         if (ev.kind === "report") bucket.fromIds.add(ev.workerId);
         if (ev.kind === "dispatch") bucket.toIds.add(ev.workerId);
       }
@@ -3243,7 +3773,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       leadNode.shortStatus = buildNodeShortStatus(leadNode, locale);
       leadNode.cardSummary = leadNode.shortStatus;
       leadNode.humanSummary = buildNodeHumanSummary(leadNode, locale);
-      const windowHumanRounds = messages.filter(isRealHumanUserMessage).length;
+      const windowHumanRounds = messages.filter(upstream ? isDispatchTurn : isRealHumanUserMessage).length;
       const leadRoundCount = Math.max(1, windowHumanRounds, Number(leadRoundMeta?.minRounds || 0));
       const leadRoundCountAtLeast = Boolean(leadRoundMeta?.atLeast);
       return {
@@ -3299,6 +3829,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       };
     }
     function handleHostEvent(msg) {
+      overviewGeneration++;
       if (!msg) return;
       if (msg.dropped && msg.dropped > 0) {
         openingBySession.clear();
@@ -3364,7 +3895,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const toolKey = shortToolKey(rawName);
         const now = getNow();
         if (eventType === "tool_use" && rawName) {
-          const human = humanizeToolAction(rawName, payload.input);
+          const human = humanizeToolAction(rawName, toolInput(payload));
           liveToolActivity.set(sid, { toolName: toolKey, human, inFlight: true, updatedAt: now });
           const trail = liveWorkerTrail.get(sid) || [];
           trail.push({ label: toolKey, human, raw: rawName, tsMs: now, error: false });
@@ -3471,8 +4002,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         roundsAtLeastBySession.set(sid, false);
         return;
       }
-      const seen = /* @__PURE__ */ new Set();
-      let count = 0, cursor, pages = 0, truncated = false;
+      const seen = /* @__PURE__ */ new Set(), inputs = /* @__PURE__ */ new Set();
+      let cursor, pages = 0, truncated = false;
       try {
         do {
           pages += 1;
@@ -3489,7 +4020,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
             truncated = true;
             break;
           }
-          count += r.data.messages.filter(isDispatchTurn).length;
+          for (const m of r.data.messages) {
+            if (isDispatchTurn(m)) inputs.add(m.id || m.clientId || m);
+          }
           const hasMore = r.data.hasMore !== false;
           cursor = hasMore ? r.data.nextCursor || null : null;
           if (hasMore && !cursor) {
@@ -3503,7 +4036,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           if (cursor) seen.add(cursor);
         } while (cursor);
         const prevMax = roundsBySession.get(sid) || 0;
-        roundsBySession.set(sid, Math.max(prevMax, count, activity?.userTurnCount || 0));
+        roundsBySession.set(sid, Math.max(prevMax, inputs.size, activity?.userTurnCount || 0));
         roundsAtLeastBySession.set(sid, truncated);
       } catch {
         roundsAtLeastBySession.set(sid, true);
@@ -4685,6 +5218,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
       let earliestTs = 0;
       let latestUserTs = 0;
       let userRoundCount = 0;
+      const tree = sessionCaches.get(scope.scopedId)?.lastSnapshot;
+      const ownLead = tree?.lead?.sessionId === scope.scopedId && !tree.upstreamSession ? tree.lead : null;
+      const countInput = ownLead ? isRealHumanUserMessage : isDispatchTurn;
       for (let i = 0; i < rawMsgs.length; i++) {
         const m = rawMsgs[i];
         if (!m) continue;
@@ -4692,9 +5228,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         if (tsMs > 0 && (!earliestTs || tsMs < earliestTs)) earliestTs = tsMs;
         const mid = String(m.id || `m-${i}`);
         if (m.role === "user") {
-          if (isDispatchTurn(m)) userRoundCount += 1;
+          if (countInput(m)) userRoundCount += 1;
           const rawTxt = typeof m.content === "string" ? m.content : typeof m.content?.content === "string" ? m.content.content : typeof m.content?.text === "string" ? m.content.text : "";
-          const cleaned = cleanFeedUserText(rawTxt);
+          const cleaned = visibleText(cleanFeedUserText(rawTxt));
           if (!cleaned) continue;
           if (tsMs > latestUserTs) latestUserTs = tsMs;
           const fullText = cleaned;
@@ -4703,23 +5239,24 @@ ${String(tasks[i] || "")}`.trim() : brief;
           items.push({ id: mid, kind: "user", preview, fullText, truncated, tsMs });
         } else if (m.role === "assistant") {
           const rawTxt = typeof m.content === "string" ? m.content : typeof m.content?.text === "string" ? m.content.text : "";
-          const cleaned = cleanFeedAssistantText(rawTxt);
+          const cleaned = visibleText(cleanFeedAssistantText(rawTxt));
           if (!cleaned) continue;
           const msgDocs = extractDocPathsFromText(cleaned, workingDir);
           for (const dp of msgDocs) pushDoc(dp);
           items.push({ id: mid, kind: "assistant", text: cleaned, docPaths: msgDocs.slice(0, 3), tsMs });
         } else if (m.role === "tool_use") {
-          const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || "tool";
-          const inp = m.content?.input && typeof m.content.input === "object" ? m.content.input : {};
+          const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || m.toolName || "tool";
+          const inp = toolInput(m.content);
+          if (!inp.toolSummary) inp.toolSummary = m.toolSummary || m.agentMeta?.toolSummary;
           const human = humanizeToolAction(rawName, inp, locale);
           const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || "";
-          for (const dp of extractDocPathsFromText(String(pCand), workingDir)) pushDoc(dp);
-          const step = { label: human.short, detail: human.detail, tsMs };
+          if (safeBase(pCand)) for (const dp of extractDocPathsFromText(String(pCand), workingDir)) pushDoc(dp);
+          const step = { label: human.short, action: human.action || human.short, detail: human.detail, tsMs };
           const prev = items[items.length - 1];
           if (prev && prev.kind === "tools") {
             prev.steps.push(step);
             prev.count = prev.steps.length;
-            prev.latestShort = step.label;
+            prev.latestShort = step.action;
             prev.latestDetail = step.detail;
             prev.tsMs = tsMs || prev.tsMs;
           } else {
@@ -4727,7 +5264,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
               id: `tools-${mid}`,
               kind: "tools",
               count: 1,
-              latestShort: step.label,
+              latestShort: step.action,
               latestDetail: step.detail,
               steps: [step],
               tsMs
@@ -4735,7 +5272,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           }
         } else if (m.role === "error") {
           const errStr = typeof m.content === "string" ? m.content : m.content?.message || "";
-          const cleanErr = sanitizeHumanText(errStr, 260) || (isEn ? "Execution encountered an issue." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u67E5\u770B\u3002");
+          const cleanErr = sanitizeHumanText(visibleText(errStr), 260) || (isEn ? "Execution encountered an issue." : "\u6267\u884C\u9047\u5230\u5F02\u5E38\uFF0C\u5EFA\u8BAE\u76F4\u8FBE\u4F1A\u8BDD\u67E5\u770B\u3002");
           items.push({ id: mid, kind: "error", text: cleanErr, tsMs });
         }
       }
@@ -4743,13 +5280,27 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const liveAction = !isArchived && phase === "running" ? liveTool?.inFlight ? liveTool.human.detail : isEn ? "Generating response\u2026" : "\u6B63\u5728\u751F\u6210\u56DE\u590D\u2026" : "";
       let contentStamp = 0;
       for (const ch of JSON.stringify(items)) contentStamp = contentStamp * 31 + ch.charCodeAt(0) | 0;
-      const pendingQuestion = isArchived ? "" : extractPendingQuestion(digest, liveSt);
-      const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
-      const effectivePhase = !isArchived && pendingInteractions.length > 0 && phase !== "error" && phase !== "stopped" && phase !== "interrupted" ? "waiting" : phase;
+      const pendingQuestion = isArchived ? "" : visibleText(extractPendingQuestion(digest, liveSt));
+      const runtime = liveSt?.state;
+      const reason = visibleText([
+        runtime?.error?.message,
+        runtime?.error,
+        runtime?.blockedReason,
+        runtime?.blocked_reason,
+        digest?.error?.message,
+        digest?.error,
+        digest?.blocked_reason,
+        digest?.blockedReason
+      ].find((value) => typeof value === "string" && value.trim())).slice(0, 240);
+      const blocked = [digest?.phase, runtime?.phase, runtime?.activity?.phase, runtime?.status, digest?.receipt_status].some((value) => String(value || "").toLowerCase() === "blocked");
+      const activeAction = liveTool?.inFlight ? liveTool.human.action || liveTool.human.short : "";
+      const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle }).map((item) => ({ ...item, title: visibleText(item.title) }));
+      const effectivePhase = blocked ? "blocked" : !isArchived && pendingInteractions.length > 0 && phase !== "error" && phase !== "stopped" && phase !== "interrupted" ? "waiting" : phase;
       const effectiveRuntimeState = ["running", "waiting", "queued", "stopped", "interrupted"].includes(effectivePhase) ? effectivePhase : "idle";
-      const feedRoundCount = Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount);
+      const knownRounds = ownLead?.roundCount ?? roundsBySession.get(scope.scopedId);
+      const feedRoundCount = Math.max(1, knownRounds || 0, userRoundCount);
       const feedRoundCountAtLeast = Boolean(
-        roundsAtLeastBySession.get(scope.scopedId) || !roundsBySession.has(scope.scopedId) && histRes.data.hasMore === true
+        (ownLead ? ownLead.roundCountAtLeast : roundsAtLeastBySession.get(scope.scopedId)) || knownRounds == null && histRes.data.hasMore === true
       );
       const feedSignature = [
         role,
@@ -4758,6 +5309,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         feedRoundCountAtLeast ? "1" : "0",
         sessionUrl,
         effectivePhase,
+        reason,
+        blocked,
+        activeAction,
         outcome || "",
         liveAction,
         items.length,
@@ -4784,6 +5338,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         modelDisplay,
         startedAt,
         liveAction,
+        reason,
+        blocked,
+        activeAction,
         sessionUrl,
         docPaths,
         items,
@@ -4817,8 +5374,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         })
       ]);
       if (dRes.ok && Array.isArray(dRes.data?.devices) && dRes.data.devices.length > 0) {
-        const local = dRes.data.devices.find((d) => d.local && d.deviceId && d.deviceId !== "local");
-        if (local) localDeviceId = local.deviceId;
+        const local2 = dRes.data.devices.find((d) => d.local && d.deviceId && d.deviceId !== "local");
+        if (local2) localDeviceId = local2.deviceId;
         devices = dRes.data.devices.map((d) => ({
           deviceId: d.deviceId,
           deviceName: d.deviceName || d.deviceId,
@@ -4915,12 +5472,12 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const recordParentChild = (parentId, childId) => {
         if (!parentId || !childId) return;
         const pParsed = parseScopedSessionId(parentId);
-        for (const key of [pParsed.scopedId]) {
-          if (!key) continue;
-          let set = activeChildrenByParent.get(key);
+        for (const key2 of [pParsed.scopedId]) {
+          if (!key2) continue;
+          let set = activeChildrenByParent.get(key2);
           if (!set) {
             set = /* @__PURE__ */ new Set();
-            activeChildrenByParent.set(key, set);
+            activeChildrenByParent.set(key2, set);
           }
           set.add(childId);
         }
@@ -5485,7 +6042,74 @@ ${String(tasks[i] || "")}`.trim() : brief;
         };
       }
     }
+    const overviewRoundCache = new BoundedMap(256);
+    async function overviewRounds(node, meta, force) {
+      const sid = node.sessionId;
+      const human = !node.ticketOrigin && !meta.parentSessionId && !isOrcaMember(meta);
+      const stamp = JSON.stringify([human, meta.latestInputId || [meta.userSendAt, meta.messageCount, meta.lastActivityAt, revisionFor(sid)]]);
+      const old = overviewRoundCache.get(sid);
+      if (!force && old?.stamp === stamp && !old.result.roundCountAtLeast) return old.result;
+      const seen = /* @__PURE__ */ new Set(), cursors = /* @__PURE__ */ new Set();
+      let cursor, truncated = false;
+      const matches = human ? isRealHumanUserMessage : isDispatchTurn;
+      try {
+        do {
+          const r = await hostCall("cindy_helper", "get_chat_history", {
+            session_ids: [sid],
+            roles: ["user"],
+            order: "desc",
+            limit: 120,
+            include_rewound: false,
+            include_full_history: false,
+            ...cursor ? { cursor } : {}
+          });
+          if (!r.ok || !Array.isArray(r.data?.messages)) throw Error("Incomplete history");
+          for (const m of r.data.messages) {
+            if (matches(m)) seen.add(m.id || m.clientId || m);
+          }
+          cursor = r.data.nextCursor || r.data.next_cursor;
+          if (r.data.hasMore === false || !r.data.hasMore && !cursor) break;
+          if (isCompanionRoot(meta) || !cursor || cursors.has(cursor) || cursors.size + 1 >= MAX_TURN_COUNT_PAGES) {
+            truncated = true;
+            break;
+          }
+          cursors.add(cursor);
+        } while (cursor);
+      } catch {
+        truncated = true;
+      }
+      const prior = human ? sessionCaches.get(sid)?.maxObservedLeadRounds : roundsBySession.get(sid);
+      const result = { roundCount: Math.max(1, seen.size, prior || 0), roundCountAtLeast: truncated };
+      overviewRoundCache.set(sid, { stamp, result });
+      return result;
+    }
+    const handleFlowOverview = createOverview({
+      overviewRounds,
+      async firstDispatch(id) {
+        const first = await openingMessage(id);
+        if (!isDispatchTurn(first) || !["session", "ticket"].includes(first.agentMeta?.origin?.kind)) return "";
+        return dispatchSource(first);
+      },
+      read: (tool, args) => hostCall("cindy_helper", tool, args),
+      write: (tool, args) => getCindy().host.call("cindy_helper", tool, args),
+      phase: mapPhaseString,
+      limited: mapLimited,
+      now: getNow,
+      foreground: () => foregroundSession.sessionId,
+      generation: () => [overviewGeneration, foregroundSession.seq, deps.visibleRevision?.()].join("/"),
+      protectedRoot: (t) => deps.isVisible?.(t.id) || isOrcaMember(t) || isCompanionRoot(t) || !!t.companion || !!t.ownerBotId,
+      refresh: (strict) => refreshCompanions(strict),
+      pending(t) {
+        const comp = findCompanionMatch(extractCompanionIdsFromMeta({
+          companion: t.companion,
+          companionId: t.companionId,
+          botId: t.botId
+        }));
+        return comp ? formatPendingInteractionsForCompanion(comp) : [];
+      }
+    });
     return {
+      handleFlowOverview,
       handleHostEvent,
       handleCompanionsChanged,
       patchKv,
@@ -5508,7 +6132,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
   }
 
   // src/main/studioMain.js
-  var flowEngine = createFlowEngine({ foregroundSeqBase: Date.now() });
+  var flowEngine = createFlowEngine({
+    foregroundSeqBase: Date.now(),
+    isVisible: (id) => activeConsumerSessions.has(id),
+    visibleRevision: () => titlebarConsumerRevision
+  });
   function replyOk(callId, structuredContent, textSummary = "OK", extra = {}) {
     return cindy.send({
       type: "tool-result",
@@ -5757,11 +6385,11 @@ ${String(tasks[i] || "")}`.trim() : brief;
     if (!trimmed) return "";
     return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") : trimmed;
   }
-  function utf8ByteLength(str) {
+  function utf8ByteLength(str2) {
     try {
-      return new TextEncoder().encode(str).length;
+      return new TextEncoder().encode(str2).length;
     } catch {
-      return str.length * 2;
+      return str2.length * 2;
     }
   }
   var ALLOWED_VIEW_MODES = /* @__PURE__ */ new Set(["word", "md", "txt", "srt", "html", "pdf"]);
@@ -5915,13 +6543,13 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const kv = await res.json();
         const saved = kv && typeof kv === "object" ? kv.studioSessionStates : null;
         if (saved && typeof saved === "object") {
-          for (const [key, raw] of Object.entries(saved)) {
-            if (!key || typeof key !== "string") continue;
+          for (const [key2, raw] of Object.entries(saved)) {
+            if (!key2 || typeof key2 !== "string") continue;
             const clean = sanitizeSessionSnapshot(raw);
             if (!clean) continue;
-            const existing = sessionStateStore.get(key);
+            const existing = sessionStateStore.get(key2);
             if (!existing || (clean.updatedAt || 0) > (existing.updatedAt || 0)) {
-              sessionStateStore.set(key, clean);
+              sessionStateStore.set(key2, clean);
             }
           }
           pruneSessionStore();
@@ -5945,7 +6573,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
     const ordered = [...sessionStateStore.entries()].sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0)).slice(0, 10);
     const cloneWithLimits = (sessions, opts) => {
       const out = {};
-      for (const [key, snap] of sessions) {
+      for (const [key2, snap] of sessions) {
         const docsOut = {};
         const docEntries = Object.entries(snap.docs || {}).sort((a, b) => {
           if (a[0] === snap.activeDocPath) return -1;
@@ -5955,8 +6583,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         for (const [docPath, d] of docEntries) {
           const keepDraft = opts.maxDraftLen > 0 && typeof d.mdDraft === "string" && d.mdDraft.length <= opts.maxDraftLen;
           const keepUndo = opts.maxUndo > 0 && Array.isArray(d.mdUndoStack) ? d.mdUndoStack.slice(-opts.maxUndo).filter((item) => {
-            const str = typeof item === "string" ? item : item?.content;
-            return typeof str === "string" && str.length <= opts.maxDraftLen;
+            const str2 = typeof item === "string" ? item : item?.content;
+            return typeof str2 === "string" && str2.length <= opts.maxDraftLen;
           }) : [];
           docsOut[docPath] = {
             updatedAt: d.updatedAt,
@@ -5973,7 +6601,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             stashGlobalNote: d.stashGlobalNote
           };
         }
-        out[key] = {
+        out[key2] = {
           updatedAt: snap.updatedAt,
           workingDir: snap.workingDir,
           activeDocPath: snap.activeDocPath,
@@ -6001,8 +6629,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
     }
     const minimal = {};
-    for (const [key, snap] of ordered.slice(0, 4)) {
-      minimal[key] = {
+    for (const [key2, snap] of ordered.slice(0, 4)) {
+      minimal[key2] = {
         updatedAt: snap.updatedAt,
         workingDir: snap.workingDir,
         activeDocPath: snap.activeDocPath,
@@ -6429,9 +7057,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         if (op === "getSessionState") {
           await hydrateSessionStoreFromKv();
-          const key = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+          const key2 = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
           const reqDir = normalizeDirPath(p.workingDir);
-          const stored = key ? sessionStateStore.get(key) || null : null;
+          const stored = key2 ? sessionStateStore.get(key2) || null : null;
           if (stored && (!reqDir || !stored.workingDir || stored.workingDir === reqDir)) {
             await replyOk(callId, { found: true, state: stored }, "Loaded saved session state.");
             return;
@@ -6797,8 +7425,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         if (op === "saveSessionState") {
           await hydrateSessionStoreFromKv();
-          const key = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
-          if (!key) {
+          const key2 = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+          if (!key2) {
             await replyOk(callId, { ok: false }, "Missing sessionKey.");
             return;
           }
@@ -6811,9 +7439,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
             await replyOk(callId, { ok: false }, "Invalid session state.");
             return;
           }
-          const prev = sessionStateStore.get(key);
+          const prev = sessionStateStore.get(key2);
           if (!prev || clean.updatedAt >= (prev.updatedAt || 0)) {
-            sessionStateStore.set(key, clean);
+            sessionStateStore.set(key2, clean);
             pruneSessionStore();
             scheduleKvPersist();
           }
@@ -6941,9 +7569,10 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         );
         return;
       }
-      if (tool === "flow_snapshot" || tool === "flow_complete_session" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
+      if (tool === "flow_snapshot" || tool === "flow_overview" || tool === "flow_complete_session" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
         let res;
         if (tool === "flow_snapshot") res = await flowEngine.handleFlowSnapshot(args);
+        else if (tool === "flow_overview") res = await flowEngine.handleFlowOverview(args);
         else if (tool === "flow_complete_session") res = await flowEngine.handleFlowCompleteSession(args);
         else if (tool === "flow_worker_detail") res = await flowEngine.handleFlowWorkerDetail(args);
         else if (tool === "flow_open_session") res = await flowEngine.handleFlowOpenSession(args);
@@ -6981,9 +7610,9 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         });
       }
     }
-    const local = [...activeConsumerSessions];
-    const added = local.filter((sid) => !previous.has(sid));
-    const next = local.length === 1 ? local[0] : added.length === 1 ? added[0] : "";
+    const local2 = [...activeConsumerSessions];
+    const added = local2.filter((sid) => !previous.has(sid));
+    const next = local2.length === 1 ? local2[0] : added.length === 1 ? added[0] : "";
     if (next && next !== flowEngine.getForegroundSession().sessionId) {
       flowEngine.updateForegroundSession(next, "");
     }

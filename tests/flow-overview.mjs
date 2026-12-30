@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { createFlowEngine } from '../src/flow/flowEngine.js';
+import { overviewLayout, queueRows, dispatchSource } from '../src/flow/overview.js';
+import { readFileSync } from 'node:fs';
+
+const manifest=JSON.parse(readFileSync(new URL('../plugin/ghost.json',import.meta.url)));
+assert.deepEqual(manifest.mcpApps.ui.tools.flow_overview.visibility,['app']);
+assert.deepEqual(overviewLayout([],[]),{groups:[],links:[]});
+assert.equal(dispatchSource({agentMeta:{origin:{kind:'session',senderSessionId:'x',dispatchReceipt:{}}}}),'');
+const message=id=>({role:'user',id:'m-'+id,agentMeta:{origin:{kind:'session',senderSessionId:id}}});
+function setup(){
+  const tasks=['a','b','c','job','child','other','approval','archive','historical'].map(id=>({
+    kind:'task',id,title:id,phase:['job','child','other','archive'].includes(id)?'running':'completed',
+    status:id==='archive'?'archived':'active',lastActivityAt:'2026-12-30T10:00:00Z',source:'desktop',queuedCount:0
+  }));
+  const get=id=>tasks.find(x=>x.id===id);
+  Object.assign(get('child'),{parentSessionId:'job',orcaRole:'worker'});
+  Object.assign(get('approval'),{kind:'companion',companion:{id:'co',role:'canonical'}});
+  const f={get,tasks,writes:[],messages:[message('a')],reads:0,
+    queue:['b','c'].map((source_label,position)=>({source:'session',source_label,consuming:false,position,queued_message_id:'q'+position}))};
+  const engine=createFlowEngine({isVisible:id=>id===f.visible,cindy:{
+    companions:{list:async()=>({companions:[{id:'co',name:'Review',interactions:[{ref:'approval-1',kind:'question'}]}]})},
+    host:{async call(_,name,args){
+      const id=args.session_id || args.session_ids?.[0];
+      const res=structuredContent=>({structuredContent});
+      if(name==='list_tasks'){
+        f.reads++;
+        const rows=args.origin_session_id ? tasks.filter(t=>t.parentSessionId===args.origin_session_id):tasks;
+        if (f.broken) return res({tasks:[],hasMore:true});
+        return res({tasks:rows.filter(t=>t.orcaRole!=='worker')});
+      }
+      if(name==='list_sessions'){
+        const sessions=tasks.filter(t=>!!args.cursor===(t.orcaRole==='worker')).map(({phase,...t})=>t);
+        return res({sessions,...(args.cursor?{}:{hasMore:true,nextCursor:'workers'})});
+      }
+      if(name==='list_session_queue'){
+        const queue=id==='job'?f.queue:[];
+        return res({session_id:id,queued_count:queue.length,phase:get(id).phase,queue});
+      }
+      if(name==='get_chat_history')return res({messages:id==='job'?f.messages:id==='approval'?[message('other')]:[]});
+      if(name==='get_task_digest'){
+        f.onDigest?.(id,engine);
+        return res({session_id:id,phase:get(id).phase==='completed'?'finished':get(id).phase,queued_count:0,...f.digest?.[id]});
+      }
+      f.writes.push([name,args]);
+      if(f.denied)return {isError:true};
+      if(name==='complete_sessions')return res({ok:true,count:1,changed:[{session_id:id,mode:'handled'}]});
+      return res({ok:true,cancelled:true,position:0});
+    }}
+  }});
+  engine.updateForegroundSession('a');
+  f.run=async(action,args={})=>(await engine.handleFlowOverview({action,target:'job',...args})).payload;
+  f.finish=async()=>{
+    await f.run('read');
+    f.queue=[];
+    get('job').phase=get('child').phase='completed';
+    f.messages=['c','b','a'].map(message);
+    return f.run('read',{force:true});
+  };
+  return f;
+}
+{
+  const f=setup();
+  const [v]=await Promise.all([f.run('read'),f.run('read')]);
+  assert.equal(f.reads,1);
+  assert.equal(v.nodes.length,7);
+  assert.equal(v.groups.length,2);
+  assert.equal(v.links.length,5);
+  assert.equal(v.nodes.filter(n=>n.phase==='waiting').length,1);
+  assert.equal(v.nodes.filter(n=>n.sessionId==='job').length,1);
+  assert.deepEqual(v.merges[0].rows.map(x=>[x.source,x.rank]),[['a',0],['b',1],['c',2]]);
+  assert.equal(v.links.filter(([,to])=>to==='global-job').length,3);
+  assert(!v.nodes.some(n=>['archive','historical'].includes(n.sessionId)));
+  const idx=new Map(f.tasks.map(t=>[t.id,t]));
+  for(const patch of [{consuming:true},{source:'user'},{source:'orca'},{source:'plugin'},{protected:true},{held:true},{source_label:'remote::b'}]){
+    const rows=queueRows({queue:[{...f.queue[0],...patch},f.queue[1]],queued_count:2},idx);
+    assert(!rows[0].canCancel && rows[1].canCancel);
+  }
+}
+const args={id:'q1',source:'c',rank:2};
+{
+  const actions=manifest.tools.find(t=>t.name==='flow_overview').parameters.properties.action.enum;
+  assert.deepEqual(actions,['read','cancel','preview','complete']);
+  const f=setup();
+  await f.run('read');
+  assert((await f.run('move',args)).code);
+  assert.deepEqual(f.writes,[]);
+  await f.run('read');
+  assert.equal((await f.run('cancel',args)).changed,true);
+  assert.deepEqual(f.writes,[['cancel_session_queued_message',{session_id:'job',queued_message_id:'q1'}]]);
+}
+for(const patch of [{consuming:true},{source:'user'},{source_label:'b'},{protected:true},{position:4},{can_cancel:false}]){
+  const f=setup();
+  await f.run('read');
+  Object.assign(f.queue[1],patch);
+  assert((await f.run('cancel',args)).code);
+  assert.equal(f.writes.length,0);
+}
+{
+  const f=setup();
+  const v=await f.finish();
+  assert(!v.nodes.some(n=>n.sessionId==='job'));
+  const {choices}=await f.run('preview');
+  assert.deepEqual(choices.map(c=>c.id),['b','c']);
+  assert.equal(f.writes.length,0);
+  assert.deepEqual((await f.run('complete',{choices})).done,['b','c']);
+  assert.equal(f.writes.length,2);
+  assert((await f.run('complete',{choices})).code);
+}
+for(const change of [
+  f=>{f.get('child').phase='running'}, f=>{f.get('b').lastActivityAt='later'},
+  f=>{f.get('c').pinned=true}, f=>{f.get('b').queuedCount=1},
+  f=>{f.digest={job:{pending_question:'?'}}}, f=>{f.broken=true},
+  f=>{f.tasks.push({id:'late',parentSessionId:'c',kind:'task',phase:'running'})},
+  f=>{f.messages.shift()}
+]){
+  const f=setup(); await f.finish();
+  const {choices}=await f.run('preview');
+  change(f);
+  assert((await f.run('complete',{choices})).code);
+  assert.equal(f.writes.length,0);
+}
+{
+  const f=setup(); await f.finish();
+  f.tasks.push({id:'other-child',parentSessionId:'b',kind:'task',phase:'running'});
+  const {choices}=await f.run('preview');
+  assert.deepEqual(choices.map(x=>x.id),['c']);
+}
+// The second page contains only Workers, with no phase in list_sessions.
+for (const inject of [
+  f=>{f.visible='b'},
+  f=>{f.digest={b:{pinned:true}}},
+  f=>{f.tasks.push({id:'new-worker',parentSessionId:'b',kind:'task',orcaRole:'worker',phase:'running'})},
+  f=>{f.tasks.push({id:'new-job',parentSessionId:'b',kind:'task',phase:'running'})},
+  (f,e)=>e.handleHostEvent({name:'did-message-created',data:{sessionId:'b'}}),
+  f=>{f.get('b').lastActivityAt='changed'}
+]) {
+  const f=setup();
+  await f.finish();
+  const {choices}=await f.run('preview');
+  let visits=0;
+  f.onDigest=(id,engine)=>{if(id==='c' && ++visits===2) inject(f,engine);};
+  await f.run('complete',{choices});
+  assert.equal(visits,2);
+  assert.deepEqual(f.writes,[]);
+}
+{
+  const f=setup();
+  f.get('a').companion={id:'co',role:'clone'};
+  f.get('a').waiting=f.get('approval').waiting=true;
+  const v=await f.run('read');
+  const grouped=v.nodes.filter(n=>n.pendingInteractions.length);
+  assert.equal(grouped.length,1);
+  assert.equal(grouped[0].approvalGroup,true);
+  assert.equal(grouped[0].sessionId,'');
+}
+console.log('Overview PASS: DAG, active-only, shared queue, approvals, protected inputs, races and completion');
+
+// The merge action is independent from card selection and the wrapped list.
+// Eligibility probes use preview only and never submit an implicit completion.
+{
+  const {createOverviewView}=await import('../src/ui/overviewView.js');
+  const saved=globalThis.document;
+  globalThis.document={getElementById:()=>null};
+  try {
+    const rows=[
+      {source:'here',title:'当前任务',rank:0},
+      {source:'other',title:'排队任务',rank:1,id:'q1',canCancel:true},
+      {source:'',title:'',rank:2,id:'q2',canCancel:false},
+    ];
+    const merge={target:'job',rows};
+    const state={sessionId:'here',selectedNodeId:'job',wrappedDrawerOpen:true,
+      overview:{nodes:[],merges:[merge]}};
+    const calls=[];
+    let choices=[];
+    const v=createOverviewView({state,esc:String,jumpAttrs:()=>'',uiIcon:()=>'',clearDetail(){},render(){},
+      callTool:async(_,args)=>{calls.push(args.action);return {choices};}});
+    const el={dataset:{target:'job'}};
+    assert.match(v.chip('job'),/merge-open/);
+    assert.equal(v.chip('here'),'');
+    assert.equal(v.queueContent(),null);
+    await v.action(el,'open');
+    assert.equal(state.selectedNodeId,null);
+    assert.equal(state.wrappedDrawerOpen,false);
+    assert.equal(v.queueContent().title,'合流队列 (3)');
+    assert.equal(v.queueContent().rows.match(/merge-cancel/g).length,1);
+    assert.equal(v.queueContent().trigger,'');
+    assert.deepEqual(calls,[]);
+    v.clear();
+    merge.done=true;
+    merge.rows=rows.slice(0,2).map(({source,title})=>({source,title,done:true}));
+    await v.action(el,'open');
+    assert.equal(v.queueContent().trigger,'');
+    v.clear();
+    choices=[{id:'other',title:'合格来源'}];
+    await v.action(el,'open');
+    assert.match(v.queueContent().trigger,/merge-preview/);
+    await v.action(el,'preview');
+    assert.match(v.queueContent().footer,/合格来源/);
+    assert.match(v.queueContent().footer,/merge-complete/);
+    v.clear();
+    assert.equal(v.queueContent(),null);
+    assert.deepEqual(calls,['preview','preview','preview']);
+  } finally {
+    if (saved===undefined) delete globalThis.document;
+    else globalThis.document=saved;
+  }
+}
+console.log('Independent queue drawer PASS: exclusivity, permissions, explicit confirmation only');

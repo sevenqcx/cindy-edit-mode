@@ -1,7 +1,8 @@
 // Sidecar Studio - sandboxed main.js bridge between MCP Apps UI, Node worker, and Cindy host tools.
 import { createFlowEngine } from '../flow/flowEngine.js';
 
-const flowEngine = createFlowEngine({ foregroundSeqBase: Date.now() });
+const flowEngine = createFlowEngine({ foregroundSeqBase: Date.now(), isVisible: id => activeConsumerSessions.has(id),
+  visibleRevision: () => titlebarConsumerRevision });
 
 function replyOk(callId, structuredContent, textSummary = 'OK', extra = {}) {
   return cindy.send({
@@ -1589,6 +1590,7 @@ cindy.onHostMessage(async (msg) => {
 
     if (
       tool === 'flow_snapshot'
+      || tool === 'flow_overview'
       || tool === 'flow_complete_session'
       || tool === 'flow_worker_detail'
       || tool === 'flow_open_session'
@@ -1603,6 +1605,7 @@ cindy.onHostMessage(async (msg) => {
     ) {
       let res;
       if (tool === 'flow_snapshot') res = await flowEngine.handleFlowSnapshot(args);
+      else if (tool === 'flow_overview') res = await flowEngine.handleFlowOverview(args);
       else if (tool === 'flow_complete_session') res = await flowEngine.handleFlowCompleteSession(args);
       else if (tool === 'flow_worker_detail') res = await flowEngine.handleFlowWorkerDetail(args);
       else if (tool === 'flow_open_session') res = await flowEngine.handleFlowOpenSession(args);

@@ -5,3 +5,5 @@ plugin/node/worker.cjs
 plugin/ui/studio.html
 plugin/ui/pdf-engine.mjs
 plugin/ui/md-engine.mjs
+plugin/ui/studio.css
+tests/overview-preview.html

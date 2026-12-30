@@ -5,10 +5,10 @@
   "name": "协同编辑台",
   "description": "全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
   "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
-  "version": "3.12.0",
+  "version": "3.13.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "收起已完工的独立工单时，同步执行左侧收件箱的完成操作。普通任务归档，置顶、带工作树、绑定即时通讯或启用中自动化的任务仅移出待处理。运行中、有待处理事项或仍有未完工子任务的卡片只在画布收起。恢复仅影响画布。修复历史派单回执被压缩后旧工单重复显示为推进中的问题。仅合并可唯一匹配的会话，无法确认的旧派单保留在历史中。操作提示移到顶栏下方，避开画布按钮、抽屉和文档工具栏，连续操作时只显示最新提示。更新时需确认新增的任务控制权限（control）。",
+  "releaseNotes": "工作流新增当前与全局视图。点击合流芯片可查看共用工单的实际排队顺位，跳转到来源对话，或确认撤回有权操作的排队消息。完工后可核对清单再收起符合条件的来源对话。双击卡片可查看本地提取的一句话总结和工具步骤。修复多轮对话与追单计数，保留首轮徽标。本次更新未新增权限。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -173,6 +173,24 @@
           }
         },
         "required": ["path", "patches"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_overview",
+      "description": "App-only. Local active workflow overview and explicitly confirmed queue actions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string", "enum": ["read", "cancel", "preview", "complete"] },
+          "force": { "type": "boolean" },
+          "target": { "type": "string" },
+          "source": { "type": "string" },
+          "id": { "type": "string" },
+          "rank": { "type": "integer" },
+          "choices": { "type": "array", "items": { "type": "object" } }
+        },
+        "required": ["action"],
         "additionalProperties": false
       }
     },
@@ -369,6 +387,7 @@
         "studio_read": { "visibility": ["app"] },
         "studio_write": { "visibility": ["app"] },
         "studio_ai_edit": { "visibility": ["app"] },
+        "flow_overview": { "visibility": ["app"] },
         "flow_complete_session": { "visibility": ["app"] },
         "flow_snapshot": { "visibility": ["app"] },
         "flow_worker_detail": { "visibility": ["app"] },

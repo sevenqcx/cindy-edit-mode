@@ -4,9 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>协同编辑台</title>
-  <style>
-/*__STUDIO_CSS__*/
-  </style>
+  <link rel="stylesheet" href="./studio.css">
 </head>
 <body>
   <div id="app" class="editor-shell" data-studio-tab="flow">
@@ -49,6 +47,10 @@
       </div>
 
       <div id="flow-topbar-right" class="topbar-right flow-topbar-right">
+        <div class="studio-seg-tabs" id="wf-scope">
+          <button type="button" class="studio-seg-tab active" aria-pressed="true">当前</button>
+          <button type="button" class="studio-seg-tab" aria-pressed="false">全局</button>
+        </div>
         <button id="flow-task-btn" class="flow-task-pill" type="button" aria-haspopup="listbox" aria-expanded="false">
           <span id="flow-task-dot" class="flow-task-dot"></span>
           <span id="flow-task-label" class="flow-task-label">当前任务</span>

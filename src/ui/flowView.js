@@ -1,3 +1,5 @@
+import { summarizeFeed } from '../flow/feedText.js';
+import { createOverviewView, overviewWires } from './overviewView.js';
 // Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
 // Crisp HTML/CSS node cards + live-measured orthogonal rounded SVG bus wires.
 // Zero wire-through-card intersections, zero red spiderweb loops, zero code jargon.
@@ -657,6 +659,7 @@ export function createFlowViewController({
     traceOpen: false,
     addDrawerOpen: false,
     wrappedDrawerOpen: false,
+    mergeTarget: '',
     orderLocked: true,
     feedOpen: false,
     feedSessionId: '',
@@ -702,6 +705,8 @@ export function createFlowViewController({
   const listeners = new AbortController();
   const listen = (target, type, fn, options) =>
     target.addEventListener(type, fn, { ...options, signal: listeners.signal });
+  const overview = createOverviewView({state,esc,jumpAttrs,uiIcon,
+    roundLabel:n=>formatRoundLabel(n.roundCount,Boolean(n.roundCountAtLeast),tr()),callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail});
   function clearDetail() {
     clearTimeout(detailTimer);
     detailGeneration++;
@@ -751,7 +756,7 @@ export function createFlowViewController({
   function syncLockButtonUi() {
     if (!lockBtnEl) return;
     const txt = tr();
-    const unlocked = !state.orderLocked;
+    const unlocked = !state.global && !state.orderLocked;
     lockBtnEl.classList.toggle('is-unlocked', unlocked);
     lockBtnEl.setAttribute('aria-pressed', unlocked ? 'true' : 'false');
     lockBtnEl.title = unlocked ? txt.lockTipUnlocked : txt.lockTipLocked;
@@ -772,7 +777,14 @@ export function createFlowViewController({
   function getProjectedSnapshot() {
     if (!state.snapshot) return null;
     const key = dismissRootKey();
-    const res = dismissStore.applyToSnapshot(key, state.snapshot, { manualCollapsedMap });
+    let snap = state.snapshot;
+    if (!snap.isRemote && state.overview?.merges.length && snap.lead) {
+      const known = new Set([...allTreeWorkers(snap.workers),...(snap.wrappedWorkers||[])].map(n=>n.sessionId));
+      const extra = state.overview.nodes.filter(n=>!known.has(n.sessionId) && n.sessionId!==snap.lead.sessionId &&
+        overview.mergeFor(n.sessionId)?.rows.some(r=>r.source===snap.lead.sessionId));
+      if (extra.length) snap={...snap,workers:[...snap.workers,...extra]};
+    }
+    const res = dismissStore.applyToSnapshot(key, snap, { manualCollapsedMap });
     return res.snapshot;
   }
 
@@ -913,7 +925,12 @@ export function createFlowViewController({
   function getPendingInteractionsFor(node, extraSource = null) {
     const fromExtra = Array.isArray(extraSource?.pendingInteractions) ? extraSource.pendingInteractions : [];
     const fromNode = Array.isArray(node?.pendingInteractions) ? node.pendingInteractions : [];
-    const merged = fromExtra.length > 0 ? fromExtra : fromNode;
+    // A worker-detail lookup can include the entire companion's approval inbox.
+    // It must not override explicit grouping or reattach shared refs to a chat.
+    const grouped = state.overview?.nodes.filter(n=>n.approvalGroup) || [];
+    if (node?.approvalGroup) return fromNode;
+    const merged = (fromExtra.length > 0 && !state.global ? fromExtra : fromNode)
+      .filter(x=>!grouped.some(g=>g.pendingInteractions.some(y=>x?.companionId===y.companionId && x.ref===y.ref)));
     return merged.filter((it) => it && it.companionId && it.ref);
   }
 
@@ -922,6 +939,7 @@ export function createFlowViewController({
     state.interactionDetails.delete(key);
     state.interactionDrafts.delete(key);
     const pruneArr = (arr) => (Array.isArray(arr) ? arr.filter((x) => !(x.companionId === companionId && x.ref === interactionRef)) : arr);
+    for (const n of state.overview?.nodes || []) n.pendingInteractions=pruneArr(n.pendingInteractions);
     if (state.snapshot) {
       if (state.snapshot.lead) {
         const nextLeadInts = pruneArr(state.snapshot.lead.pendingInteractions);
@@ -1253,16 +1271,18 @@ export function createFlowViewController({
     const hasApproval = !node.archived && (pendingList.length > 0 || (vState === 'waiting' && !isPromotedWaitingOnly));
     const visualState = hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
-    const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
+    const summary = node.approvalGroup
+      ? overview.t('多个对话共用此伙伴，按伙伴汇总待拍板事项。','Requests across this companion’s chats.')
+      : node.cardSummary || node.humanSummary || node.shortStatus || '';
     const isRunning = visualState === 'running';
     const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
     const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
-    const kindTag = kindBadgeLabel(node.kind, txt);
+    const kindTag = node.approvalGroup ? overview.t('伙伴待拍板','Companion requests') : kindBadgeLabel(node.kind, txt);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
-    const unlocked = !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
+    const unlocked = !state.global && !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
     const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
     const depthNum = Number(node.depth || 1);
     const subToggle = computeSubtreeToggleProps(node, txt);
@@ -1506,7 +1526,7 @@ export function createFlowViewController({
     const kindTag = kindBadgeLabel(node.kind, txt);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
-    const unlocked = !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
+    const unlocked = !state.global && !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
     const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
     const depthNum = Number(node.depth || 1);
     const subToggle = computeSubtreeToggleProps(node, txt);
@@ -1717,7 +1737,8 @@ export function createFlowViewController({
     const txt = tr();
     if (!state.selectedNodeId) return '';
     const allNodes = [tiers.lead, ...(tiers.isDeepTree ? allTreeWorkers(tiers.primaryWorkers) : [...tiers.primaryWorkers, ...tiers.reviewWorkers])].filter(Boolean);
-    const node = allNodes.find((n) => n.id === state.selectedNodeId);
+    const node = allNodes.find((n) => n.id === state.selectedNodeId) ||
+      state.snapshot?.wrappedWorkers?.find(n=>n.id===state.selectedNodeId && overview.mergeFor(n.sessionId)?.done);
     if (!node) return '';
 
     const detail = state.selectedDetail && state.selectedDetail.sessionId === node.sessionId ? state.selectedDetail : null;
@@ -1737,6 +1758,7 @@ export function createFlowViewController({
         <div class="flow-drawer-head">
           <div class="flow-drawer-title-row">
             <span class="flow-drawer-role">${esc(node.role)}</span>
+            ${overview.chip(node.sessionId)}
             ${node.kind !== 'lead' ? `<span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindBadgeLabel(node.kind, txt))}</span>` : ''}
             <span class="wf-meta-pill">${esc(roundText)}</span>
             ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
@@ -1766,7 +1788,7 @@ export function createFlowViewController({
               ${uiIcon('doc', 12)}<span>${esc(txt.btnOpenDoc)}</span>
             </button>
           ` : ''}
-          ${node.kind !== 'lead' ? `
+          ${!state.global && node.kind !== 'lead' ? `
             <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(txt.btnDismissTip)}">
               <span>${esc(txt.btnDismiss)}</span>
             </button>
@@ -1786,20 +1808,22 @@ export function createFlowViewController({
   }
 
   function renderWrappedDrawer(projectedSnap = null) {
-    if (!state.wrappedDrawerOpen) return '';
+    const queue=state.mergeTarget ? overview.queueContent() : null;
+    if (!queue && !state.wrappedDrawerOpen) return '';
     const txt = tr();
     const snap = projectedSnap || getProjectedSnapshot() || state.snapshot;
     const list = Array.isArray(snap?.wrappedWorkers) ? snap.wrappedWorkers : [];
     return `
-      <div class="flow-drawer flow-wrapped-drawer" data-flow-stop="1">
+      <div class="flow-drawer flow-wrapped-drawer" data-flow-stop="1" ${queue ? `data-merge-queue="1" role="dialog" aria-label="${esc(queue.title)}"` : ''}>
         <div class="flow-drawer-head">
           <div class="flow-drawer-title-row">
-            <span class="flow-drawer-role">${esc(txt.wrappedDrawerTitle(list.length))}</span>
+            <span class="flow-drawer-role">${esc(queue?.title || txt.wrappedDrawerTitle(list.length))}</span>
+            ${queue?.trigger || ''}
           </div>
           <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
         </div>
         <div class="wf-wrapped-list">
-          ${list.map((w) => {
+          ${queue ? queue.rows : list.map((w) => {
             const rel = formatFriendlyTime(w.lastActivityAt, txt);
             const kTag = kindBadgeLabel(w.kind, txt);
             const wRounds = Math.max(1, Number(w.roundCount || 1));
@@ -1816,6 +1840,7 @@ export function createFlowViewController({
                   ${subHint}
                 </div>
                 <div class="wf-wrapped-right">
+                  ${overview.mergeFor(w.sessionId)?.done ? overview.chip(w.sessionId) : ''}
                   ${w.manuallyDismissed ? `
                     <button type="button" class="wf-restore-btn" data-flow-action="restore-node" data-restore-node-id="${esc(w.id)}" data-flow-stop="1">${esc(w.archived ? txt.restoreArchived : txt.btnRestore)}</button>
                   ` : ''}
@@ -1832,6 +1857,7 @@ export function createFlowViewController({
             `;
           }).join('')}
         </div>
+        ${queue?.footer || ''}
       </div>
     `;
   }
@@ -1846,13 +1872,14 @@ export function createFlowViewController({
     const role = data?.role || meta.role || txt.currentTask;
     const feedNode = { ...meta, kind: meta.kind === 'worker' || data?.kind === 'worker' ? 'worker' : meta.kind || data?.kind };
     const feedArchived = Boolean(meta.archived || state.feedMeta?.archived || data?.archived);
-    const phase = feedArchived
+    const blocked = data?.blocked || data?.phase==='blocked' || (!data?.phase && meta.phase==='blocked');
+    const phase = blocked ? 'blocked' : feedArchived
       ? ((data?.outcome === 'failed' || meta.outcome === 'failed' || data?.phase === 'error' || meta.phase === 'error') ? 'error' : 'done')
       : (data?.phase || meta.phase || 'idle');
     const roundCount = Math.max(1, Number(meta.roundCount || 1), Number(
       ['lead','session'].includes(meta.kind) ? 1 : data?.roundCount || 1));
     const roundAtLeast = Boolean(meta.roundCountAtLeast || data?.roundCountAtLeast);
-    const vState = getCalmVisualState({
+    const vState = blocked ? 'needs_fix' : getCalmVisualState({
       archived: feedArchived,
       phase,
       runtimeState: data?.runtimeState || meta.runtimeState,
@@ -1870,6 +1897,11 @@ export function createFlowViewController({
     const primaryDoc = docPaths[0] || '';
     const items = [...state.olderItems, ...(Array.isArray(data?.items) ? data.items : [])];
     const liveAction = data?.liveAction || txt.feedLiveDefault;
+    const summary = data && !state.feedError ? summarizeFeed({
+      ...data, archived:feedArchived, phase:phase==='idle' && meta.phase ? meta.phase : phase,
+      pendingQuestion:data.pendingQuestion || meta.pendingQuestion,
+      pendingInteractions:getPendingInteractionsFor(feedNode,data),
+    },getLocale?.()) : '';
 
     let bodyHtml = '';
     if (state.feedLoading && !data) {
@@ -1944,7 +1976,7 @@ export function createFlowViewController({
               <span class="wf-feed-title">${esc(role)}</span>
               <span class="wf-state-pill state-${vState}">
                 ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
-                ${esc(statusBadgeLabel(vState, feedNode))}
+                ${esc(blocked ? overview.t('需处理','Blocked') : statusBadgeLabel(vState, feedNode))}
               </span>
             <span class="wf-meta-pill">${esc(formatRoundLabel(roundCount, roundAtLeast, txt))}</span>
               ${isRunning ? `<span class="wf-elapsed-live wf-feed-elapsed" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>` : ''}
@@ -1952,6 +1984,7 @@ export function createFlowViewController({
             </div>
             <button type="button" class="flow-icon-btn" data-flow-action="close-feed" aria-label="Close">${uiIcon('close', 14)}</button>
           </div>
+          ${summary ? `<div class="wf-feed-summary"><span>${esc(overview.t('一句话总结','Summary'))}</span> ${esc(summary)}</div>` : ''}
           <div class="wf-feed-body" id="wf-feed-scroll-body">
             ${state.olderCursor ? `<button type="button" class="wf-feed-expand-btn" data-flow-action="older-feed">${esc(txt.older)}</button>` : ''}
             ${bodyHtml}
@@ -2104,7 +2137,7 @@ export function createFlowViewController({
     svg.setAttribute('height', String(h));
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
 
-    const wires = tiers.isDeepTree
+    const wires = tiers.overview ? overviewWires(tiers.overview,boxesById) : tiers.isDeepTree
       ? computeRecursiveTreeWires(tiers.lead, tiers.primaryWorkers, boxesById, manualCollapsedMap)
       : computeOrthogonalWires(tiers, boxesById);
     svg.innerHTML = wires.map((wire, idx) => {
@@ -2277,6 +2310,47 @@ export function createFlowViewController({
     }
   }
 
+  function renderGlobal(width) {
+    const view=state.overview;
+    const nodes=view?.nodes || [];
+    let shell=stageEl.querySelector('.wf-global');
+    if (!shell) {
+      resetCanvasDomRefs();
+      stageEl.innerHTML='<div class="flow-canvas-shell wf-global" data-flow-canvas="1"><div class="wf-viewport"><div class="wf-world"><svg class="wf-wires-svg" aria-hidden="true"></svg><div class="wf-forest"></div></div></div><div class="wf-overlays-host"></div></div>';
+      shell=stageEl.querySelector('.wf-global');
+    }
+    shell.classList.toggle('is-narrow',width<540);
+    shell.classList.toggle('is-wide',width>=540);
+    const tiers={overview:view,primaryWorkers:nodes,reviewWorkers:[],empty:!nodes.length};
+    currentTiers=tiers;
+    if (view?.partial) {
+      const warning=overview.t('部分对话未同步，请刷新','Some chats unavailable. Refresh to retry.');
+      shell.title=warning;
+    } else shell.removeAttribute('title');
+    const forest=shell.querySelector('.wf-forest');
+    const byId=new Map(nodes.map(n=>[n.id,n]));
+    const parents=new Set(view?.links.map(([from])=>from));
+    const markup=view?.groups.map(rows=>'<div class="wf-line">'+rows.map(layer=>
+      '<div class="wf-layer">'+layer.map(id=>renderMemberCard(byId.get(id),parents.has(id),width<540)).join('')+'</div>').join('')+'</div>').join('');
+    const empty=state.overviewError || view?.partial ? overview.t('未能读取全部任务，请刷新','Some tasks unavailable. Refresh to retry.') :
+      view ? overview.t('暂无活跃对话','No active conversations') : tr().loadingFlow;
+    const html=markup || '<div class="flow-empty-desc">'+esc(empty)+'</div>';
+    if (forest._rendered!==html) { forest.innerHTML=html; forest._rendered=html; }
+    for (const el of forest.querySelectorAll('[data-node-id]')) overview.decorate(el,byId.get(el.dataset.nodeId).sessionId);
+    if (!nodes.length) shell.querySelector('svg').innerHTML='';
+    currentTopologyKey=JSON.stringify([view?.links,view?.merges]);
+    paintWires(tiers,{topologyKey:currentTopologyKey});
+    const host=shell.querySelector('.wf-overlays-host');
+    const overlay=renderSelectedDrawer(tiers)+renderWrappedDrawer()+renderFeedModal();
+    if (overlay!==lastOverlayHtml) {
+      const saved=captureOverlayFocus(host);
+      lastOverlayHtml=overlay;
+      host.innerHTML=overlay;
+      restoreOverlayFocus(host,saved);
+    }
+    syncElapsedTicker(tiers);
+  }
+
   function render() {
     if (!stageEl) return;
     const projectedSnap = getProjectedSnapshot();
@@ -2294,6 +2368,14 @@ export function createFlowViewController({
     const txt = tr();
     const measuredW = stageEl.clientWidth || state.containerWidth || 400;
     state.containerWidth = measuredW;
+    overview.header(new Set([projectedSnap?.lead,...allTreeWorkers(projectedSnap?.workers)].map(n=>n?.sessionId)));
+    if (lockBtnEl) lockBtnEl.hidden=!!state.global;
+    if (taskBtnEl) taskBtnEl.hidden=!!state.global;
+    if (state.global) {
+      renderGlobal(measuredW);
+      restoreFeedScroll(hadFeedBody,prevFeedNearBottom,prevFeedScrollTop);
+      return;
+    }
 
     if (state.loading && !state.snapshot) {
       resetCanvasDomRefs();
@@ -2318,7 +2400,7 @@ export function createFlowViewController({
     currentTiers = tiers;
     const wrappedWorkers = Array.isArray(projectedSnap?.wrappedWorkers) ? projectedSnap.wrappedWorkers : [];
     const wrappedCount = wrappedWorkers.length;
-    const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.feedOpen);
+    const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.mergeTarget || state.feedOpen);
 
     if (tiers.empty) {
       resetCanvasDomRefs();
@@ -2561,6 +2643,7 @@ export function createFlowViewController({
       ].join('|');
     }
 
+    for (const [id,el] of cardElById) overview.decorate(el,el.getAttribute('data-feed-session'));
     // Reconcile Dock in place
     const dockEl = shell.querySelector(':scope > .flow-dock');
     if (dockEl) {
@@ -2719,6 +2802,7 @@ export function createFlowViewController({
 
   function openFeedModal(meta) {
     if (!meta || !meta.sessionId) return;
+    overview.clear();
     stopFeedPolling();
     clearDetail();
     state.selectedNodeId = null;
@@ -2918,6 +3002,7 @@ export function createFlowViewController({
       return state.pendingRefreshPromise;
     }
 
+    void overview.read(force);
     const reqGen = ++snapshotReqGen;
     state.inFlight = true;
     state.inFlightForce = Boolean(force);
@@ -3183,6 +3268,7 @@ export function createFlowViewController({
   let lastNodeClick = { id: '', ts: 0 };
 
   function findNodeMetaById(nid) {
+    if (state.global) return state.overview?.nodes.find(n=>n.id===nid);
     const all = [state.snapshot?.lead, ...allTreeWorkers(getProjectedSnapshot()?.workers)].filter(Boolean);
     return all.find((n) => n.id === nid) || null;
   }
@@ -3195,6 +3281,8 @@ export function createFlowViewController({
     if (act !== 'select-node') {
       lastNodeClick = { id: '', ts: 0 };
     }
+    if (act?.startsWith('merge-')) return overview.action(el,act.slice(6));
+    if (['select-node','close-drawer','open-approval','open-wrapped','open-add'].includes(act)) overview.clear();
     if (act === 'retry-index') {
       resetPollBackoff({ immediate: true, force: true });
       return;
@@ -3451,7 +3539,7 @@ export function createFlowViewController({
     }
 
     if (act === 'select-node') {
-      if (!state.orderLocked) return;
+      if (!state.orderLocked && !state.global) return;
       const nid = el.getAttribute('data-node-id');
       const feedSid = el.getAttribute('data-feed-session') || '';
       const now = Date.now();
@@ -3682,8 +3770,9 @@ export function createFlowViewController({
       const feed = feedGeneration;
       const node = state.selectedNodeId;
       const wrapped = state.wrappedDrawerOpen;
+      const merge = state.mergeTarget;
       const current = () => context === contextGeneration && feed === feedGeneration &&
-        node === state.selectedNodeId && wrapped === state.wrappedDrawerOpen;
+        node === state.selectedNodeId && wrapped === state.wrappedDrawerOpen && merge===state.mergeTarget;
       jumping = true;
       el.disabled = true;
       el.setAttribute('aria-busy', 'true');
@@ -3694,6 +3783,7 @@ export function createFlowViewController({
         });
         if (!current()) return;
         if (res?.opened === true) {
+          overview.clear();
           clearDetail();
           state.selectedNodeId = null;
           state.wrappedDrawerOpen = false;
@@ -3733,7 +3823,7 @@ export function createFlowViewController({
   }
 
   listen(stageEl, 'dblclick', (e) => {
-    if (!state.orderLocked) return;
+    if (e.target.closest('button.wf-merge-label') || (!state.orderLocked && !e.target.closest('[data-merge-queue]'))) return;
     // Ignore double-clicks on direct document buttons, corner seal, subtree toggle, dismiss button, or action buttons so they never trigger modal
     if (e.target.closest('.wf-approve-seal, .wf-subtree-toggle, .wf-card-dismiss, .wf-restore-btn, .wf-doc-link-btn, .wf-wrapped-act, .flow-dock, .flow-add-drawer, .flow-hero-stage, .wf-feed-overlay')) return;
     const targetEl = e.target.closest('[data-feed-session]');
@@ -3747,7 +3837,8 @@ export function createFlowViewController({
     const wrappedHit = !found
       ? (state.snapshot?.wrappedWorkers || []).find((w) => w.sessionId === feedSid)
       : null;
-    const src = found || wrappedHit || {};
+    const source = targetEl.closest('[data-merge-queue]') && state.overview?.nodes.find(n=>n.sessionId===feedSid);
+    const src = source || found || wrappedHit || {};
     openFeedModal({
       sessionId: feedSid,
       role: src.role || targetEl.getAttribute('data-feed-role') || tr().currentTask,
@@ -3773,7 +3864,8 @@ export function createFlowViewController({
         state.taskMenuOpen = false;
         renderTaskPopover();
       } else if (!e.target.closest('.flow-drawer, .flow-dock, .flow-empty-card')) {
-        if (state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen) {
+        if (state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.mergeTarget) {
+          overview.clear();
           state.selectedNodeId = null;
           state.addDrawerOpen = false;
           state.wrappedDrawerOpen = false;
@@ -3820,6 +3912,7 @@ export function createFlowViewController({
       e.stopPropagation();
       const nextSid = pick.getAttribute('data-session-id') || '';
       const nextDir = pick.getAttribute('data-working-dir') || '';
+      overview.clear();
       state.selectedSessionId = nextSid;
       state.workingDir = nextDir;
       state.taskMenuOpen = false;
@@ -3857,7 +3950,8 @@ export function createFlowViewController({
       renderTaskPopover();
       return;
     }
-    if (state.wrappedDrawerOpen) {
+    if (state.wrappedDrawerOpen || state.mergeTarget) {
+      overview.clear();
       e.preventDefault();
       state.wrappedDrawerOpen = false;
       render();
@@ -3890,6 +3984,7 @@ export function createFlowViewController({
       state.active = Boolean(isActive);
       stageEl.hidden = !state.active;
       if (!state.active) {
+        overview.clear();
         state.taskMenuOpen = false;
         renderTaskPopover();
         stopPolling();
@@ -3907,6 +4002,8 @@ export function createFlowViewController({
       state.sessionId = nextSid;
       if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
       if (changed) {
+        state.global=false;
+        overview.clear();
         state.selectedSessionId = '';
         state.activeRootSessionId = '';
         state.taskMenuOpen = false;
@@ -3938,6 +4035,8 @@ export function createFlowViewController({
       state.activeRootSessionId = '';
       if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
       if (changed) {
+        state.global=false;
+        overview.clear();
         state.selectedNodeId = null;
         state.selectedDetail = null;
         state.addDrawerOpen = false;
