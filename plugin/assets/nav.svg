@@ -1,1 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><style>.branches{stroke:#41444b}@media(prefers-color-scheme:dark){.branches{stroke:#e0e2e8}}</style><g class="branches" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="2.75" width="7" height="6" rx="2"/><path d="M12 8.75V12M5.5 15.25V14a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1.25"/><rect x="2.5" y="15.25" width="6" height="6" rx="1.75"/><rect x="15.5" y="15.25" width="6" height="6" rx="1.75"/></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+<style>
+.hub{stroke:#3B3472}
+.branch{stroke:#5655D6}
+@media (prefers-color-scheme: dark){
+.hub{stroke:#DDD6FE}
+.branch{stroke:#99A1FF}
+}
+</style>
+<g stroke-linecap="round" stroke-linejoin="round">
+<g class="branch" stroke-width="1.7">
+<path d="M5.6 15.2Q5.6 12 8.8 12H15.2Q18.4 12 18.4 15.2"/>
+<circle cx="5.6" cy="18.4" r="3.2"/>
+<circle cx="18.4" cy="18.4" r="3.2"/>
+</g>
+<g class="hub" stroke-width="2.2">
+<path d="M12 8.4V11.8"/>
+<rect x="7.2" y="2.8" width="9.6" height="5.6" rx="2"/>
+</g>
+</g>
+</svg>

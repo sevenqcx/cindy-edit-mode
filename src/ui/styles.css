@@ -4194,7 +4194,41 @@ textarea.sel-note-textarea {
 .flow-task-pill { min-width: 0; }
 #app[data-studio-tab="flow"] .topbar-left { flex-shrink: 0; }
 #wf-scope { flex: none; }
-.wf-global .wf-subtree-toggle-text { white-space: normal; }
+.wf-global .wf-subtree-toggle {
+  padding: 8px;
+  min-height: 48px;
+  align-items: baseline;
+  gap: 7px;
+}
+.wf-global .wf-subtree-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wf-global .wf-subtree-toggle-text {
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+.wf-global .wf-branch-unit { white-space: nowrap; }
+.wf-global .wf-branch-detail {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-1);
+  font-size: 11.5px;
+  font-weight: 450;
+}
+.wf-global .wf-card[data-depth="1"] .wf-card-head { flex-wrap: wrap; }
+.wf-global .wf-card[data-depth="1"] .wf-card-identity { flex-basis: 100%; }
+.wf-global .wf-card[data-depth="1"] .wf-role-name,
+.wf-global .wf-card[data-depth="1"] .wf-card-summary {
+  display: block;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-line-clamp: unset;
+}
+.wf-global .wf-card[data-depth="1"] .wf-role-name { font-size: 13px; }
+.wf-global .flow-drawer-role { overflow-wrap: anywhere; }
 #wf-scope .studio-tab-dot { background: var(--flow-rev-stroke); }
 @media (max-width: 540px) {
   #app[data-studio-tab="flow"] .studio-seg-tab { padding-inline: 6px; }

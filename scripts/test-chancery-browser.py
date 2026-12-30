@@ -57,7 +57,7 @@ def run(browser, theme):
         assert p.locator('h1').inner_text()=='中书省'
         assert p.locator('#waiting').inner_text()=='待拍板 1'
         assert card('film').locator('.wf-kind-chip').inner_text()=='伙伴'
-        assert card('main').locator('.wf-kind-chip').inner_text()=='主对话'
+        assert card('main').locator('.wf-kind-chip').inner_text()=='总控'
         initial=check_scheme(theme)
         other='dark' if theme=='light' else 'light'
         # Like Electron insertCSS, a constructed stylesheet does not mutate the DOM.

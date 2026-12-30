@@ -581,6 +581,8 @@
           index.set(s.id, {
             ...s,
             ...task,
+            createdAt: s.createdAt || task?.createdAt,
+            fullTitle: s.title,
             companion: s.companion || task?.companion,
             parentSessionId: s.parentSessionId || s.parent_session_id || task?.parentSessionId,
             verified: true,
@@ -619,7 +621,8 @@
         nodes.set(t.id, {
           id: key(t.id),
           sessionId: t.id,
-          role: partner || t.title || t.id,
+          createdAt: stampMs(t.createdAt),
+          role: partner || t.fullTitle || t.title || t.id,
           sessionUrl: "cindy://session/" + t.id,
           ...worker && t.title ? { ...parseWorkerTitle(t.title), title: t.title } : {},
           // A shared request is actionable only on the companion group. Keep
@@ -636,7 +639,7 @@
           messageCount: t.messageCount,
           kind: partner ? "partner" : worker ? "worker" : "ticket",
           pendingInteractions: interactions,
-          cardSummary: live(state) && typeof t.action === "string" ? t.action : listed(t) ? t.preview || "" : "",
+          cardSummary: typeof t.action === "string" && t.action.trim() ? t.action.trim() : t.preview || "",
           lastActivityAt: Math.max(stampMs(t.lastActivityAt), stampMs(t.sessionStamp))
         });
       }
@@ -649,6 +652,7 @@
           const rows = queueRows(q, index);
           if (!rows) throw Error();
           const n = nodes.get(t.id);
+          if (q.current_action_summary && !n.cardSummary) n.cardSummary = q.current_action_summary;
           if (!t.phase && !n.pendingInteractions.length) {
             n.phase = phase(q.phase) || n.phase;
             if (q.active && !live(n.phase)) n.phase = "running";

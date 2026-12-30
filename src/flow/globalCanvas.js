@@ -19,14 +19,15 @@ export function globalCanvas(view, workers, expanded, saved = []) {
     byId.get(a).children.push(byId.get(b));
     incoming.add(b);
   }
-  const rank = new Map(view.groups.flatMap(rows=>rows[0]).map((id,i)=>[id,i]));
+  // The host returns inbox-priority order and may reorder every poll.
+  // Never use activity, phase or arrival order as a creation timestamp.
+  const created=n=>Number.isFinite(n.createdAt) && n.createdAt>0 ? n.createdAt : Infinity;
+  const byCreation=(a,b)=>created(a)-created(b) ||
+    (a.id<b.id?-1:a.id>b.id?1:0);
+  for (const n of byId.values()) n.children.sort(byCreation);
   const custom = new Map(saved.map((id,i)=>[id,i]));
-  // Explicit drags take precedence, including after relocking. Unranked
-  // roots retain the original group order within each kind.
   const roots = [...byId.values()].filter(n=>!incoming.has(n.id))
-    .sort((a,b)=> (custom.get(a.id) ?? Infinity)-(custom.get(b.id) ?? Infinity)
-      || Number(b.kind==='partner')-Number(a.kind==='partner')
-      || (rank.get(a.id) ?? Infinity)-(rank.get(b.id) ?? Infinity));
+    .sort((a,b)=> (custom.get(a.id) ?? Infinity)-(custom.get(b.id) ?? Infinity) || byCreation(a,b));
   const visible = new Set(roots);
   for (const n of visible) {
     const descendants = new Set(n.children);
@@ -51,6 +52,7 @@ export function globalCanvas(view, workers, expanded, saved = []) {
     if (positions.get(rows[0][0])>end) groups.push([]);
     const group = groups.at(-1);
     rows.forEach((row,i)=>{
+      if (i) row.sort((a,b)=>byCreation(byId.get(a),byId.get(b)));
       for (const id of row) byId.get(id).depth=i+1;
       (group[i] ||= []).push(...row);
     });
@@ -68,4 +70,54 @@ export function revealAncestors(id, links, expanded) {
       frontier.add(from);
     }
   }
+}
+
+// Keep the saved slots of temporarily hidden roots when another card moves.
+export function mergeRootOrder(previous, visible) {
+  const live=new Set(visible);
+  let pos=0;
+  const order=previous.map(id=>live.has(id)?visible[pos++]:id);
+  return [...order,...visible.slice(pos)];
+}
+
+// One disclosure per parent. Count direct sessions once, not their subtrees.
+// Ancestor alerts remain visible without inflating the number of siblings.
+export function branchSummary(node,en=false) {
+  const children=[...new Map(node.children.map(n=>[n.id,n])).values()];
+  const workers=children.filter(n=>n.kind==='worker').length;
+  const tickets=children.length-workers;
+  const part=(n,zh,english)=>n ? (en ? n+' '+english+(n===1?'':'s') : n+' 个'+zh) : '';
+  const kinds=[part(workers,'协同','worker'),part(tickets,'工单','ticket')].filter(Boolean).join(' · ');
+  const counts=new Map();
+  for (const n of children) {
+    const phase=approvalCount(n)?'waiting':n.phase==='running' && n.isCoordinating?'coordinating':
+      ['done','idle'].includes(n.phase) && (n.inbox || n.attention || n.unread || n.hasPendingTasks)?'pending':
+      n.phase==='idle' && n.section==='working'?'working':n.phase;
+    counts.set(phase,(counts.get(phase)||0)+1);
+  }
+  const labels=[
+    ['waiting','待拍板','awaiting review'],['error','报错','failed'],['needs_fix','待返修','need revision'],
+    ['running','运行中','running'],['coordinating','统筹中','coordinating'],['queued','排队','queued'],
+    ['pending','待处理','pending'],['working','进行中','working'],['done','已交付','delivered'],
+    ['interrupted','已中断','interrupted'],['stopped','已停止','stopped'],['idle','空闲','idle']
+  ];
+  const states=labels.filter(([k])=>counts.has(k)).map(([k,zh,english])=>
+    counts.get(k)+(en?' '+english:' 路'+zh));
+  const dc=node.descendantCounts || {};
+  const alerts=[];
+  if (dc.waiting> (counts.get('waiting')||0)) alerts.push(en?'Review below':'下级待拍板');
+  if (dc.failed> (counts.get('error')||0)) alerts.push(en?'Error below':'下级报错');
+  if (dc.merges) alerts.push(en?dc.merges+' shared':dc.merges+' 项合流');
+  const running=counts.get('running')===children.length;
+  const actions=[...new Set(children.map(n=>n.cardSummary?.trim()).filter(Boolean))];
+  const limit=actions.length>1?20:42;
+  const highlights=actions.slice(0,2).map(action=>{
+    const chars=Array.from(action);
+    return chars.length>limit ? chars.slice(0,limit).join('')+'…' : action;
+  });
+  const detail=running ? (highlights.join(en?', ':'，') ||
+    (en?'View individual progress':'展开查看每路进度')) : states.join(en?', ':'，');
+  const suffix=running ? (en?' running':'正在运行中') : '';
+  return {label:kinds+suffix,kinds,suffix,
+    detail:[...alerts,detail].filter(Boolean).join(' · '),live:running || counts.has('queued') || counts.has('running')};
 }

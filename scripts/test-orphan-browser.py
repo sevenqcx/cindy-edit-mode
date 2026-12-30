@@ -128,9 +128,9 @@ with sync_playwright() as pw:
     host.evaluate("""()=>{
       meta.length=0; writes.length=0; queue.length=0;
       const row=(id,extra={})=>({id,title:id,kind:'task',phase:'completed',section:'inbox',
-        lastActivityAt:1000,userSendAt:100,status:'active',source:'desktop',queuedCount:0,...extra});
+        createdAt:50,lastActivityAt:1000,userSendAt:100,status:'active',source:'desktop',queuedCount:0,...extra});
       meta.push(row('rh',{title:'定制原生体验：rhTV-ai',unread:true,attention:true}),
-        row('zh',{title:'知微 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
+        row('zh',{createdAt:10,title:'知微 📖',companion:{id:'bot',role:'canonical'},kind:'companion',phase:'idle',source:'bot',section:null}),
         row('deliver',{title:'独立待办',ownerBotId:'bot'}),row('done',{parentSessionId:'rh',section:null}),
         row('quiet',{kind:'companion',section:null,phase:'idle',companion:{id:'quiet',role:'canonical'}}),
         row('temp',{phase:'running',section:'working'}));

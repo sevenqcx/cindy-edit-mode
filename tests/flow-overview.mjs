@@ -286,7 +286,7 @@ console.log('Global partner activity, single completion, ownership and race guar
 import {approvalCount,globalCanvas,GLOBAL_KEY,revealAncestors} from '../src/flow/globalCanvas.js';
 import {createDismissStore} from '../src/flow/dismissStore.js';
 {
-  const nodes=['a','p1','b','p2'].map(id=>({id,kind:id.startsWith('p')?'partner':'session'}));
+  const nodes=['a','p1','b','p2'].map((id,i)=>({id,createdAt:[30,10,40,20][i],kind:id.startsWith('p')?'partner':'session'}));
   const v={...overviewLayout(nodes,[]),nodes,merges:[]};
   const order=saved=>globalCanvas(v,nodes,new Set(),saved).groups.flatMap(g=>g[0]);
   assert.deepEqual(order([]),['p1','p2','a','b']);

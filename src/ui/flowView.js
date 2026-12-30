@@ -1,6 +1,6 @@
 import { sharedCanvas } from './sharedCanvas.js';
 import { workerName } from '../flow/workerName.js';
-import { GLOBAL_KEY, globalCanvas, revealAncestors } from '../flow/globalCanvas.js';
+import { GLOBAL_KEY, globalCanvas, revealAncestors, branchSummary, mergeRootOrder } from '../flow/globalCanvas.js';
 import { summarizeFeed } from '../flow/feedText.js';
 import { createOverviewView, overviewWires } from './overviewView.js';
 // Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
@@ -85,7 +85,7 @@ const FLOW_TEXT = {
     degradedRetryBtn: '立即重试',
     kindWorker: '协同',
     kindTicket: '工单',
-    kindSession: '跨会话', kindMain: '主对话', kindPartner: '伙伴',
+    kindSession: '跨会话', kindMain: '总控', kindPartner: '伙伴',
     kindSubagent: '子任务',
     kindWorkflow: '工作流',
     kindSwarm: '蜂群',
@@ -250,7 +250,7 @@ const FLOW_TEXT = {
     degradedRetryBtn: 'Retry Now',
     kindWorker: 'Team',
     kindTicket: 'Ticket',
-    kindSession: 'Session', kindMain: 'Main Chat', kindPartner: 'Partner',
+    kindSession: 'Session', kindMain: 'Coordinator', kindPartner: 'Partner',
     kindSubagent: 'Subtask',
     kindWorkflow: 'Workflow',
     kindSwarm: 'Swarm',
@@ -532,8 +532,9 @@ function roleIconName(node) {
   return 'member';
 }
 
-function kindBadgeLabel(kind, txt, global=false) {
+function kindBadgeLabel(kind, txt, global=false, depth=0) {
   if (kind === 'partner') return txt.kindPartner;
+  if (global && depth===1 && kind!=='worker') return txt.kindMain;
   if (global && kind === 'session') return txt.kindMain;
   if (kind === 'ticket') return txt.kindTicket;
   if (kind === 'session') return txt.kindSession;
@@ -1295,10 +1296,11 @@ export function createFlowViewController({
       segs.push(txt.subtreeAllDone);
     }
     if (state.global) {
-      segs.length=0;
-      if (dc.waiting) segs.push(isEn ? `${dc.waiting} review` : `${dc.waiting} 待拍板`);
-      if (dc.failed) segs.push(isEn ? `${dc.failed} errors` : `${dc.failed} 报错`);
-      if (dc.merges) segs.push(isEn ? `${dc.merges} shared` : `${dc.merges} 合流`);
+      const {label,detail,live,kinds,suffix}=branchSummary(node,isEn);
+      const toneCls=dc.failed?'has-error':dc.waiting?'has-attention':live?'has-live':'';
+      return {label,detail,units:isEn?null:[kinds,suffix].filter(Boolean),toneCls,expanded,caret:expanded?'▾':'▸',
+        tip:expanded?overview.t('收起分支','Collapse branches'):overview.t('展开各路详情','Expand branches'),
+        key:expanded+'|'+label+'|'+detail};
     }
     const label = segs.length > 0 ? `${txt.subtreePrefix(total)} · ${segs.slice(0, state.global ? 3 : 2).join(' · ')}` : txt.subtreePrefix(total);
     const toneCls = (dc.failed || 0) > 0 || (dc.needsFix || 0) > 0
@@ -1328,12 +1330,14 @@ export function createFlowViewController({
     const summary = node.approvalGroup
       ? overview.t('多个对话共用此伙伴，按伙伴汇总待拍板事项。','Requests across this companion’s chats.')
       : node.cardSummary || node.humanSummary || node.shortStatus || '';
+    const progress=summary || (state.global ? (node.isCoordinating ?
+      overview.t('正在统筹下级任务','Coordinating assignments') : statusBadgeLabel(visualState,node)) : '');
     const isRunning = visualState === 'running';
     const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
     const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
-    const kindTag = node.approvalGroup ? overview.t('伙伴待拍板','Companion requests') : kindBadgeLabel(node.kind, txt, state.global);
+    const kindTag = node.approvalGroup ? overview.t('伙伴待拍板','Companion requests') : kindBadgeLabel(node.kind, txt, state.global, node.depth);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
     const unlocked = !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
@@ -1348,7 +1352,7 @@ export function createFlowViewController({
     const tagKey = [
       node.kind || 'worker',
       kindTag,
-      depthNum >= 2 ? `L${depthNum}` : '',
+      !state.global && depthNum >= 2 ? `L${depthNum}` : '',
       node.isCurrentSession ? '1' : '0',
       node.archived ? '1' : '0',
       node.modelDisplay ? `${node.modelDisplay.brand}:${node.modelDisplay.name}` : '',
@@ -1378,17 +1382,20 @@ export function createFlowViewController({
           `}
         </div>
         <div class="wf-card-tags" data-tag-key="${esc(tagKey)}">
-          ${depthNum >= 2 ? `<span class="wf-depth-chip">L${depthNum}</span>` : ''}
+          ${!state.global && depthNum >= 2 ? `<span class="wf-depth-chip">L${depthNum}</span>` : ''}
           <span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindTag)}</span>
           ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
           ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
           ${renderModelChip(node.modelDisplay)}
         </div>
-        <p class="wf-card-summary">${esc(summary)}</p>
+        <p class="wf-card-summary">${esc(progress)}</p>
         ${subToggle ? `
           <button type="button" class="wf-subtree-toggle ${subToggle.toneCls}" data-flow-action="toggle-subtree" data-toggle-node-id="${esc(node.id)}" data-flow-stop="1" data-toggle-key="${esc(subToggle.key)}" aria-expanded="${subToggle.expanded ? 'true' : 'false'}" title="${esc(subToggle.tip)}">
             <span class="wf-subtree-caret" aria-hidden="true">${subToggle.caret}</span>
-            <span class="wf-subtree-toggle-text">${esc(subToggle.label)}</span>
+            <span class="wf-subtree-toggle-text">${subToggle.units
+              ? subToggle.units.map(text=>`<span class="wf-branch-unit">${esc(text)}</span>`).join('<wbr>')
+              : esc(subToggle.label)}${subToggle.detail ?
+                `<span class="wf-branch-detail">${esc(subToggle.detail)}</span>` : ''}</span>
           </button>
         ` : ''}
         <div class="wf-card-foot">
@@ -1576,7 +1583,7 @@ export function createFlowViewController({
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
     const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
-    const kindTag = kindBadgeLabel(node.kind, txt, state.global);
+    const kindTag = kindBadgeLabel(node.kind, txt, state.global, node.depth);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
     const unlocked = !state.orderLocked && (!node.depth || node.depth <= 1) && !currentTiers?.isDeepTree;
@@ -1690,7 +1697,7 @@ export function createFlowViewController({
       const tagKey = [
         node.kind || 'worker',
         kindTag,
-        depthNum >= 2 ? `L${depthNum}` : '',
+        !state.global && depthNum >= 2 ? `L${depthNum}` : '',
         node.isCurrentSession ? '1' : '0',
         node.archived ? '1' : '0',
         node.modelDisplay ? `${node.modelDisplay.brand}:${node.modelDisplay.name}` : '',
@@ -1698,7 +1705,7 @@ export function createFlowViewController({
       if (tagsEl.dataset.tagKey !== tagKey) {
         tagsEl.dataset.tagKey = tagKey;
         tagsEl.innerHTML = `
-          ${depthNum >= 2 ? `<span class="wf-depth-chip">L${depthNum}</span>` : ''}
+          ${!state.global && depthNum >= 2 ? `<span class="wf-depth-chip">L${depthNum}</span>` : ''}
           <span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindTag)}</span>
           ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
           ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
@@ -1807,7 +1814,7 @@ export function createFlowViewController({
           <div class="flow-drawer-title-row">
             <span class="flow-drawer-role" title="${esc(nameTip(node))}">${esc(displayName(node))}</span>
             ${overview.chip(node.sessionId)}
-            ${node.kind !== 'lead' ? `<span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindBadgeLabel(node.kind, txt, state.global))}</span>` : ''}
+            ${node.kind !== 'lead' ? `<span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindBadgeLabel(node.kind, txt, state.global, node.depth))}</span>` : ''}
             <span class="wf-meta-pill">${esc(roundText)}</span>
             ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
             ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
@@ -2945,8 +2952,9 @@ export function createFlowViewController({
       const from=ids.indexOf(sourceId), to=ids.indexOf(targetId);
       if (from<0 || to<0 || from===to) return;
       ids.splice(to,0,...ids.splice(from,1));
-      writeSavedOrder(GLOBAL_KEY,ids);
-      void syncCanvas({order:ids});
+      const order=mergeRootOrder(readSavedOrder(GLOBAL_KEY),ids);
+      writeSavedOrder(GLOBAL_KEY,order);
+      void syncCanvas({order});
       render();
       return;
     }
@@ -3411,8 +3419,10 @@ export function createFlowViewController({
       const node = nid ? findNodeMetaById(nid) : null;
       if (node && Array.isArray(node.children) && node.children.length > 0) {
         if (state.global) {
+          const focused=document.activeElement===el;
           if (!state.globalExpanded.delete(nid)) state.globalExpanded.add(nid);
           render();
+          if (focused) stageEl.querySelector('[data-toggle-node-id="'+CSS.escape(nid)+'"]')?.focus({preventScroll:true});
           return;
         }
         const curExpanded = isSubtreeExpanded(node, manualCollapsedMap);

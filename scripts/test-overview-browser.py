@@ -27,7 +27,7 @@ host=r"""()=>{
     ['approve','开场画面','waiting_interaction','两版片头已备好，请选定开场。'],
     ['past','历史工单','completed','']
   ].map(([id,title,phase,action])=>({id,title,phase,action,kind:'task',source:'desktop',
-    status:'active',lastActivityAt:'2026-12-30T03:00:00Z',queuedCount:0}));
+    status:'active',createdAt:({film:1,main:2,second:3,third:4})[id]||5,lastActivityAt:'2026-12-30T03:00:00Z',queuedCount:0}));
   const byId=id=>meta.find(t=>t.id===id);
   meta.push({id:'quiet',kind:'companion',companion:{id:'quiet',role:'canonical'},title:'闲置伙伴',
     phase:'idle',isCurrent:true,status:'active',source:'desktop',lastActivityAt:new Date(Date.now()-3600000).toISOString()});
@@ -161,7 +161,7 @@ def run(browser,width,theme):
     def toggle(id):
         f.locator('[data-toggle-node-id=global-'+id+']').click()
     assert '待拍板' in f.locator('[data-toggle-node-id=global-film]').inner_text()
-    assert f.locator('[data-node-id=global-main] .wf-kind-chip').inner_text()=='主对话'
+    assert f.locator('[data-node-id=global-main] .wf-kind-chip').inner_text()=='总控'
     partner=f.locator('[data-node-id=global-film]')
     assert partner.locator('.wf-role-name').inner_text()=='知微'
     assert partner.locator('.wf-kind-chip').inner_text()=='伙伴'
