@@ -10,6 +10,7 @@ import {
   resolveColumnCount,
   walkWorkflowTree,
 } from '../flow/layout.js';
+import { completionTree } from '../flow/completion.js';
 import { createDismissStore } from '../flow/dismissStore.js';
 
 const FLOW_TEXT = {
@@ -87,7 +88,16 @@ const FLOW_TEXT = {
     tagArchived: '已归档',
     tagManualDismissed: '手动收起',
     btnDismiss: '收起',
-    btnDismissTip: '收起卡片至已收尾（不中断后台任务）',
+    btnDismissTip: '收起至已收尾。已完工独立工单同时标记收件箱完成，其他任务继续运行',
+    archivedToast: '已收起，左侧栏工单已归档',
+    handledToast: '已收起并移出左侧待处理，未归档',
+    changedToast: '任务状态有变化，已保留卡片并请求刷新',
+    localToast: '已收起至已收尾，未能确认左侧栏结果',
+    unsupportedToast: '仅在画布收起，当前版本不支持联动',
+    remoteToast: '已在画布收起，远程结果未确认，请先核对左侧栏',
+    deniedToast: '仅在画布收起，未获得任务控制权限',
+    restoreArchived: '恢复到画布，保留归档',
+    restoredArchived: '已恢复到画布，左侧栏仍归档',
     btnRestore: '恢复显示',
     dismissedToast: '已收起至已收尾，不中断后台任务；有新待确认/报错会自动恢复',
     restoredToast: '已恢复显示到工作流画布',
@@ -243,7 +253,16 @@ const FLOW_TEXT = {
     tagArchived: 'Archived',
     tagManualDismissed: 'Hidden',
     btnDismiss: 'Hide',
-    btnDismissTip: 'Hide card to Completed (keeps running in background)',
+    btnDismissTip: 'Hide in Completed. Finished tickets also complete in the inbox. Other tasks keep running.',
+    archivedToast: 'Hidden and archived in the sidebar',
+    handledToast: 'Hidden and removed from pending items without archiving',
+    changedToast: 'Task changed. Keeping the card and refreshing.',
+    localToast: 'Hidden on canvas. Sidebar result unconfirmed.',
+    unsupportedToast: 'Hidden on canvas only. Inbox completion is unsupported.',
+    remoteToast: 'Hidden on canvas. Check the remote inbox before retrying.',
+    deniedToast: 'Hidden on canvas only. Task control permission missing.',
+    restoreArchived: 'Restore to canvas only',
+    restoredArchived: 'Restored to canvas. Still archived in the sidebar.',
     btnRestore: 'Restore',
     dismissedToast: 'Hidden to Completed (runs in background); auto-restores on new approval/error',
     restoredToast: 'Restored to workflow canvas',
@@ -1798,7 +1817,7 @@ export function createFlowViewController({
                 </div>
                 <div class="wf-wrapped-right">
                   ${w.manuallyDismissed ? `
-                    <button type="button" class="wf-restore-btn" data-flow-action="restore-node" data-restore-node-id="${esc(w.id)}" data-flow-stop="1">${esc(txt.btnRestore)}</button>
+                    <button type="button" class="wf-restore-btn" data-flow-action="restore-node" data-restore-node-id="${esc(w.id)}" data-flow-stop="1">${esc(w.archived ? txt.restoreArchived : txt.btnRestore)}</button>
                   ` : ''}
                   <span class="wf-meta-pill">${esc(txt.roundBadge(wRounds))}</span>
                   ${rel ? `<span class="wf-wrapped-time">${esc(rel)}</span>` : ''}
@@ -1820,7 +1839,8 @@ export function createFlowViewController({
   function renderFeedModal() {
     if (!state.feedOpen) return '';
     const txt = tr();
-    const meta = [state.snapshot?.lead, ...allTreeWorkers(state.snapshot?.workers), ...(state.snapshot?.wrappedWorkers || [])]
+    const projected = getProjectedSnapshot();
+    const meta = [projected?.lead, ...allTreeWorkers(projected?.workers), ...(projected?.wrappedWorkers || [])]
       .find(w => w?.sessionId === state.feedSessionId) || state.feedMeta || {};
     const data = state.feedData;
     const role = data?.role || meta.role || txt.currentTask;
@@ -3163,9 +3183,11 @@ export function createFlowViewController({
   let lastNodeClick = { id: '', ts: 0 };
 
   function findNodeMetaById(nid) {
-    const all = [state.snapshot?.lead, ...allTreeWorkers(state.snapshot?.workers)].filter(Boolean);
+    const all = [state.snapshot?.lead, ...allTreeWorkers(getProjectedSnapshot()?.workers)].filter(Boolean);
     return all.find((n) => n.id === nid) || null;
   }
+
+  const dismissing = new Set();
 
   async function handleAction(el) {
     const act = el.getAttribute('data-flow-action');
@@ -3190,27 +3212,61 @@ export function createFlowViewController({
     if (act === 'dismiss-node') {
       const nid = el.getAttribute('data-dismiss-node-id') || '';
       const node = nid ? findNodeMetaById(nid) : null;
-      if (node && node.kind !== 'lead') {
-        dismissStore.dismissNode(dismissRootKey(), node, Date.now());
-        if (state.selectedNodeId === nid) {
-          clearDetail();
-          state.selectedNodeId = null;
-          state.traceOpen = false;
+      if (!node || node.kind === 'lead') return;
+      const key = dismissRootKey();
+      const target = node.sessionId;
+      if (dismissing.has(target)) return;
+      // Use the unfiltered node so hidden descendants still block completion.
+      const original = allTreeWorkers(state.snapshot.workers).find(n => n.id === nid) || node;
+      const viewer = state.snapshot.viewedFromSessionId || state.snapshot.sessionId;
+      let toast = txt.dismissedToast;
+      let mode = null;
+      if (!node.archived && completionTree(state.snapshot, original, effectiveSessionId())) {
+        dismissing.add(target);
+        let res;
+        try {
+          res = await callTool('flow_complete_session', { sessionId: viewer, target, nodeId: nid });
+        } catch (e) {
+          res = { code: e?.code || e?.message };
+        } finally {
+          dismissing.delete(target);
         }
-        render();
-        onToast(txt.dismissedToast);
+        const code = String(res?.code || '');
+        if (/PRECONDITION_FAILED/.test(code)) {
+          if (key === dismissRootKey()) {
+            onToast(txt.changedToast);
+            void refreshSnapshot(true);
+          }
+          return;
+        }
+        if (!code && ['archived', 'handled'].includes(res?.mode)) mode = res.mode;
+        toast = mode === 'archived' ? txt.archivedToast : mode === 'handled' ? txt.handledToast
+          : /UNSUPPORTED_CAPABILITY/.test(code) ? txt.unsupportedToast
+          : /REMOTE_/.test(code) ? txt.remoteToast
+          : /DENIED|FORBIDDEN|UNAUTHORIZED|NOT_APPROVED|PERMISSION|NOT_GRANTED/i.test(code) ? txt.deniedToast : txt.localToast;
       }
+      dismissStore.dismissNode(key, original, Date.now(), mode || (toast === txt.remoteToast ? 'unknown' : null));
+      if (key !== dismissRootKey()) return;
+      if (state.selectedNodeId === nid) {
+        clearDetail();
+        state.selectedNodeId = null;
+        state.traceOpen = false;
+      }
+      render();
+      onToast(toast);
+      if (mode || toast !== txt.dismissedToast) void refreshSnapshot(true);
       return;
     }
     if (act === 'restore-node') {
       const nid = el.getAttribute('data-restore-node-id') || '';
+      const archived = getProjectedSnapshot()?.wrappedWorkers?.find(w => w.id === nid)?.archived;
       if (nid && dismissStore.restoreNode(dismissRootKey(), nid, { snapshot: state.snapshot, manualCollapsedMap })) {
         const afterSnap = getProjectedSnapshot();
         if (state.wrappedDrawerOpen && (!afterSnap?.wrappedWorkers || afterSnap.wrappedWorkers.length === 0)) {
           state.wrappedDrawerOpen = false;
         }
         render();
-        onToast(txt.restoredToast);
+        onToast(archived ? txt.restoredArchived : txt.restoredToast);
       }
       return;
     }
@@ -3609,7 +3665,8 @@ export function createFlowViewController({
       if (!raw) { onToast(txt.noSessionUrl); return; }
       const sid = device && !raw.includes('::') ? device + '::' + raw : raw;
       const upstream = state.snapshot?.upstreamSession;
-      const target = [state.snapshot?.lead, ...allTreeWorkers(state.snapshot?.workers), ...(state.snapshot?.wrappedWorkers || []), state.feedMeta]
+      const projected = getProjectedSnapshot();
+      const target = [projected?.lead, ...allTreeWorkers(projected?.workers), ...(projected?.wrappedWorkers || []), state.feedMeta]
         .find(w => w?.sessionId === raw || w?.sessionId === sid) ||
         { kind: 'lead', role: upstream?.title || txt.currentTask };
       const parentNode = target?.parentId ? findNodeMetaById(target.parentId) : null;

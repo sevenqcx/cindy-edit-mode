@@ -1589,6 +1589,7 @@ cindy.onHostMessage(async (msg) => {
 
     if (
       tool === 'flow_snapshot'
+      || tool === 'flow_complete_session'
       || tool === 'flow_worker_detail'
       || tool === 'flow_open_session'
       || tool === 'flow_node_feed'
@@ -1602,6 +1603,7 @@ cindy.onHostMessage(async (msg) => {
     ) {
       let res;
       if (tool === 'flow_snapshot') res = await flowEngine.handleFlowSnapshot(args);
+      else if (tool === 'flow_complete_session') res = await flowEngine.handleFlowCompleteSession(args);
       else if (tool === 'flow_worker_detail') res = await flowEngine.handleFlowWorkerDetail(args);
       else if (tool === 'flow_open_session') res = await flowEngine.handleFlowOpenSession(args);
       else if (tool === 'flow_node_feed') res = await flowEngine.handleFlowNodeFeed(args);

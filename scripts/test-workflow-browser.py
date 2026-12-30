@@ -775,6 +775,98 @@ with sync_playwright() as pw:
     b.locator('[data-restore-node-id="qa-l6"]').click()
     assert b.locator('[data-node-id="qa-l3"]').is_visible() and b.locator('[data-node-id="qa-l4"]').is_visible() and b.locator('[data-node-id="qa-l5"]').is_visible() and b.locator('[data-node-id="qa-l6"]').is_visible(), 'QA-5: Restoring deep L6 must unfold collapsed L3 ancestor so L6 is immediately visible'
     print('v3.11.0 QA Regression PASS: 6-level needs_fix chain, running->done->running wake, waiting heartbeat no false-wake & L6 restore unfolds collapsed L3')
+    # Drive the shipped UI and main.js, with a synthetic inbox (no real host writes).
+    b.evaluate("""() => {
+      window.writes=[]; window.syncCalls=0;
+      window.runTool=(tool,args)=>new Promise(resolve=>{
+        const callId=String(++counter); callbacks.set(callId,resolve);
+        navListeners.forEach(fn=>fn({type:'tool-call',tool,args,callId}));
+      });
+      window.bridge=(name,args)=>{
+        if(name==='flow_complete_session') { syncCalls++; return runTool(name,args) }
+        return {structuredContent:{changed:false}};
+      };
+      window.seed=async (mode,device='')=>{
+        window.outcome=mode;window.device=device;
+        window.rootId=device+'test-'+mode;window.jobId=device+'job';
+        window.rows=[{id:'test-'+mode,title:'测试主控'},
+          {id:'job',title:'复核完成',parentSessionId:'test-'+mode,lastActivityAt:new Date().toISOString()}];
+        window.reloadTree=async()=>{
+          const res=await runTool('flow_snapshot',{sessionId:rootId,forceRefresh:true});
+          __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(res.structuredContent,{wrappedDrawerOpen:false,selectedNodeId:null});
+        };
+        await reloadTree();
+      };
+      cindy.host={async call(_,name,a){
+        if(name==='list_sessions') return {structuredContent:device?{groups:[{deviceId:'mac',local:false,sessions:rows}]}:{sessions:rows}};
+        if(name==='get_task_digest') return {structuredContent:{ok:true,phase:'finished',session_id:a.session_id}};
+        if(name==='get_chat_history') return {structuredContent:{messages:[]}};
+        if(name==='complete_sessions'){
+          writes.push(a);
+          if(outcome==='archived') { await new Promise(r=>window.resumeWrite=r); rows.pop() }
+          if(outcome==='offline') throw Error('offline');
+          const ok=['handled','archived'].includes(outcome);
+          return {isError:!ok,content:[{type:'text',text:JSON.stringify(ok?
+            {ok,count:1,changed:[{session_id:jobId,mode:outcome}]}:{ok,errorCode:outcome})}]};
+        }
+        throw Error(name);
+      }};
+    }""")
+    job = b.locator('[data-node-id="job"]')
+    b.evaluate("seed('archived')")
+    job.hover()
+    job.locator('.wf-card-dismiss').click()
+    b.wait_for_function('!!window.resumeWrite')
+    job.locator('.wf-card-dismiss').click()
+    assert b.evaluate('syncCalls===1 && writes.length===1')
+    b.evaluate('resumeWrite()')
+    b.wait_for_function("document.querySelector('#toast').innerText.includes('左侧栏工单已归档')")
+    assert b.evaluate("writes[0]")=={'session_ids':['job']}
+    b.evaluate('reloadTree()')
+    b.locator(wrapped).click()
+    assert b.locator('[data-wrapped-id="job"] .wf-archived-chip').is_visible()
+    b.locator('[data-restore-node-id="job"]').click()
+    for _ in range(2):
+        b.evaluate('reloadTree()')
+        assert job.locator('.wf-archived-chip').is_visible()
+    job.hover()
+    job.locator('.wf-card-dismiss').click()
+    assert b.evaluate('writes.length===1')
+    b.evaluate("seed('handled','mac::')")
+    job.locator('.wf-card-head').click()
+    b.locator('.wf-drawer-dismiss-btn').click()
+    b.wait_for_function("document.querySelector('#toast').innerText.includes('移出左侧待处理，未归档')")
+    assert b.evaluate('writes[1]')=={'session_ids':['mac::job']}
+    b.locator(wrapped).click()
+    assert not b.locator('[data-wrapped-id="job"] .wf-archived-chip').count()
+    b.locator('[data-restore-node-id="job"]').click()
+    for code, hint in [('PRECONDITION_FAILED','保留卡片'),('PERMISSION_DENIED','权限'),
+                       ('UNSUPPORTED_CAPABILITY','不支持'),('REMOTE_RESULT_UNKNOWN','远程结果未确认'),
+                       ('offline','未能确认')]:
+        b.evaluate('(mode)=>seed(mode)',code)
+        job.hover()
+        job.locator('.wf-card-dismiss').click()
+        b.wait_for_function("hint=>document.querySelector('#toast').innerText.includes(hint)",arg=hint)
+        assert job.is_visible()==(code=='PRECONDITION_FAILED')
+    before = b.evaluate('syncCalls')
+    for phase in ['running','queued','waiting','error','needs_fix','worker','descendant','current','missing']:
+        b.evaluate("""p=>{
+          const n={id:'unsafe',kind:'ticket',role:'安全检查',phase:'done',sessionId:'unsafe'};
+          if(p==='worker') n.kind='worker';
+          else if(p==='current') n.isCurrentSession=true;
+          else if(p==='missing') n.sessionId='';
+          else if(p==='descendant') n.children=[{...n,id:'child',sessionId:'child',phase:'waiting'}];
+          else n.phase=p;
+          const id='root-'+p;
+          __SIDECAR_STUDIO_TEST__.injectFlowSnapshot({sessionId:id,lead:{id,sessionId:id,kind:'lead',phase:'running'},workers:[n],wrappedWorkers:[]});
+        }""",phase)
+        unsafe = b.locator('[data-node-id="unsafe"]')
+        assert not b.locator('.wf-lead-card .wf-card-dismiss').count()
+        unsafe.hover()
+        unsafe.locator('.wf-card-dismiss').click()
+        assert not unsafe.count()
+    assert b.evaluate('syncCalls')==before==7
+    print('3.12 inbox PASS: local archive, scoped handled, double click, drawer, prune/restore, failures and unsafe branches')
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()

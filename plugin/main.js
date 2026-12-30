@@ -1,4 +1,46 @@
 (() => {
+  // src/flow/completion.js
+  function completionTree(snapshot, target, foreground = "") {
+    const root = snapshot?.lead?.sessionId;
+    const sid = target?.sessionId;
+    const valid = (id) => typeof id === "string" && /^(?:[\w-]+::)?[\w-]+$/.test(id);
+    const device = (id) => id.includes("::") ? id.split("::")[0] : "";
+    if (!valid(root) || !valid(sid) || device(root) !== device(sid) || ["local", "all"].includes(device(sid)) || snapshot.degraded || snapshot.indexRetryPending || [
+      root,
+      snapshot.sessionId,
+      snapshot.viewedFromSessionId,
+      snapshot.foregroundSession?.sessionId,
+      foreground
+    ].includes(sid) || target.isCurrentSession || target.archived || !["ticket", "session"].includes(target.kind) || target.orcaRole === "worker" || target.isCanonicalCompanion || target.taskKind === "orca_worker") return null;
+    const stack = [target], nodes = /* @__PURE__ */ new Map(), seen = /* @__PURE__ */ new Set();
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n || seen.has(n)) return null;
+      seen.add(n);
+      if (!n.archived) {
+        if (!valid(n.sessionId) || device(n.sessionId) !== device(root) || nodes.has(n.sessionId) || n.sessionId === root || n.phase !== "done" || n.ownPhase && n.ownPhase !== "done" || n.runtimeState && !["idle", "done"].includes(n.runtimeState) || n.outcome && n.outcome !== "succeeded" || n.reviewStatus && !["passed", "approved"].includes(n.reviewStatus) || n.pendingQuestion || n.pendingInteractions?.length || Number(n.queuedCount || 0) !== 0 || n.hasChildren && !n.children?.length) return null;
+        nodes.set(n.sessionId, n);
+      }
+      for (const child of n.children || []) stack.push(child);
+    }
+    return nodes;
+  }
+  function completionReceipt(raw, sid) {
+    let result = raw?.structuredContent;
+    if (!result) {
+      try {
+        result = JSON.parse(raw?.content?.find((b) => b.type === "text")?.text);
+      } catch {
+      }
+    }
+    if (raw?.isError || result?.ok !== true) {
+      return { code: result?.errorCode || raw?.errorCode || "UNKNOWN" };
+    }
+    const row = result.changed?.[0];
+    if (result.count !== 1 || result.changed?.length !== 1 || row?.session_id !== sid || !["handled", "archived"].includes(row.mode)) return { code: "UNKNOWN" };
+    return { mode: row.mode };
+  }
+
   // src/flow/humanizer.js
   var DOC_EXT_RE = /\.(?:docx|md|markdown|txt|srt|html|htm|pdf)$/i;
   var UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -1675,7 +1717,7 @@
       }
       return cached?.data || null;
     }
-    async function fetchWorkerActivity(scopedWorkerId, isActive, force, workingDir = "") {
+    async function fetchWorkerActivity(scopedWorkerId, isActive, force, workingDir = "", verify = null) {
       const now = getNow();
       const rev = revisionFor(scopedWorkerId);
       const cached = workerActCache.get(scopedWorkerId);
@@ -1760,9 +1802,11 @@
         }
       } catch {
       }
+      if (verify?.tree.has(scopedWorkerId)) verify.failed = true;
       return cached || null;
     }
-    async function fetchSessionIndexResult(force = false) {
+    async function fetchSessionIndexResult(force = false, remote = null) {
+      if (remote) force = true;
       const now = getNow();
       const generation = indexGeneration;
       if (!force && !sessionIndexCache.degraded && sessionIndexCache.fetchedAt > 0 && now - sessionIndexCache.fetchedAt < SESSION_INDEX_TTL_MS) {
@@ -1786,6 +1830,7 @@
       let lastErr = "";
       try {
         const res = await hostCall("cindy_helper", "list_sessions", {
+          ...remote ? { device: remote } : {},
           include_deleted: false,
           time_field: "activity",
           order: "desc",
@@ -1794,16 +1839,18 @@
         if (res.ok && res.data) {
           const rawGroups = Array.isArray(res.data.groups) ? res.data.groups : null;
           const allGroupsFailed = Boolean(rawGroups && rawGroups.length > 0 && rawGroups.every((g) => !g || g.ok === false));
-          if (!allGroupsFailed) {
+          if (!allGroupsFailed && (!remote || rawGroups?.some((g) => g?.ok !== false && !g.local && g.deviceId === remote))) {
             const nextMap = /* @__PURE__ */ new Map();
             const groups = rawGroups ? rawGroups : Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: "local", sessions: res.data.sessions }] : [];
             for (const grp of groups) {
               if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+              if (remote && (grp.local || grp.deviceId !== remote)) continue;
               if (grp.local && grp.deviceId && grp.deviceId !== "local") localDeviceId = grp.deviceId;
               const devId = grp.local || grp.deviceId === "local" ? null : grp.deviceId || null;
               for (const s of grp.sessions) {
                 if (!s || !s.id) continue;
                 const parsed = parseScopedSessionId(s.id);
+                if (parsed.deviceId && parsed.deviceId !== grp.deviceId && parsed.deviceId !== devId) continue;
                 const rawId = parsed.rawSessionId;
                 if (!rawId) continue;
                 const status = String(s.status || "").toLowerCase();
@@ -1838,7 +1885,7 @@
                 nextMap.set(entry.id, entry);
               }
             }
-            if (indexGeneration === generation) {
+            if (!remote && indexGeneration === generation) {
               sessionIndexCache = {
                 map: nextMap,
                 fetchedAt: now,
@@ -1864,6 +1911,7 @@
       } catch (err) {
         lastErr = err?.message || "list_sessions failed";
       }
+      if (remote) return { map: /* @__PURE__ */ new Map(), degraded: true, error: lastErr };
       const failCount = sessionIndexCache.failCount + 1;
       const delayMs = INDEX_BACKOFF_STEPS_MS[Math.min(failCount - 1, INDEX_BACKOFF_STEPS_MS.length - 1)];
       const nextRetryAt = now + delayMs;
@@ -3028,6 +3076,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           orcaRole: node.orcaRole || "",
           isNestedOrcaLead: Boolean(node.isNestedOrcaLead),
           archived: Boolean(node.archived),
+          isCanonicalCompanion: Boolean(node.isCanonicalCompanion),
           isCurrentSession: Boolean(node.isCurrentSession),
           needsWrapUp,
           hasReportSummary,
@@ -3532,7 +3581,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
       return false;
     }
-    async function handleFlowSnapshot(args = {}) {
+    async function handleFlowSnapshot(args = {}, verify = null) {
       if (typeof args.knownForegroundSeq === "number" && foregroundSession.sessionId && args.knownForegroundSeq < foregroundSession.seq && args.sessionId !== foregroundSession.sessionId) {
         return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
       }
@@ -3609,7 +3658,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const indexAtStart = indexGeneration;
       const [syncPage1Info, indexResult] = await Promise.all([
         shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(null),
-        fetchSessionIndexResult(forceRefresh),
+        fetchSessionIndexResult(forceRefresh, scope.deviceId),
         ensureCompanionsWatch().catch(() => {
         })
       ]);
@@ -3735,7 +3784,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             phase: selfDigest?.phase || selfIndexMeta?.phase || "",
             kind: isOrcaMember(selfIndexMeta) || isOrcaMember(selfDigest) ? "worker" : "ticket"
           }
-        });
+        }, verify);
         if (parentRes?.ok && parentRes.payload && Array.isArray(parentRes.payload.workers) && treeContainsCurrentSession(parentRes.payload.workers)) {
           const pData = parentRes.payload;
           const upstreamSession2 = {
@@ -3782,6 +3831,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
       const actTargets = canvasWorkersToEnrich.filter((w) => {
         if (w.archived) return false;
+        if (verify?.tree.has(w.sessionId)) return true;
         const dg = digestsBySession.get(w.sessionId);
         const ph = normalizePhase(
           extractExplicitPhaseFromRecord(dg) || w.phase,
@@ -3797,7 +3847,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             extractExplicitPhaseFromRecord(dg) || w.phase,
             !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null
           );
-          const act = await fetchWorkerActivity(w.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir);
+          const act = await fetchWorkerActivity(w.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir, verify);
           return [w.sessionId, act];
         },
         MAX_ACTIVE_ENRICH_CONCURRENCY
@@ -3928,6 +3978,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         for (const [sid, dg] of waveDigestEntries) digestsBySession.set(sid, dg);
         const waveActTargets = waveCandidates.filter((ch) => {
           if (ch.archived || !ch.sessionId || workerActBySession.has(ch.sessionId)) return false;
+          if (verify?.tree.has(ch.sessionId)) return true;
           const dg = digestsBySession.get(ch.sessionId);
           const ph = normalizePhase(
             extractExplicitPhaseFromRecord(dg) || ch.phase,
@@ -3943,7 +3994,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
               extractExplicitPhaseFromRecord(dg) || ch.phase,
               !scope.isRemote ? liveTaskState.get(parseScopedSessionId(ch.sessionId).rawSessionId) : null
             );
-            const act = await fetchWorkerActivity(ch.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir);
+            const act = await fetchWorkerActivity(ch.sessionId, ph === "running" || ph === "waiting", forceRefresh, workingDir, verify);
             return [ch.sessionId, act];
           },
           MAX_ACTIVE_ENRICH_CONCURRENCY
@@ -4179,6 +4230,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         ...finalModel
       };
       if (cache.requestId === requestId) Object.assign(cache, {
+        completionIndex: sessionIndexMap,
         lastSnapshot: payload,
         renderedRevision,
         variant,
@@ -4187,6 +4239,75 @@ ${String(tasks[i] || "")}`.trim() : brief;
         indexDegraded: isIndexDegraded
       });
       return { ok: true, payload };
+    }
+    const completing = /* @__PURE__ */ new Set();
+    function completionCandidate(snapshot, args) {
+      const stack = (snapshot?.workers || []).map((node) => [node, snapshot.lead?.sessionId]);
+      while (stack.length) {
+        const [node, parent] = stack.pop();
+        if (node.id === args.nodeId && node.sessionId === args.target) {
+          const tree = completionTree(snapshot, node, foregroundSession.sessionId);
+          return tree && { tree, parent };
+        }
+        for (const child of node.children || []) stack.push([child, node.sessionId]);
+      }
+      return null;
+    }
+    async function handleFlowCompleteSession(args = {}) {
+      const { sessionId, target } = args;
+      const reply = (payload) => ({ ok: true, payload });
+      const stale = () => reply({ code: "PRECONDITION_FAILED" });
+      const cache = sessionCaches.get(sessionId);
+      const before = completionCandidate(cache?.lastSnapshot, args);
+      if (!before || completing.has(target)) return stale();
+      completing.add(target);
+      try {
+        const generation = indexGeneration;
+        const fresh = await handleFlowSnapshot({ sessionId, forceRefresh: true }, before);
+        if (before.failed) return reply({ code: "UNVERIFIED" });
+        const snap = fresh.payload;
+        if (snap?.degraded) return reply({ code: "INDEX_UNAVAILABLE" });
+        const current = completionCandidate(snap, args);
+        const source = sessionCaches.get(snap?.lead?.sessionId);
+        const index = source?.completionIndex;
+        if (!current || !index || before.parent !== current.parent || current.tree.size !== before.tree.size) return stale();
+        for (const [sid, node] of current.tree) {
+          const prev = before.tree.get(sid);
+          if (!prev || prev.roundCount !== node.roundCount || node.lastActivityAt > prev.lastActivityAt) return stale();
+        }
+        const meta = index.get(target);
+        const scope = parseScopedSessionId(target);
+        if (!meta || scope.deviceId && scope.deviceId === localDeviceId || meta.archived || meta.status === "deleted" || isOrcaMember(meta) || isCompanionRoot(meta) || ["scheduler", "plugin-page"].includes(meta.source)) {
+          return reply({ code: "UNVERIFIED" });
+        }
+        const first = meta.parentSessionId ? null : await openingMessage(target);
+        if (!meta.parentSessionId && !first?.agentMeta?.origin?.senderSessionId && !first?.agentMeta?.origin?.sessionId) return reply({ code: "UNVERIFIED" });
+        const lineage = detectUpstreamParent(first ? [first] : [], null, meta, false, scope, index);
+        if (!lineage || lineage.parentScopedId !== current.parent) return reply({ code: "UNVERIFIED" });
+        for (const item of index.values()) {
+          const parent = item.parentSessionId ? scopeSessionId(item.deviceId, item.parentSessionId) : childToParentMap.get(item.id);
+          if (!item.archived && current.tree.has(parent) && !current.tree.has(item.id)) return stale();
+        }
+        const host = getCindy()?.host;
+        if (!host?.call) return reply({ code: "UNSUPPORTED_CAPABILITY" });
+        const checks = await mapLimited([...current.tree.keys()], async (sid) => {
+          const res = unpackHostCall(await host.call("cindy_helper", "get_task_digest", { session_id: sid }));
+          const d = res.data;
+          const id = parseScopedSessionId(sid);
+          if (!res.ok || !d || d.ok === false || !d.session_id || ![sid, id.rawSessionId].includes(d.session_id)) return "UNVERIFIED";
+          if (d.archived || ["archived", "deleted"].includes(d.status) || sid === target && (isOrcaMember(d) || isCompanionRoot(d)) || mapPhaseString(d.phase) !== "done" || extractExplicitPhaseFromRecord(d) !== "done" || d.error || Number(d.queued_count ?? d.queuedCount ?? 0) !== 0 || index.get(sid)?.queuedCount || d.pendingInteractions?.length || d.pending_interactions?.length || extractPendingQuestion(d) || ["needs_fix", "rejected"].includes(extractExplicitReviewStatusFromRecord(d))) return "PRECONDITION_FAILED";
+          return "";
+        });
+        if (checks.includes("PRECONDITION_FAILED") || generation !== indexGeneration || cache.lastSnapshot !== snap || cache.dirty || source.dirty || !completionCandidate(snap, args)) return stale();
+        if (checks.some(Boolean)) return reply({ code: "UNVERIFIED" });
+        const raw = await host.call("cindy_helper", "complete_sessions", { session_ids: [target] });
+        return reply(completionReceipt(raw, target));
+      } catch (err) {
+        const reason = String(err?.code || err?.errorCode || err?.message || "");
+        return reply({ code: reason.match(/PRECONDITION_FAILED|UNSUPPORTED_CAPABILITY|REMOTE_\w+|\w*(?:DENIED|FORBIDDEN|UNAUTHORIZED|NOT_APPROVED|PERMISSION|NOT_GRANTED)\w*/i)?.[0]?.toUpperCase() || "UNKNOWN" });
+      } finally {
+        completing.delete(target);
+      }
     }
     async function handleFlowWorkerDetail(args = {}) {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
@@ -5263,6 +5384,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       updateForegroundSession,
       getForegroundSession,
       handleFlowSnapshot,
+      handleFlowCompleteSession,
       handleFlowWorkerDetail,
       handleFlowNodeFeed,
       handleFlowOpenSession,
@@ -6711,9 +6833,10 @@ ${JSON.stringify(payloadForPrompt, null, 2)}`
         );
         return;
       }
-      if (tool === "flow_snapshot" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
+      if (tool === "flow_snapshot" || tool === "flow_complete_session" || tool === "flow_worker_detail" || tool === "flow_open_session" || tool === "flow_node_feed" || tool === "flow_interaction_detail" || tool === "flow_interaction_answer" || tool === "flow_sessions" || tool === "flow_team_options" || tool === "flow_save_presets" || tool === "flow_launch_team" || tool === "flow_pick_model") {
         let res;
         if (tool === "flow_snapshot") res = await flowEngine.handleFlowSnapshot(args);
+        else if (tool === "flow_complete_session") res = await flowEngine.handleFlowCompleteSession(args);
         else if (tool === "flow_worker_detail") res = await flowEngine.handleFlowWorkerDetail(args);
         else if (tool === "flow_open_session") res = await flowEngine.handleFlowOpenSession(args);
         else if (tool === "flow_node_feed") res = await flowEngine.handleFlowNodeFeed(args);

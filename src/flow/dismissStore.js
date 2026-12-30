@@ -1,7 +1,4 @@
-// Pure view-layer manual card dismiss/hide, restore & auto-wake logic for Sidecar Studio v3.11.0.
-// Zero host permissions, zero backend task mutation; persists per root session in localStorage
-// with automatic in-memory fallback.
-
+// Local card visibility and wake watermarks. A receipt can outlive the host tree.
 export const DISMISS_STORAGE_PREFIX = 'sidecar-studio-dismissed-v1:';
 
 const INACTIVE_PHASES = new Set(['done', 'idle', 'stopped', 'interrupted']);
@@ -312,6 +309,22 @@ export function applyDismissalsToSnapshot(snapshot, dismissedMap = {}, { manualC
   }
 
   const { nodeById } = buildParentIndex(snapshot);
+  // Archive pruning may move a ticket to wrappedWorkers or drop it entirely.
+  // Rehydrate minimal display metadata only. Never persist history or logs.
+  const retained = [];
+  for (const record of Object.values(dismissedMap)) {
+    const card = record?.card;
+    if (!card || nodeById.has(card.id)) continue;
+    const wrapped = snapshot.wrappedWorkers?.find(w => w.id === card.id);
+    retained.push({ ...card, archived: card.archived || !!wrapped?.archived,
+      depth: 1, parentId: snapshot.lead?.id, children: [], hasChildren: false });
+  }
+  if (retained.length) {
+    const ids = new Set(retained.map(n => n.id));
+    const wrappedWorkers = (snapshot.wrappedWorkers || []).filter(w => !ids.has(w.id));
+    snapshot = { ...snapshot, workers: [...snapshot.workers, ...retained], wrappedWorkers,
+      stats: { ...snapshot.stats, wrappedCount: wrappedWorkers.length } };
+  }
   const nextMap = { ...dismissedMap };
   let changed = false;
   let watermarkUpdated = false;
@@ -351,19 +364,22 @@ export function applyDismissalsToSnapshot(snapshot, dismissedMap = {}, { manualC
     const kept = [];
     for (const n of list) {
       if (!n || !n.id) continue;
-      if (nextMap[n.id]) {
-        dismissedWrapped.push(toDismissedWrappedEntry(n, nextMap[n.id]));
+      const record = nextMap[n.id];
+      const archived = record?.card?.archived && !n.archived;
+      const display = archived ? { ...n, archived: true, needsWrapUp: false } : n;
+      if (record && !record.restored) {
+        dismissedWrapped.push(toDismissedWrappedEntry(display, record));
         continue;
       }
       if (Array.isArray(n.children) && n.children.length > 0) {
         const nextKids = filterTree(n.children);
         if (nextKids.length !== n.children.length || nextKids.some((k, i) => k !== n.children[i])) {
-          kept.push({ ...n, children: nextKids, hasChildren: nextKids.length > 0 });
+          kept.push({ ...display, children: nextKids, hasChildren: nextKids.length > 0 });
         } else {
-          kept.push(n);
+          kept.push(display);
         }
       } else {
-        kept.push(n);
+        kept.push(display);
       }
     }
     return kept;
@@ -371,6 +387,7 @@ export function applyDismissalsToSnapshot(snapshot, dismissedMap = {}, { manualC
 
   const visibleWorkers = filterTree(snapshot.workers);
   if (dismissedWrapped.length === 0) {
+    snapshot = { ...snapshot, workers: visibleWorkers };
     return { snapshot, nextDismissedMap: nextMap, changed, watermarkUpdated, wokenIds };
   }
 
@@ -443,7 +460,7 @@ export function createDismissStore(opts = {}) {
     return clean;
   }
 
-  function dismissNode(rootKey, node, nowMs = Date.now()) {
+  function dismissNode(rootKey, node, nowMs = Date.now(), mode = null) {
     if (!node || !node.id || node.kind === 'lead') return null;
     const map = readMap(rootKey);
     const record = {
@@ -451,6 +468,11 @@ export function createDismissStore(opts = {}) {
       dismissedAt: Number(nowMs) || Date.now(),
       watermark: captureSubtreeWatermark(node),
     };
+    if (mode || node.archived || map[node.id]?.card) {
+      const { id, sessionId, role, kind, stage, roundCount, lastActivityAt } = node;
+      record.card = { id, sessionId, role, kind, stage, roundCount, lastActivityAt,
+        phase: 'done', runtimeState: 'idle', archived: mode === 'archived' || !!node.archived };
+    }
     map[node.id] = record;
     writeMap(rootKey, map);
     return record;
@@ -460,7 +482,8 @@ export function createDismissStore(opts = {}) {
     if (!nodeId) return false;
     const map = readMap(rootKey);
     const hadTarget = Boolean(map[nodeId]);
-    if (hadTarget) delete map[nodeId];
+    if (map[nodeId]?.card) map[nodeId] = { ...map[nodeId], restored: true };
+    else if (hadTarget) delete map[nodeId];
     const anc = snapshot
       ? expandAncestorChain(nodeId, snapshot, manualCollapsedMap, map)
       : { clearedDismissedIds: [] };

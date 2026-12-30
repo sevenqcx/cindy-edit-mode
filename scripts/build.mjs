@@ -87,7 +87,8 @@ async function buildUi() {
     logLevel: 'info',
   });
 
-  const jsCode = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+  // Trim indentation before markup in multiline templates; preserve the line break.
+  const jsCode = result.outputFiles[0].text.replace(/\n {4,}(?=<[a-z/])/g, '\n').replace(/<\/script/gi, '<\\/script');
   const rawCss = fs.readFileSync(path.join(root, 'src/ui/styles.css'), 'utf8');
   const cssRes = await esbuild.transform(rawCss, { loader: 'css', charset: 'utf8', legalComments: 'none', minify: true });
   const cssCode = cssRes.code;

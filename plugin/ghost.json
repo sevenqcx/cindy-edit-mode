@@ -5,10 +5,10 @@
   "name": "协同编辑台",
   "description": "全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
   "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
-  "version": "3.11.0",
+  "version": "3.12.0",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "相较 v3.10.1 的修复与优化：\n1. 任意深度 N 层多路并行实时协同树与收件箱适配：彻底取消 2 层及固定层数截断，递归实时展示任意深度嵌套与多路并行协同树（防循环引用与已归档分支剪枝）；主伙伴派出的二级协同队长及直属队员只要未关闭/未归档即永久常显（含中途插话及主会话超 120 条冷启动），普通非协同已完成旧单静默超 24 小时自动退进已收尾，非伙伴长任务支持自动翻页扫全历史（上限 2000 条）；父/统筹节点按 error/failed > waiting > running/queued > needs_fix 自底向上聚合下级状态，下级未全部交工前绝不误显「已交付」或提前收尾隐藏整条未交工链路，活跃分支默认逐层展开到底。\n2. 画布卡片手动收起与随时恢复（纯视图层）：非主控任意层级卡片支持在悬停轻操作位与详情抽屉一键收起至底部「已收尾」抽屉（不中断后台任务、零新增权限），按根会话持久化记录动态演进水位指纹，支持一键随时恢复并自动展开被折叠祖先链；当已收起节点或其任意深度子孙产生新待确认、报错、需返修、新派单或由完成/空闲重启时自动唤醒弹回主画布，同态心跳不误唤醒。\n3. 文档读写与格式安全加固：超过 520KB 的截断文本默认只读并绑定当前内容哈希凭据防旧凭据覆写；修复 Word 自闭合空段写坏、拦截 XML 1.0 非法控制字符与复杂域/多段单元格跨段改写，保留混排与超链接；HTML 局改与冲突建议预览统一复用可见文本 UTF-16 替换器，修复 Emoji 后错位与标签属性误改；主进程与后台双端拦截 PDF、BOM 伪装、全文件 NUL 及 UTF-16 编码误写；按真实路径串行写盘并在全部覆写入口及 rename 前复核磁盘哈希防外部新稿被覆盖，同步对齐 open_studio 返回版本哈希与 patch_document 契约；导出排他递增命名不覆写同名文件。\n4. 编辑交互与性能体验：精确坐标与越界 occurrence 局改失配保留待改项不自动换目标，暂存项绑定选词版本防止外部换稿错套旧选区；Word/HTML/SRT/MD 冲突均提供双边对比且确认覆盖仅针对刚核对的精确磁盘版本；未落盘 Word→MD 草稿不误扣暂存，批量暂存仅扣减确认落盘条目；撤销绑定写后版本并确认成功再弹栈；独立请求 ID 管理忙态避免切文档卡灰按钮；修复打开失败页「重新连接」报错；跨目录同名归档须有相似度或历史目录证据并支持拆分；大目录列表与指纹增量缓存且合并并发刷新；长 PDF 远页虚拟化回收并保持缩放定位。\n5. 实时工作流准确性与流畅度：显式区分运行态、执行结果与验收结论，实时空闲不再覆盖失败状态、「待返修/未通过」不再计入已交付；中断/停止不再误增轮次或反推推进中；首屏索引失败保留旧画布并退避自动重试；成员摘要拉取改为限并发队列全覆盖 7 人及以上团队；已归档节点清除残留待确认与审批章；超长会话轮次不回退并标明「至少 N 轮」；闲时渐进降频轮询、按节点 ID 增量更新全树卡片 DOM 保留焦点、选区与滚动位置。",
+  "releaseNotes": "收起已完工的独立工单时，同步执行左侧收件箱的完成操作。普通任务归档，置顶、带工作树、绑定即时通讯或启用中自动化的任务仅移出待处理。运行中、有待处理事项或仍有未完工子任务的卡片只在画布收起。恢复仅影响画布。更新时需确认新增的任务控制权限（control）。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -35,7 +35,7 @@
     "tasks": true,
     "targets": true,
     "companions": true,
-    "hostTools": ["history"]
+    "hostTools": ["history", "control"]
   },
   "node": {
     "entry": "node/worker.cjs",
@@ -173,6 +173,20 @@
           }
         },
         "required": ["path", "patches"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "flow_complete_session",
+      "description": "App-only. On explicit dismissal, complete one verified finished hand-off in the Cindy inbox.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "sessionId": { "type": "string", "maxLength": 256 },
+          "target": { "type": "string", "maxLength": 256 },
+          "nodeId": { "type": "string", "maxLength": 256 }
+        },
+        "required": ["sessionId", "target", "nodeId"],
         "additionalProperties": false
       }
     },
@@ -355,6 +369,7 @@
         "studio_read": { "visibility": ["app"] },
         "studio_write": { "visibility": ["app"] },
         "studio_ai_edit": { "visibility": ["app"] },
+        "flow_complete_session": { "visibility": ["app"] },
         "flow_snapshot": { "visibility": ["app"] },
         "flow_worker_detail": { "visibility": ["app"] },
         "flow_open_session": { "visibility": ["app"] },
