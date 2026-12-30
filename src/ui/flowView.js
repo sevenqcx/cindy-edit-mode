@@ -3204,7 +3204,7 @@ export function createFlowViewController({
     }
     if (act === 'restore-node') {
       const nid = el.getAttribute('data-restore-node-id') || '';
-      if (nid && dismissStore.restoreNode(dismissRootKey(), nid)) {
+      if (nid && dismissStore.restoreNode(dismissRootKey(), nid, { snapshot: state.snapshot, manualCollapsedMap })) {
         const afterSnap = getProjectedSnapshot();
         if (state.wrappedDrawerOpen && (!afterSnap?.wrappedWorkers || afterSnap.wrappedWorkers.length === 0)) {
           state.wrappedDrawerOpen = false;
