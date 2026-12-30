@@ -1,3 +1,4 @@
+import { safeBase, toolInput, visibleText } from './feedText.js';
 import { createOverview } from './overview.js';
 // Real-time Orca & Subagent Workflow Backend Engine for Sidecar Studio v3.0.0.
 // Runs inside Cindy plugin sandbox main.js (and supports dependency injection for Node tests).
@@ -1416,7 +1417,7 @@ export function createFlowEngine(deps = {}) {
           } else if (m.role === 'tool_use') {
             if (extractNormalizedToolCall(m.content)) hasCollabDispatches = true;
             const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || 'tool';
-            const inp = m.content?.input && typeof m.content.input === 'object' ? m.content.input : {};
+            const inp = toolInput(m.content);
             const human = humanizeToolAction(rawName, inp);
             latestTool = { rawName, input: inp, human, tsMs: parseTimestampMs(m.createdAt) };
             const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || '';
@@ -3163,7 +3164,7 @@ export function createFlowEngine(deps = {}) {
       const toolKey = shortToolKey(rawName);
       const now = getNow();
       if (eventType === 'tool_use' && rawName) {
-        const human = humanizeToolAction(rawName, payload.input);
+        const human = humanizeToolAction(rawName, toolInput(payload));
         liveToolActivity.set(sid, { toolName: toolKey, human, inFlight: true, updatedAt: now });
         const trail = liveWorkerTrail.get(sid) || [];
         trail.push({ label: toolKey, human, raw: rawName, tsMs: now, error: false });
@@ -4644,7 +4645,7 @@ export function createFlowEngine(deps = {}) {
         const rawTxt = typeof m.content === 'string'
           ? m.content
           : (typeof m.content?.content === 'string' ? m.content.content : (typeof m.content?.text === 'string' ? m.content.text : ''));
-        const cleaned = cleanFeedUserText(rawTxt);
+        const cleaned = visibleText(cleanFeedUserText(rawTxt));
         if (!cleaned) continue;
         if (tsMs > latestUserTs) latestUserTs = tsMs;
         const fullText = cleaned;
@@ -4653,23 +4654,24 @@ export function createFlowEngine(deps = {}) {
         items.push({ id: mid, kind: 'user', preview, fullText, truncated, tsMs });
       } else if (m.role === 'assistant') {
         const rawTxt = typeof m.content === 'string' ? m.content : (typeof m.content?.text === 'string' ? m.content.text : '');
-        const cleaned = cleanFeedAssistantText(rawTxt);
+        const cleaned = visibleText(cleanFeedAssistantText(rawTxt));
         if (!cleaned) continue;
         const msgDocs = extractDocPathsFromText(cleaned, workingDir);
         for (const dp of msgDocs) pushDoc(dp);
         items.push({ id: mid, kind: 'assistant', text: cleaned, docPaths: msgDocs.slice(0, 3), tsMs });
       } else if (m.role === 'tool_use') {
-        const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || 'tool';
-        const inp = m.content?.input && typeof m.content.input === 'object' ? m.content.input : {};
+        const rawName = m.content?.mcpToolName || m.content?.toolName || m.content?.name || m.toolName || 'tool';
+        const inp = toolInput(m.content);
+        if (!inp.toolSummary) inp.toolSummary = m.toolSummary || m.agentMeta?.toolSummary;
         const human = humanizeToolAction(rawName, inp, locale);
         const pCand = inp.path || inp.Path || inp.file_path || inp.TargetFile || '';
-        for (const dp of extractDocPathsFromText(String(pCand), workingDir)) pushDoc(dp);
-        const step = { label: human.short, detail: human.detail, tsMs };
+        if (safeBase(pCand)) for (const dp of extractDocPathsFromText(String(pCand), workingDir)) pushDoc(dp);
+        const step = { label: human.short, action:human.action || human.short, detail: human.detail, tsMs };
         const prev = items[items.length - 1];
         if (prev && prev.kind === 'tools') {
           prev.steps.push(step);
           prev.count = prev.steps.length;
-          prev.latestShort = step.label;
+          prev.latestShort = step.action;
           prev.latestDetail = step.detail;
           prev.tsMs = tsMs || prev.tsMs;
         } else {
@@ -4677,7 +4679,7 @@ export function createFlowEngine(deps = {}) {
             id: `tools-${mid}`,
             kind: 'tools',
             count: 1,
-            latestShort: step.label,
+            latestShort: step.action,
             latestDetail: step.detail,
             steps: [step],
             tsMs,
@@ -4685,7 +4687,7 @@ export function createFlowEngine(deps = {}) {
         }
       } else if (m.role === 'error') {
         const errStr = typeof m.content === 'string' ? m.content : (m.content?.message || '');
-        const cleanErr = sanitizeHumanText(errStr, 260) || (isEn ? 'Execution encountered an issue.' : '执行遇到异常，建议直达会话查看。');
+        const cleanErr = sanitizeHumanText(visibleText(errStr), 260) || (isEn ? 'Execution encountered an issue.' : '执行遇到异常，建议直达会话查看。');
         items.push({ id: mid, kind: 'error', text: cleanErr, tsMs });
       }
     }
@@ -4697,7 +4699,13 @@ export function createFlowEngine(deps = {}) {
     // Catch equal-length edits and changes to older feed items, including remote history.
     let contentStamp = 0;
     for (const ch of JSON.stringify(items)) contentStamp = ((contentStamp * 31) + ch.charCodeAt(0)) | 0;
-    const pendingQuestion = isArchived ? '' : extractPendingQuestion(digest, liveSt);
+    const pendingQuestion = isArchived ? '' : visibleText(extractPendingQuestion(digest, liveSt));
+    const runtime = liveSt?.state;
+    const reason = visibleText([runtime?.error?.message,runtime?.error,runtime?.blockedReason,
+      runtime?.blocked_reason,digest?.error?.message,digest?.error,digest?.blocked_reason,
+      digest?.blockedReason].find(value=>typeof value==='string' && value.trim())).slice(0,240);
+    const blocked = [digest?.phase,runtime?.phase,runtime?.activity?.phase,digest?.receipt_status].includes('blocked');
+    const activeAction = liveTool?.inFlight ? liveTool.human.action || liveTool.human.short : '';
     const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
     const effectivePhase = (!isArchived && pendingInteractions.length > 0 && phase !== 'error' && phase !== 'stopped' && phase !== 'interrupted') ? 'waiting' : phase;
     const effectiveRuntimeState = ['running', 'waiting', 'queued', 'stopped', 'interrupted'].includes(effectivePhase) ? effectivePhase : 'idle';
@@ -4708,7 +4716,7 @@ export function createFlowEngine(deps = {}) {
     );
     const feedSignature = [
       role, modelDisplay?.name, feedRoundCount, feedRoundCountAtLeast ? '1' : '0', sessionUrl,
-      effectivePhase,
+      effectivePhase, reason, blocked, activeAction,
       outcome || '',
       liveAction,
       items.length,
@@ -4735,7 +4743,7 @@ export function createFlowEngine(deps = {}) {
       roundCountAtLeast: feedRoundCountAtLeast,
       modelDisplay,
       startedAt,
-      liveAction,
+      liveAction, reason, blocked, activeAction,
       sessionUrl,
       docPaths,
       items,

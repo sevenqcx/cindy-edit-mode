@@ -4241,3 +4241,20 @@ textarea.sel-note-textarea {
 .wf-merge-row .wf-source { flex: 1; min-width: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .wf-merge .flow-act-btn:disabled { opacity: .55; cursor: default; }
 .wf-merge .flow-drawer-desc { overflow-wrap: anywhere; }
+
+.wf-feed-summary {
+  flex: none;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin: 10px 14px 0;
+  padding: 7px 9px;
+  font: 500 12px/1.5 var(--font-sans);
+  color: var(--text-0);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.wf-feed-summary > span { font-weight: 600; color: var(--text-1); margin-right: 5px; }

@@ -1,3 +1,4 @@
+import { summarizeFeed } from '../flow/feedText.js';
 import { createOverviewView, overviewWires } from './overviewView.js';
 // Sidecar Studio v3.1.0 — Responsive Orthogonal Bus-Tree Workflow View.
 // Crisp HTML/CSS node cards + live-measured orthogonal rounded SVG bus wires.
@@ -1890,6 +1891,11 @@ export function createFlowViewController({
     const primaryDoc = docPaths[0] || '';
     const items = [...state.olderItems, ...(Array.isArray(data?.items) ? data.items : [])];
     const liveAction = data?.liveAction || txt.feedLiveDefault;
+    const summary = data && !state.feedError ? summarizeFeed({
+      ...data, archived:feedArchived, phase:phase==='idle' && meta.phase ? meta.phase : phase,
+      pendingQuestion:data.pendingQuestion || meta.pendingQuestion,
+      pendingInteractions:getPendingInteractionsFor(feedNode,data),
+    },getLocale?.()) : '';
 
     let bodyHtml = '';
     if (state.feedLoading && !data) {
@@ -1972,6 +1978,7 @@ export function createFlowViewController({
             </div>
             <button type="button" class="flow-icon-btn" data-flow-action="close-feed" aria-label="Close">${uiIcon('close', 14)}</button>
           </div>
+          ${summary ? `<div class="wf-feed-summary"><span>${esc(overview.t('一句话总结','Summary'))}</span> ${esc(summary)}</div>` : ''}
           <div class="wf-feed-body" id="wf-feed-scroll-body">
             ${state.olderCursor ? `<button type="button" class="wf-feed-expand-btn" data-flow-action="older-feed">${esc(txt.older)}</button>` : ''}
             ${bodyHtml}

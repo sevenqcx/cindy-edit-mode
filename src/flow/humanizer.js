@@ -1,3 +1,4 @@
+import { toolPhrase } from './feedText.js';
 // Human-readable translation, substantive deliverable extraction & noise-stripping layer
 // for Sidecar Studio Workflow v3.1.0.
 // Strictly removes tool/function names, JSON blobs, UUIDs, CLI commands, and model codes
@@ -110,101 +111,23 @@ export function shortToolKey(rawToolName) {
   return (parts[parts.length - 1] || cleaned).toLowerCase();
 }
 
-function isDocPath(p) {
-  return typeof p === 'string' && DOC_EXT_RE.test(p.trim());
-}
-
 /**
  * Translate a raw tool invocation into a clean plain-language action phrase & drawer detail.
  */
 export function humanizeToolAction(rawToolName, inputObj = {}, locale = 'zh-CN') {
+  const en = String(locale).toLowerCase().startsWith('en');
+  const input = typeof inputObj === 'string' ? { code:inputObj } : inputObj || {};
+  const action = toolPhrase(rawToolName,input,en);
+  if (action) {
+    const detail = en ? action : (/^(?:已|正在|等待)/.test(action) ? action : '正在'+action);
+    return { short:clipChars(action,en?28:10), detail, action:clipChars(action,48) };
+  }
+  return teamAction(rawToolName,locale);
+}
+
+function teamAction(rawToolName, locale) {
   const isEn = String(locale || '').toLowerCase().startsWith('en');
   const key = shortToolKey(rawToolName);
-  const inp = inputObj && typeof inputObj === 'object' ? inputObj : {};
-
-  const targetPath = String(
-    inp.path || inp.Path || inp.file_path || inp.TargetFile || inp.AbsolutePath || ''
-  ).trim();
-  const baseName = targetPath ? targetPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '' : '';
-  const docTarget = isDocPath(targetPath);
-
-  if (key === 'read' || key === 'read_file' || key === 'view_file' || key === 'view_file_outline' || key === 'view_code_item') {
-    return {
-      short: isEn ? 'Reviewing files' : (docTarget ? '审阅文稿细节' : '核对文件细节'),
-      detail: isEn
-        ? (baseName ? `Reviewing ${baseName} to align details.` : 'Reviewing project files and references.')
-        : (baseName ? `正在查阅《${baseName}》，核对关键内容与上下文。` : '正在查阅相关资料与文件细节。'),
-    };
-  }
-
-  if (
-    key === 'edit' || key === 'edit_file' || key === 'write' || key === 'write_file'
-    || key === 'apply_patch' || key === 'replace_file_content' || key === 'multi_replace_file_content'
-    || key === 'patch_document'
-  ) {
-    const isWrite = key.includes('write');
-    if (docTarget) {
-      return {
-        short: isEn ? (isWrite ? 'Drafting doc' : 'Revising doc') : (isWrite ? '撰写新文稿' : '修订文稿内容'),
-        detail: isEn
-          ? `${isWrite ? 'Drafting' : 'Revising'} ${baseName}.`
-          : `正在${isWrite ? '撰写' : '修订'}《${baseName}》的内容与排版。`,
-      };
-    }
-    return {
-      short: isEn ? (isWrite ? 'Creating file' : 'Updating work') : (isWrite ? '生成产出文件' : '调整实现细节'),
-      detail: isEn
-        ? (baseName ? `Updating ${baseName}.` : 'Updating project deliverables.')
-        : (baseName ? `正在更新《${baseName}》的改动内容。` : '正在修改并完善当前产出内容。'),
-    };
-  }
-
-  if (
-    key === 'bash' || key === 'run_command' || key === 'exec_command'
-    || key === 'shell' || key === 'terminal_start' || key === 'terminal_write'
-  ) {
-    const cmd = String(inp.command || inp.CommandLine || inp.cmd || '').toLowerCase();
-    if (/\b(?:test|pytest|vitest|jest|mocha|check)\b/.test(cmd)) {
-      return {
-        short: isEn ? 'Running checks' : '执行测试验收',
-        detail: isEn ? 'Running automated checks to verify quality.' : '正在运行自动化检查，确认改动稳定无回归。',
-      };
-    }
-    if (/\b(?:build|bundle|pack|compile|tsc|vite|esbuild)\b/.test(cmd)) {
-      return {
-        short: isEn ? 'Building output' : '执行校验构建',
-        detail: isEn ? 'Building and validating the deliverable package.' : '正在编译打包并核验最新产物。',
-      };
-    }
-    if (/\b(?:screenshot|playwright|chrome|ffmpeg|render)\b/.test(cmd)) {
-      return {
-        short: isEn ? 'Rendering preview' : '渲染预览核验',
-        detail: isEn ? 'Rendering preview assets for visual inspection.' : '正在渲染最新预览效果以便复核检查。',
-      };
-    }
-    return {
-      short: isEn ? 'Running check' : '执行本地核验',
-      detail: isEn ? 'Executing verification steps in the workspace.' : '正在本地执行校验与环境检查步骤。',
-    };
-  }
-
-  if (
-    key === 'grep' || key === 'grep_search' || key === 'find'
-    || key === 'glob' || key === 'find_by_name' || key === 'ls' || key === 'list_dir'
-  ) {
-    return {
-      short: isEn ? 'Searching repo' : '检索项目资料',
-      detail: isEn ? 'Searching the workspace for relevant files and clues.' : '正在梳理目录结构并定位关联文件。',
-    };
-  }
-
-  if (key === 'search_web' || key === 'browser' || key === 'fetch') {
-    return {
-      short: isEn ? 'Researching web' : '检索参考资料',
-      detail: isEn ? 'Gathering external references and live information.' : '正在联网检索外部参考资料与最新信息。',
-    };
-  }
-
   if (key === 'invoke_subagent' || key === 'spawn_agent' || key === 'agent' || key === 'task' || key === 'subtask') {
     return {
       short: isEn ? 'Splitting subtask' : '拆分并行子活',
@@ -247,23 +170,9 @@ export function humanizeToolAction(rawToolName, inputObj = {}, locale = 'zh-CN')
     };
   }
 
-  if (key.includes('sound') || key.includes('audio')) {
-    return {
-      short: isEn ? 'Tuning audio' : '筛选调校音频',
-      detail: isEn ? 'Selecting and balancing audio tracks.' : '正在筛选素材并精细调校音频层次。',
-    };
-  }
-
-  if (key.includes('image') || key.includes('design')) {
-    return {
-      short: isEn ? 'Crafting visuals' : '打磨视觉方案',
-      detail: isEn ? 'Refining visual layout and design output.' : '正在生成与打磨视觉呈现方案。',
-    };
-  }
-
   return {
-    short: isEn ? 'Working on task' : '推进当前任务',
-    detail: isEn ? 'Actively processing the assigned task.' : '正在按目标稳步推进当前任务。',
+    short: isEn ? 'Team action' : '执行协同操作',
+    detail: isEn ? 'Coordinating team activity.' : '正在协调协同成员的工作。',
   };
 }
 
@@ -355,7 +264,7 @@ export function buildNodeShortStatus(node, locale = 'zh-CN') {
   }
   if (!archived && (phase === 'running' || runtimeState === 'running')) {
     if (node?.liveToolHuman?.short) return clipChars(node.liveToolHuman.short, isEn ? 18 : 10);
-    return isEn ? 'In progress' : '正在推进任务';
+    return isEn ? 'Running' : '执行中';
   }
   if (phase === 'interrupted' || runtimeState === 'interrupted' || outcome === 'interrupted' || outcome === 'cancelled') {
     return outcome === 'cancelled'
@@ -414,7 +323,7 @@ export function buildNodeCardSummary(node, locale = 'zh-CN') {
     }
     if (node?.liveToolHuman?.detail) return clipChars(node.liveToolHuman.detail, 48);
     if (goal) return clipChars(isEn ? `Working on: ${goal}` : `正在推进：${goal}`, 48);
-    return isEn ? 'Working on assigned deliverables.' : '正在按分工目标推进当前产出。';
+    return isEn ? 'No progress update yet.' : '尚无可显示的阶段说明。';
   }
 
   if (!archived && (phase === 'waiting' || runtimeState === 'waiting')) {

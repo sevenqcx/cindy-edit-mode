@@ -55,6 +55,16 @@ host=r"""()=>{
         writes.push([name,id]);
         return reply({ok:true,count:1,changed:[{session_id:id,mode:'handled'}]});
       }
+      if(name==='get_chat_history' && a.roles.includes('tool_use') && id==='job'){
+        return reply({messages:[
+          {id:'feed-6',role:'tool_use',content:{name:'acp__edit_file',arguments:{filePath:'/workspace/城市记忆.srt'}}},
+          {id:'feed-5',role:'tool_use',content:{name:'grep_search',input:{query:'归德府'}}},
+          {id:'feed-4',role:'assistant',content:'已核对前两场的人名，正在校正第三场的字幕时间码。'},
+          {id:'feed-3',role:'tool_use',content:{name:'read_file',input:{path:'/workspace/采访记录.md'}}},
+          {id:'feed-2',role:'tool_use',content:{name:'list_dir',input:{path:'/workspace/字幕'}}},
+          {id:'feed-1',role:'user',content:'请对照采访记录检查本集字幕，统一人名和地名，再核对时间码。'}
+        ]});
+      }
       if(name==='get_chat_history' && window.finished && id==='job')return reply({messages:['third','second','main'].map(senderSessionId=>
         ({id:senderSessionId==='main'?'m-job':senderSessionId,role:'user',agentMeta:{origin:{kind:'session',senderSessionId}}}))});
       if(name==='get_chat_history')return reply({messages:before[id]?[{id:'m-'+id,role:'user',
@@ -76,7 +86,7 @@ host=r"""()=>{
     }}
   };
   window.bridge=(tool,args)=>{
-    if(tool==='flow_overview')return new Promise(resolve=>{
+    if(tool==='flow_overview'||tool==='flow_node_feed')return new Promise(resolve=>{
       const callId=String(++seq);replies.set(callId,resolve);handlers.forEach(fn=>fn({type:'tool-call',tool,args,callId}));
     });
     if(tool==='flow_interaction_detail')return reply({ok:true,interaction:{companionId:'comp-1',interactionRef:'ref-q1',kind:'question',questions:[{header:'开场版本',question:'选定开场',options:[{label:'方案一'},{label:'方案二'}]}]}});
@@ -111,6 +121,19 @@ def run(browser,width,theme):
     assert '3 对话合流' in f.locator('.wf-merge-label').first.inner_text()
     assert f.evaluate("""()=>{const els=[...document.querySelectorAll('#studio-mode-switch,#wf-scope,#flow-task-btn,#flow-lock-btn,#flow-refresh-btn')].map(e=>e.getBoundingClientRect());return els.every((r,i)=>r.width>0&&r.right<=innerWidth&&(!i||r.left>=els[i-1].right))}""")
     if width==540:shot('current')
+    f.locator('[data-node-id=job]').dblclick()
+    summary=f.locator('.wf-feed-summary')
+    summary.wait_for()
+    assert '已核对前两场的人名' in summary.inner_text()
+    assert '第 1 轮' in f.locator('.wf-feed-head').inner_text()
+    assert '已执行 2 步 · 修改 城市记忆.srt' in f.locator('.wf-feed-tools-text').last.inner_text()
+    assert summary.evaluate('(e)=>e.scrollWidth<=e.clientWidth && e.offsetHeight<=54')
+    assert f.locator('.wf-feed-body').evaluate('(e)=>e.scrollWidth<=e.clientWidth')
+    if width==1040:shot('feed')
+    if width==420:shot('feed-narrow')
+    f.locator('.wf-feed-tools-chip').last.click()
+    assert '搜索「归德府」' in f.locator('.wf-feed-tools-list').inner_text()
+    f.locator('[data-flow-action=close-feed]').click()
     f.locator('#wf-scope button').last.click()
     f.locator('.wf-global .wf-card').first.wait_for()
     assert f.locator('.wf-line').count()==2
