@@ -126,10 +126,10 @@ export function hasActiveOrAttentionInSubtree(node) {
   const children = Array.isArray(node.children) ? node.children : [];
   for (const ch of children) {
     if (!ch) continue;
-    if (!ch.archived && ['running', 'waiting', 'queued'].includes(ch.phase)) return true;
-    if (['error', 'needs_fix', 'interrupted'].includes(ch.phase)) return true;
+    if (!ch.archived && ['running', 'waiting', 'queued', 'needs_fix'].includes(ch.phase)) return true;
+    if (['error', 'interrupted'].includes(ch.phase)) return true;
     if (ch.outcome === 'failed' || ch.outcome === 'interrupted' || ch.outcome === 'cancelled') return true;
-    if (ch.reviewStatus === 'needs_fix' || ch.reviewStatus === 'rejected') return true;
+    if (!ch.archived && (ch.reviewStatus === 'needs_fix' || ch.reviewStatus === 'rejected')) return true;
     if (!ch.archived && Array.isArray(ch.pendingInteractions) && ch.pendingInteractions.length > 0) return true;
     if (hasActiveOrAttentionInSubtree(ch)) return true;
   }
@@ -178,7 +178,7 @@ function wireToneForNode(node) {
   const isWaiting = !node.archived && node.phase === 'waiting';
   const isRunning = !node.archived && node.phase === 'running';
   const isQueued = !node.archived && node.phase === 'queued';
-  const isNeedsFix = node.phase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected';
+  const isNeedsFix = !node.archived && (node.phase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected');
   const isInterrupted = node.phase === 'interrupted' || node.phase === 'stopped';
   const tone = isError
     ? 'error'
@@ -342,7 +342,7 @@ export function computeOrthogonalWires(tiers, boxesById) {
       const cy = box.y;
       const isRunning = !node.archived && node.phase === 'running';
       const isWaiting = !node.archived && node.phase === 'waiting';
-      const isError = node.phase === 'error' || node.phase === 'needs_fix' || node.outcome === 'failed' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected';
+      const isError = node.phase === 'error' || node.outcome === 'failed' || (!node.archived && (node.phase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected'));
       const isInterrupted = node.phase === 'interrupted' || node.phase === 'stopped';
       const isQueued = !node.archived && node.phase === 'queued';
       const tone = isRunning ? 'active' : (isWaiting ? 'warn' : (isError ? 'error' : (isInterrupted ? 'muted' : (isQueued ? 'queued' : 'calm'))));
@@ -408,7 +408,7 @@ export function computeOrthogonalWires(tiers, boxesById) {
         const ry = box.y;
         const isRunning = !node.archived && node.phase === 'running';
         const isWaiting = !node.archived && node.phase === 'waiting';
-        const isError = node.phase === 'error' || node.phase === 'needs_fix' || node.outcome === 'failed' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected';
+        const isError = node.phase === 'error' || node.outcome === 'failed' || (!node.archived && (node.phase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected'));
         const isInterrupted = node.phase === 'interrupted' || node.phase === 'stopped';
         const isQueued = !node.archived && node.phase === 'queued';
         const tone = isRunning ? 'active' : (isWaiting ? 'warn' : (isError ? 'error' : (isInterrupted ? 'muted' : (isQueued ? 'queued' : 'calm'))));

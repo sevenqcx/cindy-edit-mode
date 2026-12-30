@@ -241,27 +241,77 @@ function normalizeExplicitOutcome(raw) {
   return null;
 }
 
+function stripQuotedSpansForVerdict(line) {
+  return String(line || '')
+    .replace(/「[^」]*」|『[^』]*』|《[^》]*》|“[^”]*”|‘[^’]*’|"[^"]*"|`[^`]*`/g, ' ')
+    .replace(/（[^）]*）|\([^)]*\)/g, ' ');
+}
+
+const ZERO_OR_NEGATED_VALUE_RE = /^(?:0+(?:\s*(?:条|项|个|处|例|篇|份|次|件|篇笔记|条笔记))?(?:\s|$|[，,。；;、）)])|(?:均)?无(?:\s|$|[，,。；;、）)项条个处例篇份笔])|(?:没有|暂无|不存在|未发现)(?:\s|$|[，,。；;、）)项条个处例篇份]|问题|异常|笔记)|状态正常|全部正常|均正常|已清零|为\s*0\b)/i;
+const LINE_NEGATION_RE = /(?:均无|无(?:未通过|不通过|需修复|待修复|待返修|异常|问题|笔记)|(?:未发现|没有|暂无|不存在)(?:需修复|待修复|待返修|未通过|不通过|问题|异常)?|(?:^|[\s，,；;（(])0+\s*(?:条|项|个|处|例|篇|份|次|件)|状态正常|全部正常|均正常)/i;
+
 function classifyReportReview(text, receiptStatus = '', explicitReview = '') {
   const rev = String(explicitReview || '').toLowerCase().trim();
   if (rev === 'passed' || rev === 'approved') return 'passed';
-  if (rev === 'needs_fix' || rev === 'changes_requested') return 'needs_fix';
+  if (rev === 'needs_fix' || rev === 'needs-fix' || rev === 'rework' || rev === 'changes_requested' || rev === 'changes-requested') return 'needs_fix';
   if (rev === 'rejected') return 'rejected';
 
   const st = String(receiptStatus || '').toLowerCase().trim();
   if (st === 'rejected') return 'rejected';
-  if (st === 'needs_fix' || st === 'changes_requested') return 'needs_fix';
+  if (st === 'needs_fix' || st === 'needs-fix' || st === 'rework' || st === 'changes_requested' || st === 'changes-requested') return 'needs_fix';
   if (st === 'passed' || st === 'approved') return 'passed';
 
   const head = String(text || '').slice(0, 500);
-  if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:驳回|拒绝|否决|REJECTED\b)/i.test(head)) {
-    return 'rejected';
+  const lines = head.split(/\r?\n/);
+  let foundNeedsFix = false;
+  let foundPassed = false;
+
+  for (const rawLine of lines) {
+    const line = String(rawLine || '').trim();
+    if (!line) continue;
+
+    // 1) Explicit verdict label line: e.g. "验收结论：未通过", "**审查结论**：待返修", "复审结论：驳回"
+    const conclMatch = line.match(/^(?:[#>*\-•]+\s*)*(?:\*{1,2}|__)?(?:复审|最终|审查|复查|验收)?结论(?:\*{1,2}|__)?\s*[：:]\s*(?:\*{1,2}|__|`|[「『“"])?\s*(.+)$/);
+    if (conclMatch) {
+      const val = conclMatch[1].trim();
+      if (/^(?:驳回|拒绝|否决|REJECTED\b)/i.test(val)) return 'rejected';
+      if (/^(?:需修复|待修复|待返修|不通过|未通过|打回|CHANGES_REQUESTED\b)/i.test(val)) return 'needs_fix';
+      if (/^(?:通过|验收通过|审查通过|批准|PASSED\b|APPROVED\b|LGTM\b)/i.test(val)) foundPassed = true;
+      continue;
+    }
+
+    // 2) Explicit bracketed verdict header at line start: e.g. "【验收未通过】", "[需修复]"
+    const bracketMatch = line.match(/^(?:[#>*\-•]+\s*)*[【\[]\s*(?:(?:复审|最终|审查|复查|验收)\s*)?(驳回|拒绝|否决|REJECTED|需修复|待修复|待返修|不通过|未通过|打回返修|CHANGES_REQUESTED)\s*[】\]]/i);
+    if (bracketMatch) {
+      if (/^(?:驳回|拒绝|否决|REJECTED)$/i.test(bracketMatch[1])) return 'rejected';
+      foundNeedsFix = true;
+      continue;
+    }
+
+    // 3) Standalone line-start verdict after stripping quoted UI labels and parenthetical notes
+    const cleaned = stripQuotedSpansForVerdict(line).replace(/^(?:[#>*\-•]+\s*)+/, '').trim();
+    if (!cleaned) continue;
+    if (/^(?:\*{1,2}|__)?REJECTED(?:\*{1,2}|__)?(?:\s*[：:,\-—–!]|$)/i.test(cleaned)) {
+      return 'rejected';
+    }
+    if (/^(?:\*{1,2}|__)?CHANGES_REQUESTED(?:\*{1,2}|__)?(?:\s*[：:,\-—–!]|$)/i.test(cleaned)) {
+      foundNeedsFix = true;
+      continue;
+    }
+    const zhMatch = cleaned.match(/^(?:\*{1,2}|__)?(?:(?:复审|最终|审查|复查|验收)?(?:需修复|待修复|待返修|打回返修)|(?:复审|最终|审查|复查|验收)?(?:不通过|未通过))(?:\*{1,2}|__)?(?:\s*([：:])\s*(.*)|(?:\s*[，,。!！]|$))/);
+    if (zhMatch) {
+      if (zhMatch[1]) {
+        const afterColon = (zhMatch[2] || '').trim();
+        if (afterColon && ZERO_OR_NEGATED_VALUE_RE.test(afterColon)) continue;
+        foundNeedsFix = true;
+      } else if (!LINE_NEGATION_RE.test(cleaned)) {
+        foundNeedsFix = true;
+      }
+    }
   }
-  if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:需修复|待修复|待返修|不通过|未通过|打回)|^[^\n]{0,48}(?:需修复|待修复|待返修|不通过|未通过|打回返修|REJECTED\b|CHANGES_REQUESTED\b)/im.test(head)) {
-    return 'needs_fix';
-  }
-  if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:通过|验收通过|审查通过|批准|PASSED\b|APPROVED\b|LGTM\b)/i.test(head)) {
-    return 'passed';
-  }
+
+  if (foundNeedsFix) return 'needs_fix';
+  if (foundPassed) return 'passed';
   return null;
 }
 
@@ -661,14 +711,14 @@ function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now(), pro
   if (
     (!node.archived && node.phase === 'waiting')
     || node.phase === 'error'
-    || node.phase === 'needs_fix'
+    || (!node.archived && node.phase === 'needs_fix')
     || (!node.archived && (node.phase === 'interrupted' || node.phase === 'stopped'))
     || node.outcome === 'failed'
-    || node.reviewStatus === 'needs_fix'
-    || node.reviewStatus === 'rejected'
+    || (!node.archived && node.reviewStatus === 'needs_fix')
+    || (!node.archived && node.reviewStatus === 'rejected')
     || (!node.archived && node.lastReportStatus === 'blocked')
-    || node.lastReportStatus === 'needs_fix'
-    || node.lastReportStatus === 'rejected'
+    || (!node.archived && node.lastReportStatus === 'needs_fix')
+    || (!node.archived && node.lastReportStatus === 'rejected')
   ) {
     return false;
   }
@@ -2301,6 +2351,7 @@ export function createFlowEngine(deps = {}) {
           reworkCount: 0,
           lastReportStatus: 'ok',
           lastReviewStatus: null,
+          lastExplicitReviewStatus: null,
           latestDispatchRaw: '',
           latestOutputRaw: '',
           reworkReasonRaw: '',
@@ -2719,9 +2770,11 @@ export function createFlowEngine(deps = {}) {
           });
           const rStatus = rep.blocked ? 'blocked' : classifyReportStatus(rep.text, rep.failed, rep.receiptStatus, rep.reviewStatus);
           const revStatus = classifyReportReview(rep.text, rep.receiptStatus, rep.reviewStatus);
+          const explicitRevStatus = classifyReportReview('', rep.receiptStatus, rep.reviewStatus);
           node.reportCount += 1;
           node.lastReportStatus = rStatus;
           node.lastReviewStatus = revStatus;
+          node.lastExplicitReviewStatus = explicitRevStatus;
           node.latestOutputRaw = rep.text;
           if (tsMs > 0) node.lastReportAt = Math.max(node.lastReportAt, tsMs);
           node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
@@ -2972,12 +3025,20 @@ export function createFlowEngine(deps = {}) {
         || extractExplicitReviewStatusFromRecord(dg)
         || extractExplicitReviewStatusFromRecord(idxMeta)
         || '';
+      const hasExplicitNeedsFix = explicitRecordReview === 'needs_fix'
+        || explicitRecordReview === 'rejected'
+        || node.lastExplicitReviewStatus === 'needs_fix'
+        || node.lastExplicitReviewStatus === 'rejected';
       const liveStickyReview = (!node.archived && liveSt?.stickyReviewStatus && !(Number(node.lastDispatchAt || 0) > Number(liveSt.stickyReviewAt || 0)) && !(Number(node.lastReportAt || 0) > Number(liveSt.stickyReviewAt || 0) && node.lastReportStatus === 'ok'))
         ? liveSt.stickyReviewStatus
         : '';
 
       if (!awaitingFollowUp && !liveStartedNewTurn && !interruptedAfterDispatch) {
-        reviewStatus = explicitRecordReview || liveStickyReview || node.lastReviewStatus || (rawRuntime === 'needs_fix' ? 'needs_fix' : null);
+        if (node.archived && !hasExplicitNeedsFix && (outcome === 'succeeded' || rawRuntime === 'done' || !node.lastReportStatus || ['ok', 'needs_fix', 'rejected'].includes(node.lastReportStatus))) {
+          reviewStatus = explicitRecordReview || (node.lastReviewStatus === 'passed' ? 'passed' : null);
+        } else {
+          reviewStatus = explicitRecordReview || liveStickyReview || node.lastReviewStatus || (rawRuntime === 'needs_fix' ? 'needs_fix' : null);
+        }
       }
 
       // 2) Merge digest / live task state without letting live `idle` overwrite `failed`/`interrupted`
@@ -3014,7 +3075,7 @@ export function createFlowEngine(deps = {}) {
         } else {
           outcome = outcome || 'succeeded';
           runtimeState = 'idle';
-          node.phase = (reviewStatus === 'needs_fix' || reviewStatus === 'rejected') ? 'needs_fix' : 'done';
+          node.phase = hasExplicitNeedsFix ? 'needs_fix' : 'done';
         }
       } else {
         if (directComp && directComp.interactions.length > 0) {
@@ -3230,7 +3291,7 @@ export function createFlowEngine(deps = {}) {
     const runningWorkers = workers.filter((w) => !w.archived && w.phase === 'running').length;
     const queuedWorkers = workers.filter((w) => !w.archived && w.phase === 'queued').length;
     const waitingWorkers = workers.filter((w) => !w.archived && w.phase === 'waiting').length;
-    const needsFixWorkers = workers.filter((w) => w.phase === 'needs_fix' || w.reviewStatus === 'needs_fix' || w.reviewStatus === 'rejected').length;
+    const needsFixWorkers = workers.filter((w) => !w.archived && (w.phase === 'needs_fix' || w.reviewStatus === 'needs_fix' || w.reviewStatus === 'rejected')).length;
     const failedWorkers = workers.filter((w) => w.phase === 'error' || w.outcome === 'failed').length;
     const interruptedWorkers = workers.filter((w) => w.phase === 'interrupted' || w.phase === 'stopped').length;
     const needsWrapCount = workers.filter((w) => w.needsWrapUp).length;
@@ -3596,7 +3657,7 @@ export function createFlowEngine(deps = {}) {
         acc.queued += 1;
       } else if (selfPhase === 'error' || node.outcome === 'failed') {
         acc.failed += 1;
-      } else if (selfPhase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected') {
+      } else if (!node.archived && (selfPhase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected')) {
         acc.needsFix += 1;
       } else if (selfPhase === 'interrupted' || node.outcome === 'interrupted' || node.outcome === 'cancelled') {
         acc.interrupted += 1;
@@ -4422,7 +4483,7 @@ export function createFlowEngine(deps = {}) {
       const l1Running = result.workers.filter((w) => !w.archived && w.phase === 'running').length;
       const l1Queued = result.workers.filter((w) => !w.archived && w.phase === 'queued').length;
       const l1Waiting = result.workers.filter((w) => !w.archived && w.phase === 'waiting').length;
-      const l1NeedsFix = result.workers.filter((w) => w.phase === 'needs_fix' || w.reviewStatus === 'needs_fix' || w.reviewStatus === 'rejected').length;
+      const l1NeedsFix = result.workers.filter((w) => !w.archived && (w.phase === 'needs_fix' || w.reviewStatus === 'needs_fix' || w.reviewStatus === 'rejected')).length;
       const l1Failed = result.workers.filter((w) => w.phase === 'error' || w.outcome === 'failed').length;
       const l1Interrupted = result.workers.filter((w) => w.phase === 'interrupted' || w.phase === 'stopped').length;
       const l1NeedsWrap = result.workers.filter((w) => w.needsWrapUp).length;

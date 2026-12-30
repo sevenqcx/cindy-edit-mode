@@ -1284,7 +1284,7 @@ import {
 // 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.18.1');
+  assert.equal(manifest.version, '3.18.2');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.mcpApps.host.views[0].title, '协同编辑台');
   assert.equal(manifest.mcpApps.host.contributions[0].title, '协同编辑台');
@@ -3980,7 +3980,159 @@ import {
   assert.equal(bfSnap.lead.workerCount, 1);
 }
 
-console.log('ALL V3.18.1 WORKFLOW TESTS PASSED (44/44)');
+// 45. v3.18.2: Prevent false-positive needs_fix on quoted UI labels / negated / zero-count lines, preserve real verdicts, and guard archived children from tainting parent stats
+{
+  const leadFalseSid = 'aa000000-0000-4000-8000-000000000101';
+  const falseCases = [
+    { sid: 'aa000000-0000-4000-8000-000000000102', title: '巡检A', archived: true, phase: 'finished', receipt: 'done', content: '巡检完成：\n- 审核状态：`笔记状态正常`（笔记管理「审核中」「未通过」均无笔记）' },
+    { sid: 'aa000000-0000-4000-8000-000000000103', title: '巡检B', archived: false, phase: 'finished', receipt: 'done', content: '- 质量检查：未发现需修复问题（0 项不通过）' },
+    { sid: 'aa000000-0000-4000-8000-000000000104', title: '巡检C', archived: false, phase: 'finished', receipt: 'done', content: '检查完毕：无未通过项，0 条需修复，状态正常。' },
+    { sid: 'aa000000-0000-4000-8000-000000000105', title: '巡检D', archived: false, phase: 'finished', receipt: 'done', content: '- 未通过：0 项\n- 待返修：无\n- 需修复：均无' },
+    { sid: 'aa000000-0000-4000-8000-000000000106', title: '巡检E', archived: false, phase: 'finished', receipt: 'done', content: '「审核中」「未通过」均无笔记' },
+    { sid: 'aa000000-0000-4000-8000-000000000107', title: '巡检F', archived: false, phase: 'finished', receipt: 'done', content: '验收结论：无未通过项' },
+    { sid: 'aa000000-0000-4000-8000-000000000108', title: '已归档含结论词', archived: true, phase: 'finished', receipt: 'done', content: '验收结论：未通过\n已由后续版本覆盖并归档。' },
+    { sid: 'aa000000-0000-4000-8000-000000000109', title: '已归档显式标记', archived: true, phase: 'finished', receipt: 'done', explicitReview: 'needs_fix', content: '历史审查记录留档。' },
+  ];
+
+  const nowFalse = Date.parse('2026-12-30T11:00:00Z');
+  const falseMsgs = [
+    { id: 'v45-u0', role: 'user', createdAt: '2026-12-30T10:50:00Z', content: '批量巡检' },
+    ...falseCases.flatMap((c, idx) => [
+      { id: `v45-tu-${idx}`, role: 'tool_use', toolUseId: `v45-t-${idx}`, createdAt: `2026-12-30T10:50:0${idx}Z`, content: { name: 'send_to_session', input: { title: c.title, message: '执行只读检查' } } },
+      { id: `v45-tr-${idx}`, role: 'tool_result', toolUseId: `v45-t-${idx}`, createdAt: `2026-12-30T10:50:1${idx}Z`, content: JSON.stringify({ target_session_id: c.sid, target_title: c.title, wake_kind: 'created' }) },
+      { id: `v45-rep-${idx}`, role: 'user', createdAt: `2026-12-30T10:55:0${idx}Z`, agentMeta: { origin: { kind: 'session', senderSessionId: c.sid, senderSessionTitle: c.title }, dispatchReceipt: { status: c.receipt } }, content: c.content },
+    ]),
+  ];
+
+  const falseEngine = createFlowEngine({
+    now: () => nowFalse,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: leadFalseSid, title: '巡检总控', status: 'active' },
+                  ...falseCases.map((c) => ({
+                    id: c.sid,
+                    title: c.title,
+                    status: c.archived ? 'archived' : 'active',
+                    archived: c.archived,
+                    phase: c.phase,
+                    ...(c.explicitReview ? { reviewStatus: c.explicitReview } : {}),
+                  })),
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === leadFalseSid) {
+            return { structuredContent: { messages: [...falseMsgs].reverse(), hasMore: false } };
+          }
+          if (tool === 'get_task_digest') {
+            const c = falseCases.find((x) => x.sid === args.session_id);
+            if (c) {
+              return {
+                structuredContent: {
+                  status: c.archived ? 'archived' : 'active',
+                  archived: c.archived,
+                  phase: c.phase,
+                  title: c.title,
+                  ...(c.explicitReview ? { reviewStatus: c.explicitReview } : {}),
+                },
+              };
+            }
+            return { structuredContent: { phase: 'idle', title: '巡检总控' } };
+          }
+          return { structuredContent: { messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+
+  const falseSnap = (await falseEngine.handleFlowSnapshot({ sessionId: leadFalseSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const allFalseNodes = [...falseSnap.workers, ...falseSnap.wrappedWorkers];
+  for (const c of falseCases) {
+    const n = allFalseNodes.find((x) => x.sessionId === c.sid);
+    assert.ok(n, `Node ${c.title} must be present in snapshot`);
+    if (c.explicitReview === 'needs_fix') {
+      assert.equal(n.reviewStatus, 'needs_fix', `${c.title} preserves explicit historical reviewStatus`);
+      assert.equal(n.archived, true);
+      assert.equal(falseSnap.wrappedWorkers.some((x) => x.sessionId === c.sid), true, `${c.title} archived node must wrap up`);
+    } else {
+      assert.equal(n.phase, 'done', `${c.title} must NOT be misclassified as needs_fix`);
+      assert.notEqual(n.reviewStatus, 'needs_fix', `${c.title} reviewStatus must NOT be needs_fix`);
+      assert.notEqual(n.reviewStatus, 'rejected', `${c.title} reviewStatus must NOT be rejected`);
+      if (c.archived) {
+        assert.equal(falseSnap.wrappedWorkers.some((x) => x.sessionId === c.sid), true, `${c.title} archived done node must wrap up cleanly`);
+      }
+    }
+  }
+  assert.equal(falseSnap.stats.needsFixWorkers, 0, 'Parent needsFixWorkers must be 0');
+  assert.equal(falseSnap.lead.descendantCounts.needsFix, 0, 'Parent descendantCounts.needsFix must be 0');
+  assert.notEqual(falseSnap.lead.phase, 'needs_fix', 'Parent lead phase must NOT be tainted as needs_fix');
+  assert.ok(!String(falseSnap.lead.shortStatus || '').includes('待返修'), 'Parent shortStatus must NOT show 待返修');
+
+  // True positives must STILL classify accurately
+  const leadTrueSid = 'bb000000-0000-4000-8000-000000000201';
+  const trueCases = [
+    { sid: 'bb000000-0000-4000-8000-000000000202', title: '真返修A', content: '验收结论：未通过\n请补充边界校验。', expectPhase: 'needs_fix', expectReview: 'needs_fix' },
+    { sid: 'bb000000-0000-4000-8000-000000000203', title: '真返修B', content: '审查结论：待返修\n接口参数校验缺失。', expectPhase: 'needs_fix', expectReview: 'needs_fix' },
+    { sid: 'bb000000-0000-4000-8000-000000000204', title: '真返修C', content: '**验收结论**：待返修', expectPhase: 'needs_fix', expectReview: 'needs_fix' },
+    { sid: 'bb000000-0000-4000-8000-000000000205', title: '真返修D', content: '【验收未通过】请处理以下问题', expectPhase: 'needs_fix', expectReview: 'needs_fix' },
+    { sid: 'bb000000-0000-4000-8000-000000000206', title: '真返修E', content: 'CHANGES_REQUESTED: 没有处理空值边界', expectPhase: 'needs_fix', expectReview: 'needs_fix' },
+    { sid: 'bb000000-0000-4000-8000-000000000207', title: '真驳回F', content: 'REJECTED: missing auth check', expectPhase: 'needs_fix', expectReview: 'rejected' },
+    { sid: 'bb000000-0000-4000-8000-000000000208', title: '真返修G', content: '需修复：没有加校验逻辑', expectPhase: 'needs_fix', expectReview: 'needs_fix' },
+    { sid: 'bb000000-0000-4000-8000-000000000209', title: '真通过H', content: '验收结论：通过\n全部核验正常。', expectPhase: 'done', expectReview: 'passed' },
+  ];
+  const trueMsgs = [
+    { id: 'v45t-u0', role: 'user', createdAt: '2026-12-30T10:50:00Z', content: '审查批次' },
+    ...trueCases.flatMap((c, idx) => [
+      { id: `v45t-tu-${idx}`, role: 'tool_use', toolUseId: `v45t-t-${idx}`, createdAt: `2026-12-30T10:50:0${idx}Z`, content: { name: 'send_to_session', input: { title: c.title, message: '审查实现' } } },
+      { id: `v45t-tr-${idx}`, role: 'tool_result', toolUseId: `v45t-t-${idx}`, createdAt: `2026-12-30T10:50:1${idx}Z`, content: JSON.stringify({ target_session_id: c.sid, target_title: c.title, wake_kind: 'created' }) },
+      { id: `v45t-rep-${idx}`, role: 'user', createdAt: `2026-12-30T10:55:0${idx}Z`, agentMeta: { origin: { kind: 'session', senderSessionId: c.sid, senderSessionTitle: c.title }, dispatchReceipt: { status: 'done' } }, content: c.content },
+    ]),
+  ];
+  const trueEngine = createFlowEngine({
+    now: () => nowFalse,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            return {
+              structuredContent: {
+                sessions: [
+                  { id: leadTrueSid, title: '审查总控', status: 'active' },
+                  ...trueCases.map((c) => ({ id: c.sid, title: c.title, status: 'active', phase: 'done' })),
+                ],
+              },
+            };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === leadTrueSid) {
+            return { structuredContent: { messages: [...trueMsgs].reverse(), hasMore: false } };
+          }
+          if (tool === 'get_task_digest') {
+            const c = trueCases.find((x) => x.sid === args.session_id);
+            return { structuredContent: { status: 'active', phase: c ? 'done' : 'idle', title: c?.title || '审查总控' } };
+          }
+          return { structuredContent: { messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+  const trueSnap = (await trueEngine.handleFlowSnapshot({ sessionId: leadTrueSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  for (const c of trueCases) {
+    const n = trueSnap.workers.find((x) => x.sessionId === c.sid);
+    assert.ok(n, `Node ${c.title} must stay on canvas`);
+    assert.equal(n.phase, c.expectPhase, `${c.title} phase mismatch`);
+    assert.equal(n.reviewStatus, c.expectReview, `${c.title} reviewStatus mismatch`);
+  }
+  assert.equal(trueSnap.stats.needsFixWorkers, 7, 'All 7 real rework/rejected tickets must count in needsFixWorkers');
+  assert.equal(trueSnap.stats.doneWorkers, 1, 'Only passed ticket counts as doneWorkers');
+  assert.equal(trueSnap.lead.phase, 'needs_fix', 'Parent lead must aggregate active needs_fix');
+}
+
+console.log('ALL V3.18.2 WORKFLOW TESTS PASSED (45/45)');
 
 await import('../tests/companion-follow.mjs');
 

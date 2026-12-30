@@ -1320,7 +1320,7 @@ export function createFlowViewController({
         else if (vs === 'waiting') c.waiting += 1;
         else if (vs === 'queued') c.queued += 1;
         else if (vs === 'error') c.failed += 1;
-        else if (vs === 'needs_fix') c.needsFix += 1;
+        else if (!n.archived && vs === 'needs_fix') c.needsFix += 1;
         else if (vs === 'interrupted') c.interrupted += 1;
         else if (vs === 'stopped') c.stopped += 1;
         else if (vs === 'done') c.done += 1;
@@ -1463,7 +1463,7 @@ export function createFlowViewController({
     const running = states.filter(({ vs }) => vs === 'running').length;
     const queued = states.filter(({ vs }) => vs === 'queued').length;
     const waiting = states.filter(({ w, vs }) => !w.archived && (vs === 'waiting' || (Array.isArray(w.pendingInteractions) && w.pendingInteractions.length > 0))).length;
-    const needsFix = states.filter(({ vs }) => vs === 'needs_fix').length;
+    const needsFix = states.filter(({ w, vs }) => !w.archived && vs === 'needs_fix').length;
     const failed = states.filter(({ vs }) => vs === 'error').length;
     const interrupted = states.filter(({ vs }) => vs === 'interrupted' || vs === 'stopped').length;
     const wrapUp = states.filter(({ w, vs }) => w.needsWrapUp && vs === 'done').length;
