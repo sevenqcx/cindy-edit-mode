@@ -37,7 +37,9 @@ host=r"""()=>{
       queued_message_id:'q'+i,consuming:false}));
   const reply=structuredContent=>({structuredContent});
   window.cindy={
-    onHostMessage(fn){handlers.push(fn)},async send(m){replies.get(m.callId)?.(m.result);replies.delete(m.callId)},
+    onHostMessage(fn){handlers.push(fn)},async send(m){
+      if (m.result?.structuredContent?.feedSignature) window.feedResult=m.result.structuredContent;
+      replies.get(m.callId)?.(m.result);replies.delete(m.callId)},
     ui:{async updateContribution(){return {ok:true}}},
     companions:{async list(){return {companions:[{id:'comp-1',name:'开场画面',interactions:[{ref:'ref-q1',kind:'question',title:'选定片头版本'}]}]}}},
     host:{async call(_,name,a){
@@ -56,6 +58,7 @@ host=r"""()=>{
         return reply({ok:true,count:1,changed:[{session_id:id,mode:'handled'}]});
       }
       if(name==='get_chat_history' && a.roles.includes('tool_use') && id==='job'){
+        if(window.probe)return reply({messages:window.probe});
         return reply({messages:[
           {id:'feed-6',role:'tool_use',content:{name:'acp__edit_file',arguments:{filePath:'/workspace/城市记忆.srt'}}},
           {id:'feed-5',role:'tool_use',content:{name:'grep_search',input:{query:'归德府'}}},
@@ -142,6 +145,38 @@ def run(browser,width,theme):
     assert f.evaluate("""()=>{const boxes=[...document.querySelectorAll('.wf-card')].map(e=>e.getBoundingClientRect());return boxes.every((a,i)=>boxes.slice(i+1).every(b=>a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top))}""")
     if width==1040:shot('global')
     if width==420:shot('narrow')
+    if width in (420,1040):
+        def probe(state,messages):
+            f.evaluate('''([state,messages])=>{
+              window.feedResult=null; window.probe=messages;
+              listeners.forEach(fn=>fn({type:'event',name:'did-task-state-changed',data:{sessionId:'job',state}}));
+            }''',[state,messages])
+            f.locator('[data-node-id=global-job]').dblclick()
+            f.wait_for_function('!!window.feedResult')
+            f.locator('.wf-feed-summary').wait_for()
+            assert '第 1 轮' in f.locator('.wf-feed-head').inner_text()
+        def close_probe():
+            assert '814263' not in f.evaluate('JSON.stringify(window.feedResult)')
+            assert '814263' not in f.locator('.wf-feed-modal').inner_text()
+            f.locator('[data-flow-action=close-feed]').click()
+        probe({'phase':'running'},[{'role':'tool_use','content':{'name':'unknown','input':{'toolSummary':'验证码：\n814263'}}}])
+        f.locator('.wf-feed-tools-chip').click()
+        f.locator('.wf-feed-tools-list').wait_for()
+        close_probe()
+        probe({'phase':'finished'},[{'role':'assistant','content':'授权码：\n814263'}])
+        close_probe()
+        for state in [{'phase':'blocked','blockedReason':'等待原件'},{'phase':'blocked'},{'phase':'error'}]:
+            probe(state,[{'role':'assistant','content':'已成功导出。'}])
+            assert '已交付' not in f.locator('.wf-feed-head').inner_text()
+            if state['phase']=='blocked':
+                assert '需处理' in f.locator('.wf-feed-head').inner_text()
+            assert state.get('blockedReason','未提供具体原因') in summary.inner_text()
+            close_probe()
+        probe({'phase':'running'},[{'role':'tool_use','content':{'name':'exec_command','input':{'cmd':'curl https://test.invalid'}}}])
+        assert '请求网络资源' in summary.inner_text()
+        assert '运行测试' not in f.locator('.wf-feed-modal').inner_text()
+        close_probe()
+        f.evaluate('window.probe=null')
     f.locator('.wf-approve-seal').click()
     f.locator('.flow-drawer').wait_for()
     f.locator('.flow-drawer .wf-approval-opt').first.click()

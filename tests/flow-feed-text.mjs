@@ -69,3 +69,33 @@ assert.equal(summarizeFeed(blocked),'等待素材库授权，暂时无法读取'
 assert.equal(summary('done',[assistant('已交付三份文件。授权码：654321')]),'已交付三份文件');
 assert.equal(summary('running',[{kind:'tools',latestShort:'核对任务进度',count:1}]),'正在核对任务进度（已执行 1 步）');
 assert.equal(humanizeToolAction('exec_command',{cmd:'cat /src/test.js'}).action,'读取文件 test.js');
+
+// Synthetic credentials. Check the complete host payload, not just its collapsed label.
+for (const tag of ['验证码','授权码','OTP','TOTP','otp_code','passcode','API_KEY','密码','Bearer',
+  '令牌','verification code','短信码','密钥','access_token','two-factor OTP']) {
+  for (const separator of ['：\n',': ',' =\r\n\n**','：\n\x60\x60\x60text\n']) {
+    const text=tag+separator+'814263';
+    assert(!visibleText(text).includes('814263'),tag);
+    assert(!JSON.stringify(humanizeToolAction('unknown',{toolSummary:text})).includes('814263'));
+    assert(!summary('done',[assistant(text)]).includes('814263'));
+  }
+}
+for (const [cmd,action] of [
+  ['git diff -- src/test.js','比对代码改动'],['ls /project/test','查看项目目录'],
+  ['curl https://test.invalid','请求网络资源'],['npm run build && npm test','构建项目并运行测试'],
+  ['node scripts/test-flow.mjs','运行测试'],['git status -- build/','检查工作区状态']
+]) assert.equal(humanizeToolAction('exec_command',{cmd}).action,action);
+for (const phase of ['blocked','error']) {
+  assert.match(summary(phase,[assistant('已成功导出。')]),/未提供具体原因/);
+}
+const privacy=createFlowEngine({cindy:{host:{async call(){
+  return {structuredContent:{messages:[
+    {role:'tool_use',content:{name:'unknown',input:{toolSummary:'验证码：\n814263'}}},
+    {role:'assistant',content:'授权码：\n814263'},
+    {role:'user',content:'OTP 814263'}
+  ]}};
+}}}});
+const all=await privacy.handleFlowNodeFeed({sessionId:'demo'});
+assert(all.ok && all.payload.items.length===3);
+assert(!JSON.stringify(all).includes('814263'));
+console.log('Feed privacy, status and command regression PASS');

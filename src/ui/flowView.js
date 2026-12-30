@@ -1867,13 +1867,14 @@ export function createFlowViewController({
     const role = data?.role || meta.role || txt.currentTask;
     const feedNode = { ...meta, kind: meta.kind === 'worker' || data?.kind === 'worker' ? 'worker' : meta.kind || data?.kind };
     const feedArchived = Boolean(meta.archived || state.feedMeta?.archived || data?.archived);
-    const phase = feedArchived
+    const blocked = data?.blocked || data?.phase==='blocked' || (!data?.phase && meta.phase==='blocked');
+    const phase = blocked ? 'blocked' : feedArchived
       ? ((data?.outcome === 'failed' || meta.outcome === 'failed' || data?.phase === 'error' || meta.phase === 'error') ? 'error' : 'done')
       : (data?.phase || meta.phase || 'idle');
     const roundCount = Math.max(1, Number(meta.roundCount || 1), Number(
       ['lead','session'].includes(meta.kind) ? 1 : data?.roundCount || 1));
     const roundAtLeast = Boolean(meta.roundCountAtLeast || data?.roundCountAtLeast);
-    const vState = getCalmVisualState({
+    const vState = blocked ? 'needs_fix' : getCalmVisualState({
       archived: feedArchived,
       phase,
       runtimeState: data?.runtimeState || meta.runtimeState,
@@ -1970,7 +1971,7 @@ export function createFlowViewController({
               <span class="wf-feed-title">${esc(role)}</span>
               <span class="wf-state-pill state-${vState}">
                 ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
-                ${esc(statusBadgeLabel(vState, feedNode))}
+                ${esc(blocked ? overview.t('需处理','Blocked') : statusBadgeLabel(vState, feedNode))}
               </span>
             <span class="wf-meta-pill">${esc(formatRoundLabel(roundCount, roundAtLeast, txt))}</span>
               ${isRunning ? `<span class="wf-elapsed-live wf-feed-elapsed" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>` : ''}

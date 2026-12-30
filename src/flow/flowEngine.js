@@ -4704,10 +4704,12 @@ export function createFlowEngine(deps = {}) {
     const reason = visibleText([runtime?.error?.message,runtime?.error,runtime?.blockedReason,
       runtime?.blocked_reason,digest?.error?.message,digest?.error,digest?.blocked_reason,
       digest?.blockedReason].find(value=>typeof value==='string' && value.trim())).slice(0,240);
-    const blocked = [digest?.phase,runtime?.phase,runtime?.activity?.phase,digest?.receipt_status].includes('blocked');
+    const blocked = [digest?.phase,runtime?.phase,runtime?.activity?.phase,runtime?.status,digest?.receipt_status]
+      .some(value=>String(value || '').toLowerCase()==='blocked');
     const activeAction = liveTool?.inFlight ? liveTool.human.action || liveTool.human.short : '';
-    const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
-    const effectivePhase = (!isArchived && pendingInteractions.length > 0 && phase !== 'error' && phase !== 'stopped' && phase !== 'interrupted') ? 'waiting' : phase;
+    const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle })
+      .map(item=>({...item,title:visibleText(item.title)}));
+    const effectivePhase = blocked ? 'blocked' : (!isArchived && pendingInteractions.length > 0 && phase !== 'error' && phase !== 'stopped' && phase !== 'interrupted') ? 'waiting' : phase;
     const effectiveRuntimeState = ['running', 'waiting', 'queued', 'stopped', 'interrupted'].includes(effectivePhase) ? effectivePhase : 'idle';
     const feedRoundCount = Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount);
     const feedRoundCountAtLeast = Boolean(

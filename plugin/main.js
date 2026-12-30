@@ -1,21 +1,34 @@
 (() => {
   // src/flow/feedText.js
-  var sensitive = /(?:authorization|proxy-authorization|bearer\b|basic\s+[a-z0-9+/]+=*|cookie\b|api[-_ ]?key|access[-_ ]?key|token(?:\b|[_-])|auth[-_ ]?(?:key|code)|(?:^|[?&\s])(?:key|pwd)\s*[:=]|pass(?:word|wd)|secret|credential|private[-_ ]?key|签名参数|密码|口令|授权码|验证码|密钥|秘钥|令牌|凭据|(?:sk|rk|gh[pousr]|xox[baprs])[-_][\w-]{5,}|github_pat_|AKIA[A-Z0-9]{12,}|eyJ[\w-]+\.[\w.-]+|[\w-]{32,}|[a-z]+:\/\/[^\s/]*@|[?&](?:key|sig|auth|code)=)/i;
+  var sensitive = /(?:(?:\b|_)(?:[tmh]?otp|2fa|mfa|pin)(?:\b|_)|one[-_ ]?time[-_ ]?(?:pass(?:code|word)?|code)|(?:security|verification|login|sms|confirmation|authentication|authorization)[-_ ]?code|passcode|动态码|校验码|安全码|短信码|二次验证|登录码|认证码|授权口令|授权码|验证码|授权密钥|authorization|proxy-authorization|bearer\b|basic\s+[a-z0-9+/]+=*|cookie\b|api[-_ ]?key|access[-_ ]?key|token(?:\b|[_-])|auth[-_ ]?(?:key|code)|(?:^|[?&\s])(?:key|pwd)\s*[:=]|pass(?:word|wd)|secret|credential|private[-_ ]?key|签名参数|密码|口令|密钥|秘钥|令牌|凭据|(?:sk|rk|gh[pousr]|xox[baprs])[-_][\w-]{5,}|github_pat_|AKIA[A-Z0-9]{12,}|eyJ[\w-]+\.[\w.-]+|[\w-]{32,}|[a-z]+:\/\/[^\s/]*@|[?&](?:key|sig|auth|code)=)/i;
+  function normalizedValue(value) {
+    return String(value || "").normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "");
+  }
+  function privateValue(value) {
+    const normalized = normalizedValue(value);
+    return sensitive.test(normalized) || /^\s*["'\x60*]*(?:\d[ -]?){4,8}["'\x60*.，。]*\s*$/.test(normalized);
+  }
   var str = (value) => typeof value === "string" ? value.trim() : "";
   var cut = (text, n) => {
     const chars = Array.from(text);
     return chars.length > n ? chars.slice(0, n - 1).join("").trimEnd() + "\u2026" : text;
   };
   function visibleText(input) {
-    return str(input).replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, "[\u2022\u2022\u2022]").replace(/((?:password|passwd|token|secret|api[-_ ]?key|authorization|密码|令牌|密钥)["']?\s*[:=：]\s*)\r?\n[^\n]*/gi, "[\u2022\u2022\u2022]").split(/\r?\n/).map((line) => {
-      if (!sensitive.test(line)) return line;
+    let maskNext = false;
+    return str(input).replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/g, "[\u2022\u2022\u2022]").split(/\r\n|[\n\r\u2028\u2029]/).map((line) => {
+      const marked = privateValue(line);
+      const continuation = maskNext;
+      if (continuation && !/[\p{L}\p{N}]/u.test(line.replace(/^\s*(?:\x60{3}|~{3})\w*$/, ""))) return "[\u2022\u2022\u2022]";
+      maskNext = marked && sensitive.test(normalizedValue(line)) && !/[:=：]\s*["'\x60*]*[\p{L}\p{N}][^:=：]*$/u.test(line);
+      if (continuation) return "[\u2022\u2022\u2022]";
+      if (!marked) return line;
       const first = line.match(/^.*?[。！？]/)?.[0];
-      return first && !sensitive.test(first) ? first + " [\u2022\u2022\u2022]" : "[\u2022\u2022\u2022]";
+      return first && !privateValue(first) ? first + " [\u2022\u2022\u2022]" : "[\u2022\u2022\u2022]";
     }).join("\n");
   }
   function safeBase(value) {
     const path = str(value);
-    if (!path || sensitive.test(path) || /[:][/][/]|[?#\r\n]/.test(path)) return "";
+    if (!path || privateValue(path) || /[:][/][/]|[?#\r\n]/.test(path)) return "";
     const base = path.split(/[\\/]/).filter(Boolean).pop() || "";
     if (!/^[\p{L}\p{N}_.@()（） -]+$/u.test(base) || /^\.{1,2}$|^\.env\b|^id_(rsa|ed25519)/i.test(base)) return "";
     return cut(base, 36);
@@ -67,10 +80,10 @@
     const cmd = str((Array.isArray(inp.command) ? inp.command.join(" ") : inp.command) || inp.cmd || inp.CommandLine || inp.commandLine || code.match(/\b(?:cmd|command)\s*:\s*["'\x60]([^"'\x60]+)/)?.[1] || code).slice(0, 16e3);
     const file = safeBase(inp.path || inp.Path || inp.file_path || inp.filePath || inp.TargetFile || inp.AbsolutePath || inp.filename || inp.file || inp.payload?.path || inp.fileName || inp.targetPath || code.match(/\*\*\* (?:Update|Add|Delete) File:\s*([^\r\n]+)/)?.[1]);
     const query = str(inp.query || inp.Query || inp.keyword || inp.pattern || inp.search_query?.[0]?.q || inp.q);
-    const term = (v) => !sensitive.test(v) && /^[\p{L}\p{N}_. -]{2,42}$/u.test(v) ? "\u300C" + cut(v, 22) + "\u300D" : "";
+    const term = (v) => !privateValue(v) && /^[\p{L}\p{N}_. -]{2,42}$/u.test(v) ? "\u300C" + cut(v, 22) + "\u300D" : "";
     const action = str(inp.action || inp.op || inp.method).toLowerCase();
     const operation = key2 + "_" + action;
-    if (sensitive.test(str(rawKey))) return pick("\u8C03\u7528\u53D7\u4FDD\u62A4\u5DE5\u5177", "Run protected tool");
+    if (privateValue(str(rawKey))) return pick("\u8C03\u7528\u53D7\u4FDD\u62A4\u5DE5\u5177", "Run protected tool");
     if (/^(?:send_to_|invoke_subagent|spawn_agent|create_workers?|start_team|run_workflow|swarm|task$|agent$|subtask$)/.test(key2)) {
       if (rawKey === key2) return "";
       return pick({
@@ -84,21 +97,41 @@
     }
     if (/^(?:exec|bash|exec_command|run_command|run_terminal_command|shell|shell_command|terminal_start|execute_command|terminal|command|run_in_terminal|shell_tool|cli|execute)$/.test(key2)) {
       const search = cmd.match(/(?:^|[;&|]\s*)(?:rg|grep)\s+(?:-[\w-]+\s+)*["']?([^"'\s|;&]+)/);
-      if (search) return pick("\u641C\u7D22", "Search ") + (!sensitive.test(cmd) && term(search[1]) || pick("\u9879\u76EE\u5185\u5BB9", "project files"));
+      if (search) return pick("\u641C\u7D22", "Search ") + (!privateValue(cmd) && term(search[1]) || pick("\u9879\u76EE\u5185\u5BB9", "project files"));
       const read = cmd.match(/(?:^|[;&|]\s*)(?:cat|head|tail|sed)\s+(?:-[\w-]+\s+)*(?:['"][^'"]+['"]\s+)?["']?([^"'\s;|&]+)/);
       if (read) return pick("\u8BFB\u53D6\u6587\u4EF6", "Read file") + (safeBase(read[1]) ? " " + safeBase(read[1]) : "");
-      const types = [];
-      if (/\b(?:build|bundle|pack|compile|esbuild)\b/i.test(cmd)) types.push(pick("\u6784\u5EFA\u9879\u76EE", "Build project"));
-      if (/\b(?:test|pytest|vitest|jest|mocha|unittest|test_[\w.]+)\b/i.test(cmd)) types.push(pick("\u8FD0\u884C\u6D4B\u8BD5", "Run tests"));
-      if (/\b(?:lint|check|eslint|tsc|typecheck)\b/i.test(cmd)) types.push(pick("\u68C0\u67E5\u4EE3\u7801", "Check code"));
-      if (types.length) return types.join(pick("\u5E76", " and "));
-      if (/\bgit\s+(?:diff|show)\b/.test(cmd)) return pick("\u6BD4\u5BF9\u4EE3\u7801\u6539\u52A8", "Compare changes");
-      if (/\bgit\s+status\b/.test(cmd)) return pick("\u68C0\u67E5\u5DE5\u4F5C\u533A\u72B6\u6001", "Check working tree");
-      if (/\bgit\s+log\b/.test(cmd)) return pick("\u67E5\u770B\u63D0\u4EA4\u8BB0\u5F55", "Inspect commits");
-      if (/\b(?:screenshot|playwright|ego-browser|chromium)\b/i.test(cmd)) return pick("\u6838\u9A8C\u6D4F\u89C8\u5668\u9875\u9762", "Check browser view");
-      if (/\b(?:ffmpeg|render)\b/.test(cmd)) return pick("\u6E32\u67D3\u9884\u89C8", "Render preview");
-      if (/^(?:ls|pwd|find|tree)\b/.test(cmd)) return pick("\u67E5\u770B\u9879\u76EE\u76EE\u5F55", "Inspect project files");
-      if (/^(?:node|python3?|ruby|sh|zsh|bash)\s/.test(cmd)) return pick("\u8FD0\u884C\u672C\u5730\u811A\u672C", "Run local script");
+      const types = /* @__PURE__ */ new Set();
+      for (const part of cmd.split(/&&|\|\||[;\n|]/).slice(0, 24)) {
+        const words = part.trim().replace(/^(?:(?:env|sudo|command|[\w]+=\S+)\s+)+/, "").split(/\s+/);
+        const exe = words.shift().split("/").pop().toLowerCase();
+        const sub = words[0] || "";
+        if (exe === "git") {
+          if (["diff", "show"].includes(sub)) types.add(pick("\u6BD4\u5BF9\u4EE3\u7801\u6539\u52A8", "Compare changes"));
+          else if (sub === "status") types.add(pick("\u68C0\u67E5\u5DE5\u4F5C\u533A\u72B6\u6001", "Check working tree"));
+          else if (sub === "log") types.add(pick("\u67E5\u770B\u63D0\u4EA4\u8BB0\u5F55", "Inspect commits"));
+          else types.add(pick("\u6267\u884C\u7248\u672C\u7BA1\u7406\u547D\u4EE4", "Run version control command"));
+          continue;
+        }
+        if (/^(?:ls|pwd|find|tree)$/.test(exe)) {
+          types.add(pick("\u67E5\u770B\u9879\u76EE\u76EE\u5F55", "Inspect project files"));
+          continue;
+        }
+        if (/^(?:curl|wget|http|httpie)$/.test(exe)) {
+          types.add(pick("\u8BF7\u6C42\u7F51\u7EDC\u8D44\u6E90", "Request web resource"));
+          continue;
+        }
+        const npm = /^(?:npm|npx|yarn|pnpm|bun|bunx)$/.test(exe);
+        const script = npm ? /^(?:run|run-script|exec)$/.test(sub) ? words[1] : sub : /^(?:make|cargo|go|gradle|mvn|dotnet)$/.test(exe) ? sub : exe;
+        const runner = /^(?:node|python3?|ruby|sh|zsh|bash)$/.test(exe);
+        const fileName = (sub === "-m" ? words[1] : sub)?.split("/").pop() || "";
+        if (/^(?:build|bundle|pack|compile|esbuild)(?::|$)/.test(script)) types.add(pick("\u6784\u5EFA\u9879\u76EE", "Build project"));
+        else if (/^(?:test|pytest|vitest|jest|mocha|unittest)(?::|$)/.test(script) || runner && /^(?:--test|pytest|unittest|test[-_.].+|.+\.test\.\w+)$/.test(fileName)) types.add(pick("\u8FD0\u884C\u6D4B\u8BD5", "Run tests"));
+        else if (/^(?:lint|check|eslint|tsc|typecheck)(?::|$)/.test(script)) types.add(pick("\u68C0\u67E5\u4EE3\u7801", "Check code"));
+        else if (/^(?:playwright|ego-browser|chromium|screenshot)$/.test(script)) types.add(pick("\u6838\u9A8C\u6D4F\u89C8\u5668\u9875\u9762", "Check browser view"));
+        else if (/^(?:ffmpeg|render)$/.test(script)) types.add(pick("\u6E32\u67D3\u9884\u89C8", "Render preview"));
+        else if (runner) types.add(pick("\u8FD0\u884C\u672C\u5730\u811A\u672C", "Run local script"));
+      }
+      if (types.size) return [...types].slice(0, 3).join(pick("\u5E76", " and "));
     }
     if (/(?:screenshot|capture_screen)/.test(operation)) return pick("\u622A\u53D6\u9875\u9762\u9884\u89C8", "Capture screenshot");
     if (/(?:browser|playwright|page|navigate|click)/.test(operation)) {
@@ -138,15 +171,16 @@
     ];
     const verb = verbs.find(([re]) => re.test(operation));
     if (file) return (verb ? pick(verb[1], verb[2]) : pick("\u5904\u7406", "Process")) + " " + file;
-    const hint = sentence(inp.toolSummary || inp.description || inp.Description, 32);
+    const rawHint = str(inp.toolSummary || inp.description || inp.Description);
+    const hint = privateValue(rawHint) ? "" : sentence(rawHint, 32);
     if (hint && !/[{}=;$]|^[-/]|(?:mcp__|functions\.|tool_call)/i.test(hint)) return hint;
     if (/audio|sound/.test(key2)) return pick("\u5904\u7406\u97F3\u9891", "Process audio");
     if (/image|design/.test(key2)) return pick("\u5904\u7406\u56FE\u50CF", "Process image");
     if (verb) return pick(verb[1] + "\u6587\u4EF6", verb[2] + " file");
     if (/^(?:browser|fetch|web)$/.test(key2)) return pick("\u67E5\u770B\u7F51\u9875\u5185\u5BB9", "Inspect webpage");
     if (key2 === "exec" || key2 === "exec_command" || key2 === "bash") return pick("\u8FD0\u884C\u672C\u5730\u547D\u4EE4", "Run local command");
-    if (/^[a-z][a-z0-9_-]{1,26}$/.test(action) && !sensitive.test(action)) return pick("\u6267\u884C ", "Run ") + action.replace(/[_-]/g, " ");
-    if (/^(?:tool|call_tool|ghost_call|unknown)?$/.test(key2) || sensitive.test(key2) || !/^[a-z][a-z0-9_]{1,40}$/i.test(key2)) {
+    if (/^[a-z][a-z0-9_-]{1,26}$/.test(action) && !privateValue(action)) return pick("\u6267\u884C ", "Run ") + action.replace(/[_-]/g, " ");
+    if (/^(?:tool|call_tool|ghost_call|unknown)?$/.test(key2) || privateValue(key2) || !/^[a-z][a-z0-9_]{1,40}$/i.test(key2)) {
       return pick("\u8C03\u7528\u672A\u547D\u540D\u5DE5\u5177", "Run unnamed tool");
     }
     return pick("\u8C03\u7528 ", "Run ") + key2.replace(/_/g, " ");
@@ -5185,10 +5219,10 @@ ${String(tasks[i] || "")}`.trim() : brief;
         digest?.blocked_reason,
         digest?.blockedReason
       ].find((value) => typeof value === "string" && value.trim())).slice(0, 240);
-      const blocked = [digest?.phase, runtime?.phase, runtime?.activity?.phase, digest?.receipt_status].includes("blocked");
+      const blocked = [digest?.phase, runtime?.phase, runtime?.activity?.phase, runtime?.status, digest?.receipt_status].some((value) => String(value || "").toLowerCase() === "blocked");
       const activeAction = liveTool?.inFlight ? liveTool.human.action || liveTool.human.short : "";
-      const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
-      const effectivePhase = !isArchived && pendingInteractions.length > 0 && phase !== "error" && phase !== "stopped" && phase !== "interrupted" ? "waiting" : phase;
+      const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle }).map((item) => ({ ...item, title: visibleText(item.title) }));
+      const effectivePhase = blocked ? "blocked" : !isArchived && pendingInteractions.length > 0 && phase !== "error" && phase !== "stopped" && phase !== "interrupted" ? "waiting" : phase;
       const effectiveRuntimeState = ["running", "waiting", "queued", "stopped", "interrupted"].includes(effectivePhase) ? effectivePhase : "idle";
       const feedRoundCount = Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount);
       const feedRoundCountAtLeast = Boolean(
