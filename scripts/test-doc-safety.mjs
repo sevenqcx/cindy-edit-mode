@@ -1724,6 +1724,10 @@ try {
             diskReadToken: 'htok1',
             diskContent: '<p title="target">external_v1</p>',
             proposedContent: '<p title="target">EDIT</p>',
+            proposedWritable: true,
+            proposedAppliedIds: ['st-html-1'],
+            proposedUnmatchedIds: [],
+            proposedFailedIds: [],
           };
         }
         if (htmlWriteStep === 2) {
@@ -1757,7 +1761,217 @@ try {
     console.log('[PASS] 28. QA-R3-1 (P2): Conflict-confirmed overwrite deducts exact pendingStashIds & preserves new/unmatched stash');
   }
 
-  console.log('\nALL 28 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (28/28)');
+  // =========================================================================
+  // 29. QA-R4-1 (P0+P1): Real Worker E2E HTML cross-tag 0-hit & partial-hit conflicts
+  // =========================================================================
+  {
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    const bannerStart = appSrc.indexOf('const NO_WRITABLE_CONFLICT_MSG');
+    const bannerEnd = appSrc.indexOf('function renderActiveDocument()');
+    const editStart = appSrc.indexOf('function deductConfirmedStashIds');
+    const editEnd = appSrc.indexOf('// Undo handler (P1-8:');
+    assert.ok(bannerStart > 0 && bannerEnd > bannerStart && editStart > 0 && editEnd > editStart);
+
+    const makeMinimalDom = () => {
+      const makeEl = (tag) => ({
+        tagName: tag.toUpperCase(),
+        className: '',
+        id: '',
+        textContent: '',
+        title: '',
+        disabled: false,
+        type: '',
+        children: [],
+        onclick: null,
+        append(...kids) { this.children.push(...kids); },
+        findByText(needle) {
+          if (this.textContent && this.textContent.includes(needle)) return this;
+          for (const ch of this.children) {
+            if (ch && typeof ch.findByText === 'function') {
+              const hit = ch.findByText(needle);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        },
+      });
+      return { createElement: makeEl };
+    };
+
+    const createRealWorkerUiSandbox = ({ activeDoc, mdDraft, stash, aiEdits }) => {
+      const workerCalls = [];
+      let lastToast = '';
+      const documentMock = makeMinimalDom();
+      const sandbox = {
+        document: documentMock,
+        EDITABLE_TEXT_KINDS: new Set(['markdown', 'text', 'srt', 'html']),
+        state: {
+          activeDoc: { ...activeDoc },
+          workingDir: wsDir,
+          viewMode: 'md',
+          mdSub: 'preview',
+          mdDraft,
+          mdDirty: false,
+          stash: stash.map((s) => ({ ...s })),
+          aiEngine: 'fast',
+          pendingConflict: null,
+          canUndoDisk: false,
+          docxParagraphEdits: new Map(),
+          docxTableEdits: new Map(),
+          sessionPaths: new Set(),
+        },
+        loadGeneration: 1,
+        docScroll: { scrollTop: 0 },
+        stashGlobalNote: { value: '' },
+        isActiveDocReadOnly: () => false,
+        isAiBusyForDoc: () => false,
+        beginBusyRequest: () => 'req-r4',
+        endBusyRequest: () => {},
+        toast: (msg) => { lastToast = msg; },
+        formatByteSize: (n) => `${n} B`,
+        autoGrowNoteTextarea: () => {},
+        renderStash: () => {},
+        renderActiveDocument: () => {},
+        schedulePersistSessionState: () => {},
+        refreshDocListOnly: async () => {},
+        openDocument: async () => {},
+        saveCurrent: async () => { throw new Error('saveCurrent must not be invoked for non-writable conflict'); },
+        applySavedVersionToActiveDoc: (res) => {
+          if (res?.version) sandbox.state.activeDoc.version = res.version;
+          if (res?.hash) sandbox.state.activeDoc.hash = res.hash;
+          if (res?.readToken !== undefined) sandbox.state.activeDoc.readToken = res.readToken;
+        },
+        syncListedDocMeta: () => {},
+        markManualEdited: () => {},
+        pushMdUndoEntry: () => {},
+        buildPatchFallbackDiffPreview: (ps) => ps.map((p, i) => `#${i + 1} 原文：${p.oldText}\n   AI 建议：${p.newText}`).join('\n\n'),
+        callAiEdit: async () => ({ edits: aiEdits, missingIds: [], model: 'test-model' }),
+        callStudio: async (_tool, op, payload) => {
+          workerCalls.push({ op, payload });
+          return await worker.rpc(`fs/${op}`, payload);
+        },
+        Map,
+        Set,
+        Boolean,
+        Array,
+        Number,
+        String,
+        Object,
+      };
+      vm.runInNewContext(
+        `${appSrc.slice(bannerStart, bannerEnd)}\n${appSrc.slice(editStart, editEnd)}`,
+        sandbox
+      );
+      return {
+        sandbox,
+        workerCalls,
+        getLastToast: () => lastToast,
+      };
+    };
+
+    // 29a. P0: HTML cross-tag 0-hit (<p><b>sec</b>ond</p>) + external1 conflict MUST NOT write summary text to disk
+    const zeroHtmlPath = path.join(wsDir, 'qa_r4_cross_zero.html');
+    const zeroBase = '<p><b>sec</b>ond</p>';
+    fs.writeFileSync(zeroHtmlPath, zeroBase, 'utf8');
+    const zeroOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r4_cross_zero.html' });
+    fs.writeFileSync(zeroHtmlPath, '<p>external1</p>', 'utf8');
+
+    // Direct Worker assertion
+    const zeroWorkerConflict = await worker.rpc('fs/patchHtml', {
+      workingDir: wsDir,
+      path: 'qa_r4_cross_zero.html',
+      baseContent: zeroBase,
+      expectedHash: zeroOpen.hash,
+      readToken: zeroOpen.readToken,
+      patches: [{ id: 's-second', oldText: 'second', newText: 'EDIT' }],
+    });
+    assert.equal(zeroWorkerConflict.ok, false);
+    assert.equal(zeroWorkerConflict.conflict, true);
+    assert.equal(zeroWorkerConflict.proposedWritable, false);
+    assert.equal(zeroWorkerConflict.proposedContent, null);
+    assert.deepEqual(zeroWorkerConflict.proposedAppliedIds, []);
+    assert.deepEqual(zeroWorkerConflict.proposedFailedIds, ['s-second']);
+
+    // Real UI + real Worker E2E assertion
+    const zeroUi = createRealWorkerUiSandbox({
+      activeDoc: { path: 'qa_r4_cross_zero.html', kind: 'html', version: zeroOpen.version, hash: zeroOpen.hash, readToken: zeroOpen.readToken, content: zeroBase },
+      mdDraft: zeroBase,
+      stash: [{ id: 's-second', text: 'second', docPath: 'qa_r4_cross_zero.html', docHash: zeroOpen.hash }],
+      aiEdits: [{ id: 's-second', replacement: 'EDIT' }],
+    });
+    const zeroRes = await zeroUi.sandbox.runInlineAiEdits(zeroUi.sandbox.state.stash, '');
+    assert.equal(zeroRes.conflict, true);
+    assert.equal(zeroUi.sandbox.state.pendingConflict.proposedWritable, false);
+    assert.equal(zeroUi.sandbox.state.pendingConflict.localContent, null);
+    assert.equal(zeroUi.sandbox.state.pendingConflict.onConfirmOverwrite, null);
+    assert.deepEqual([...zeroUi.sandbox.state.pendingConflict.pendingStashIds], []);
+
+    const zeroBanner = zeroUi.sandbox.createVersionConflictBanner();
+    const zeroOverwriteBtn = zeroBanner.findByText('覆盖写入 AI 建议稿');
+    assert.ok(zeroOverwriteBtn, 'Conflict banner must render overwrite button');
+    assert.equal(zeroOverwriteBtn.disabled, true, 'Overwrite button MUST be disabled when proposedWritable is false');
+    const callsBeforeClick = zeroUi.workerCalls.length;
+    await zeroOverwriteBtn.onclick();
+    assert.equal(zeroUi.workerCalls.length, callsBeforeClick, 'Clicking disabled overwrite MUST NOT issue any saveText call');
+    assert.equal(fs.readFileSync(zeroHtmlPath, 'utf8'), '<p>external1</p>', 'Disk HTML MUST remain intact (zero summary overwrite)');
+    assert.deepEqual(zeroUi.sandbox.state.stash.map((s) => s.id), ['s-second'], 'Cross-tag stash item MUST be preserved');
+
+    // 29b. P1: HTML partial hit (<p title="target">target</p><p><b>sec</b>ond</p>) across external1 -> external2
+    const partHtmlPath = path.join(wsDir, 'qa_r4_cross_partial.html');
+    const partBase = '<p title="target">target</p><p><b>sec</b>ond</p>';
+    fs.writeFileSync(partHtmlPath, partBase, 'utf8');
+    const partOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_r4_cross_partial.html' });
+    fs.writeFileSync(partHtmlPath, '<p>external1</p>', 'utf8');
+
+    const partUi = createRealWorkerUiSandbox({
+      activeDoc: { path: 'qa_r4_cross_partial.html', kind: 'html', version: partOpen.version, hash: partOpen.hash, readToken: partOpen.readToken, content: partBase },
+      mdDraft: partBase,
+      stash: [
+        { id: 's-target', text: 'target', docPath: 'qa_r4_cross_partial.html', docHash: partOpen.hash },
+        { id: 's-second', text: 'second', docPath: 'qa_r4_cross_partial.html', docHash: partOpen.hash },
+      ],
+      aiEdits: [
+        { id: 's-target', replacement: 'EDIT' },
+        { id: 's-second', replacement: 'EDIT' },
+      ],
+    });
+
+    const partRes = await partUi.sandbox.runInlineAiEdits(partUi.sandbox.state.stash, '');
+    assert.equal(partRes.conflict, true);
+    assert.equal(partUi.sandbox.state.pendingConflict.proposedWritable, true);
+    assert.equal(partUi.sandbox.state.pendingConflict.localContent, '<p title="target">EDIT</p><p><b>sec</b>ond</p>');
+    assert.deepEqual([...partUi.sandbox.state.pendingConflict.pendingStashIds], ['s-target'], 'Only truly applied ID may be queued for deduction');
+    assert.deepEqual(partUi.sandbox.state.stash.map((s) => s.id), ['s-target', 's-second']);
+
+    // Add a new stash item mid-conflict + external2 overwrites disk before confirmation
+    partUi.sandbox.state.stash.push({ id: 's-added', text: 'extra', docPath: 'qa_r4_cross_partial.html', docHash: partOpen.hash });
+    fs.writeFileSync(partHtmlPath, '<p>external2</p>', 'utf8');
+
+    // Confirm #1 (against external1) hits external2 conflict -> preserves external2, keeps all 3 stashes & pendingStashIds=['s-target']
+    const banner1 = partUi.sandbox.createVersionConflictBanner();
+    const btn1 = banner1.findByText('覆盖写入 AI 建议稿');
+    assert.equal(btn1.disabled, false);
+    await btn1.onclick();
+    assert.equal(fs.readFileSync(partHtmlPath, 'utf8'), '<p>external2</p>');
+    assert.equal(partUi.sandbox.state.pendingConflict.diskContent, '<p>external2</p>');
+    assert.deepEqual([...partUi.sandbox.state.pendingConflict.pendingStashIds], ['s-target']);
+    assert.deepEqual(partUi.sandbox.state.stash.map((s) => s.id), ['s-target', 's-second', 's-added']);
+
+    // Confirm #2 (against external2) succeeds -> writes exact visible-text HTML, deducts ONLY s-target, keeps s-second & s-added!
+    const banner2 = partUi.sandbox.createVersionConflictBanner();
+    const btn2 = banner2.findByText('覆盖写入 AI 建议稿');
+    await btn2.onclick();
+    assert.equal(partUi.sandbox.state.pendingConflict, null);
+    assert.equal(fs.readFileSync(partHtmlPath, 'utf8'), '<p title="target">EDIT</p><p><b>sec</b>ond</p>');
+    assert.deepEqual(
+      partUi.sandbox.state.stash.map((s) => s.id),
+      ['s-second', 's-added'],
+      'Failed cross-tag s-second and newly added s-added MUST both be preserved after partial HTML conflict overwrite'
+    );
+    console.log('[PASS] 29. QA-R4-1 (P0+P1): Real Worker HTML cross-tag 0-hit blocked & partial-hit deducts only applied IDs');
+  }
+
+  console.log('\nALL 29 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (29/29)');
 } finally {
   worker.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

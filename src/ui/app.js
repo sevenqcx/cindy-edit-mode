@@ -2689,6 +2689,8 @@ function createTruncatedReadOnlyBanner() {
   return banner;
 }
 
+const NO_WRITABLE_CONFLICT_MSG = '无可安全写回的变更，请采用外部新稿或修改选区';
+
 function createVersionConflictBanner() {
   const c = state.pendingConflict;
   if (!c || !state.activeDoc || c.docPath !== state.activeDoc.path) return null;
@@ -2706,7 +2708,8 @@ function createVersionConflictBanner() {
 
   banner.append(head, desc);
 
-  if (typeof c.diskContent === 'string' && typeof c.localContent === 'string') {
+  const rightText = typeof c.localContent === 'string' ? c.localContent : (c.proposedSummary || '');
+  if (typeof c.diskContent === 'string' && rightText) {
     const grid = document.createElement('div');
     grid.className = 'doc-conflict-compare';
 
@@ -2724,10 +2727,12 @@ function createVersionConflictBanner() {
     rightPane.className = 'doc-conflict-pane';
     const rightTitle = document.createElement('div');
     rightTitle.className = 'doc-conflict-pane-title';
-    rightTitle.textContent = c.source === 'ai' ? '本地 / AI 建议稿' : '我的本地修改稿';
+    rightTitle.textContent = c.proposedWritable === false
+      ? 'AI 修改说明（无可写回命中，仅展示）'
+      : (c.source === 'ai' ? '本地 / AI 建议稿' : '我的本地修改稿');
     const rightPre = document.createElement('pre');
     rightPre.className = 'doc-conflict-pre';
-    rightPre.textContent = c.localContent.slice(0, 4000);
+    rightPre.textContent = rightText.slice(0, 4000);
     rightPane.append(rightTitle, rightPre);
 
     grid.append(leftPane, rightPane);
@@ -2752,12 +2757,26 @@ function createVersionConflictBanner() {
     toast('已切换为外部最新磁盘版本');
   };
 
+  const canOverwrite = c.proposedWritable !== false && (
+    c.source !== 'ai' ||
+    typeof c.onConfirmOverwrite !== 'function' ||
+    !Array.isArray(c.pendingStashIds) ||
+    c.pendingStashIds.length > 0
+  );
   const btnOverwrite = document.createElement('button');
   btnOverwrite.type = 'button';
   btnOverwrite.className = 'btn subtle small';
   btnOverwrite.textContent = c.source === 'ai' ? '覆盖写入 AI 建议稿' : '覆盖写入我的修改';
+  if (!canOverwrite) {
+    btnOverwrite.disabled = true;
+    btnOverwrite.title = NO_WRITABLE_CONFLICT_MSG;
+  }
   btnOverwrite.onclick = async () => {
     if (!state.activeDoc || state.activeDoc.path !== c.docPath) return;
+    if (!canOverwrite) {
+      toast(NO_WRITABLE_CONFLICT_MSG, 3800);
+      return;
+    }
     const confirmed = {
       version: c.diskVersion || null,
       hash: c.diskHash || null,
@@ -2769,30 +2788,24 @@ function createVersionConflictBanner() {
     }
     if (typeof c.onConfirmOverwrite === 'function') {
       await c.onConfirmOverwrite(confirmed);
-    } else if (typeof c.localContent === 'string' && EDITABLE_TEXT_KINDS.has(state.activeDoc.kind)) {
+      return;
+    }
+    if (typeof c.localContent === 'string' && EDITABLE_TEXT_KINDS.has(state.activeDoc.kind)) {
       state.mdDraft = c.localContent;
       state.mdDirty = true;
-      const ok = await saveCurrent({
-        auto: false,
-        expectedVersion: confirmed.version,
-        expectedHash: confirmed.hash,
-        readToken: confirmed.readToken,
-      });
-      if (ok) renderActiveDocument();
-    } else {
-      const ok = await saveCurrent({
-        auto: false,
-        expectedVersion: confirmed.version,
-        expectedHash: confirmed.hash,
-        readToken: confirmed.readToken,
-      });
-      if (ok) renderActiveDocument();
     }
+    const ok = await saveCurrent({
+      auto: false,
+      expectedVersion: confirmed.version,
+      expectedHash: confirmed.hash,
+      readToken: confirmed.readToken,
+    });
+    if (ok) renderActiveDocument();
   };
 
   actions.append(btnUseDisk, btnOverwrite);
 
-  if (typeof c.localContent === 'string' && EDITABLE_TEXT_KINDS.has(c.kind)) {
+  if (canOverwrite && typeof c.localContent === 'string' && EDITABLE_TEXT_KINDS.has(c.kind)) {
     const btnSaveCopy = document.createElement('button');
     btnSaveCopy.type = 'button';
     btnSaveCopy.className = 'btn subtle small';
@@ -3573,7 +3586,8 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     const byId = new Map(validEntries.map((e) => [e.id, e]));
     const savedScroll = docScroll.scrollTop;
 
-    const handleWriteConflict = (res, suggestedLocalContent = null, onConfirmOverwrite = null, pendingStashIds = []) => {
+    const handleWriteConflict = (res, suggestedLocalContent = null, onConfirmOverwrite = null, pendingStashIds = [], extra = null) => {
+      const writable = extra?.proposedWritable !== false && (typeof suggestedLocalContent === 'string' || targetKind === 'docx');
       state.pendingConflict = {
         docPath: targetPath,
         kind: targetKind,
@@ -3582,13 +3596,17 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         diskHash: res?.diskHash || null,
         diskReadToken: res?.diskReadToken ?? null,
         diskContent: typeof res?.diskContent === 'string' ? res.diskContent : '',
-        localContent: typeof suggestedLocalContent === 'string' ? suggestedLocalContent : '',
+        localContent: writable && typeof suggestedLocalContent === 'string' ? suggestedLocalContent : null,
+        proposedWritable: writable,
+        proposedSummary: typeof extra?.proposedSummary === 'string' ? extra.proposedSummary : '',
         pendingStashIds: Array.isArray(pendingStashIds) ? pendingStashIds.map(String) : [],
-        message: 'AI 改稿期间磁盘上的文档已被外部更新，已阻止静默覆盖；请对比外部新稿与 AI 建议稿后决定如何处理。',
-        onConfirmOverwrite,
+        message: writable
+          ? 'AI 改稿期间磁盘上的文档已被外部更新，已阻止静默覆盖；请对比外部新稿与 AI 建议稿后决定如何处理。'
+          : 'AI 改稿期间磁盘已被外部更新，且本次选区无可安全写回的命中项；已禁用覆盖写盘并保留全部暂存。',
+        onConfirmOverwrite: writable ? onConfirmOverwrite : null,
       };
       renderActiveDocument();
-      toast('检测到外部新稿冲突，已阻止覆盖并在顶部保留双方版本供对比', 5200);
+      toast(writable ? '检测到外部新稿冲突，已阻止覆盖并在顶部保留双方版本供对比' : NO_WRITABLE_CONFLICT_MSG, 5200);
       return {
         ok: false,
         conflict: true,
@@ -3605,17 +3623,19 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       ...(ver?.readToken !== null && ver?.readToken !== undefined ? { readToken: ver.readToken } : {}),
     });
 
-    const makeTextConflictRetry = (proposedText, fallbackSubmit, successMsg, failMsg, pendingStashIds = []) => {
+    const makeTextConflictRetry = (proposedText, successMsg, failMsg, pendingStashIds = []) => {
       const pendingIds = Array.isArray(pendingStashIds) ? pendingStashIds.map(String) : [];
       const retry = async (confirmed) => {
-        const retried = fallbackSubmit
-          ? await fallbackSubmit(confirmed)
-          : await callStudio('studio_write', 'saveText', {
-              workingDir: targetDir,
-              path: targetPath,
-              content: proposedText,
-              ...verFields(confirmed),
-            });
+        if (typeof proposedText !== 'string' || !proposedText || pendingIds.length === 0) {
+          toast(NO_WRITABLE_CONFLICT_MSG, 3800);
+          return;
+        }
+        const retried = await callStudio('studio_write', 'saveText', {
+          workingDir: targetDir,
+          path: targetPath,
+          content: proposedText,
+          ...verFields(confirmed),
+        });
         if (isStale()) return;
         if (retried?.conflict) {
           handleWriteConflict(retried, proposedText, retry, pendingIds);
@@ -3639,6 +3659,21 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         }
       };
       return retry;
+    };
+
+    const flushDirtyTextBeforePatch = async (ver, conflictFallbackContent) => {
+      if (!state.mdDirty) return { ver };
+      const preSave = await callStudio('studio_write', 'saveText', {
+        workingDir: targetDir,
+        path: targetPath,
+        content: state.mdDraft,
+        ...verFields(ver),
+      });
+      if (isStale()) return { abort: emptyRes };
+      if (preSave?.conflict) return { abort: handleWriteConflict(preSave, conflictFallbackContent, null, []) };
+      applySavedVersionToActiveDoc(preSave, targetPath);
+      state.mdDirty = false;
+      return { ver: { version: state.activeDoc.version, hash: state.activeDoc.hash, readToken: state.activeDoc.readToken } };
     };
 
     const collectPatchResults = (patchRes) => {
@@ -3799,46 +3834,36 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         });
       }
       const baseHtmlSnapshot = state.mdDraft;
-
-      if (state.mdDirty) {
-        const preSave = await callStudio('studio_write', 'saveText', {
-          workingDir: targetDir,
-          path: targetPath,
-          content: state.mdDraft,
-          ...verFields({ version: curVersion, hash: curHash, readToken: curReadToken }),
-        });
-        if (isStale()) return emptyRes;
-        if (preSave?.conflict) {
-          return handleWriteConflict(preSave, buildPatchFallbackDiffPreview(patches), null);
-        }
-        applySavedVersionToActiveDoc(preSave, targetPath);
-        curVersion = state.activeDoc.version;
-        curHash = state.activeDoc.hash;
-        curReadToken = state.activeDoc.readToken;
-        state.mdDirty = false;
-      }
-
-      const submitHtmlPatches = async (ver = { version: curVersion, hash: curHash, readToken: curReadToken }) =>
-        callStudio('studio_write', 'patchHtml', {
-          workingDir: targetDir,
-          path: targetPath,
-          patches,
-          baseContent: baseHtmlSnapshot,
-          ...verFields(ver),
-        });
-
-      const patchRes = await submitHtmlPatches();
+      const pre = await flushDirtyTextBeforePatch({ version: curVersion, hash: curHash, readToken: curReadToken }, state.mdDraft);
+      if (pre.abort) return pre.abort;
+      const patchRes = await callStudio('studio_write', 'patchHtml', {
+        workingDir: targetDir,
+        path: targetPath,
+        patches,
+        baseContent: baseHtmlSnapshot,
+        ...verFields(pre.ver),
+      });
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        const hasProposedHtml = typeof patchRes.proposedContent === 'string' && patchRes.proposedContent.length > 0;
-        const proposedHtml = hasProposedHtml ? patchRes.proposedContent : buildPatchFallbackDiffPreview(patches);
-        const pendingHtmlIds = hasProposedHtml ? patches.map((p) => String(p.id)) : [];
+        const proposedAppliedIds = Array.isArray(patchRes.proposedAppliedIds) ? patchRes.proposedAppliedIds.map(String) : [];
+        const writableHtml = Boolean(
+          patchRes.proposedWritable !== false &&
+          typeof patchRes.proposedContent === 'string' &&
+          patchRes.proposedContent.length > 0 &&
+          proposedAppliedIds.length > 0
+        );
+        const summary = typeof patchRes.proposedSummary === 'string' && patchRes.proposedSummary
+          ? patchRes.proposedSummary
+          : buildPatchFallbackDiffPreview(patches);
         return handleWriteConflict(
           patchRes,
-          proposedHtml,
-          makeTextConflictRetry(proposedHtml, hasProposedHtml ? null : submitHtmlPatches, '已按确认版本覆盖写入 HTML 建议稿', '应用 HTML 修改失败', pendingHtmlIds),
-          pendingHtmlIds
+          writableHtml ? patchRes.proposedContent : null,
+          writableHtml
+            ? makeTextConflictRetry(patchRes.proposedContent, '已按确认版本覆盖写入 HTML 建议稿', '应用 HTML 修改失败', proposedAppliedIds)
+            : null,
+          writableHtml ? proposedAppliedIds : [],
+          { proposedWritable: writableHtml, proposedSummary: summary }
         );
       }
 
@@ -3893,51 +3918,30 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
           ...(Number.isInteger(entry.target?.occurrence) ? { occurrence: entry.target.occurrence } : {}),
         });
       }
-      // Compute REAL AI-suggested SRT content for conflict comparison (never show stale state.mdDraft!)
       const srtPreviewRes = patchSrtCues(state.mdDraft, patches);
-      const suggestedSrtContent = srtPreviewRes?.ok && typeof srtPreviewRes.content === 'string'
-        ? srtPreviewRes.content
-        : buildPatchFallbackDiffPreview(patches);
-
-      if (state.mdDirty) {
-        const preSave = await callStudio('studio_write', 'saveText', {
-          workingDir: targetDir,
-          path: targetPath,
-          content: state.mdDraft,
-          ...verFields({ version: curVersion, hash: curHash, readToken: curReadToken }),
-        });
-        if (isStale()) return emptyRes;
-        if (preSave?.conflict) {
-          return handleWriteConflict(preSave, suggestedSrtContent, null);
-        }
-        applySavedVersionToActiveDoc(preSave, targetPath);
-        curVersion = state.activeDoc.version;
-        curHash = state.activeDoc.hash;
-        curReadToken = state.activeDoc.readToken;
-        state.mdDirty = false;
-      }
-
-      const submitSrtPatches = async (ver = { version: curVersion, hash: curHash, readToken: curReadToken }) =>
-        callStudio('studio_write', 'patchSrt', {
-          workingDir: targetDir,
-          path: targetPath,
-          patches,
-          ...verFields(ver),
-        });
-
-      const patchRes = await submitSrtPatches();
+      const pre = await flushDirtyTextBeforePatch({ version: curVersion, hash: curHash, readToken: curReadToken }, state.mdDraft);
+      if (pre.abort) return pre.abort;
+      const patchRes = await callStudio('studio_write', 'patchSrt', {
+        workingDir: targetDir,
+        path: targetPath,
+        patches,
+        ...verFields(pre.ver),
+      });
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        const hasProposedSrt = Boolean(srtPreviewRes?.ok && typeof srtPreviewRes.content === 'string');
-        const pendingSrtIds = hasProposedSrt && Array.isArray(srtPreviewRes.appliedIds)
+        const pendingSrtIds = srtPreviewRes?.ok && Array.isArray(srtPreviewRes.appliedIds)
           ? srtPreviewRes.appliedIds.map(String)
           : [];
+        const writableSrt = Boolean(srtPreviewRes?.ok && typeof srtPreviewRes.content === 'string' && pendingSrtIds.length > 0);
         return handleWriteConflict(
           patchRes,
-          suggestedSrtContent,
-          makeTextConflictRetry(suggestedSrtContent, hasProposedSrt ? null : submitSrtPatches, '已按确认版本覆盖写入字幕建议稿', '应用字幕修改失败', pendingSrtIds),
-          pendingSrtIds
+          writableSrt ? srtPreviewRes.content : null,
+          writableSrt
+            ? makeTextConflictRetry(srtPreviewRes.content, '已按确认版本覆盖写入字幕建议稿', '应用字幕修改失败', pendingSrtIds)
+            : null,
+          writableSrt ? pendingSrtIds : [],
+          { proposedWritable: writableSrt, proposedSummary: buildPatchFallbackDiffPreview(patches) }
         );
       }
 
@@ -4018,7 +4022,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       return handleWriteConflict(
         saveRes,
         nextDraft,
-        makeTextConflictRetry(nextDraft, null, '已按确认版本覆盖写入 AI 建议稿', '覆盖写入失败', localAppliedIds),
+        makeTextConflictRetry(nextDraft, '已按确认版本覆盖写入 AI 建议稿', '覆盖写入失败', localAppliedIds),
         localAppliedIds
       );
     }

@@ -351,18 +351,40 @@ function buildConflictDiskSnapshot(absPath, diskVer) {
 }
 
 function buildHtmlConflictProposal(baseContent, patches = []) {
-  if (typeof baseContent === 'string' && baseContent.length > 0 && Array.isArray(patches) && patches.length > 0) {
-    try {
-      const preview = patchHtmlVisibleText(baseContent, patches);
-      if (preview?.ok && typeof preview.content === 'string') {
-        return preview.content;
-      }
-    } catch {}
-  }
-  if (!Array.isArray(patches) || patches.length === 0) return typeof baseContent === 'string' ? baseContent : '';
-  return patches
+  const list = Array.isArray(patches) ? patches : [];
+  const summary = list
     .map((p, idx) => `#${idx + 1} 原文：${p?.oldText ?? ''}\n   AI 建议：${p?.newText ?? ''}`)
     .join('\n\n');
+  if (typeof baseContent === 'string' && baseContent.length > 0 && list.length > 0) {
+    try {
+      const preview = patchHtmlVisibleText(baseContent, list);
+      const proposedAppliedIds = Array.isArray(preview?.appliedIds) ? preview.appliedIds.map(String) : [];
+      const proposedUnmatchedIds = Array.isArray(preview?.unmatchedIds) ? preview.unmatchedIds.map(String) : [];
+      const proposedFailedIds = Array.isArray(preview?.failedIds) ? preview.failedIds.map(String) : [];
+      const writable = Boolean(
+        preview?.ok &&
+        proposedAppliedIds.length > 0 &&
+        typeof preview.content === 'string' &&
+        preview.content.length > 0
+      );
+      return {
+        proposedContent: writable ? preview.content : null,
+        proposedWritable: writable,
+        proposedSummary: summary || preview?.message || '',
+        proposedAppliedIds,
+        proposedUnmatchedIds,
+        proposedFailedIds,
+      };
+    } catch {}
+  }
+  return {
+    proposedContent: null,
+    proposedWritable: false,
+    proposedSummary: summary,
+    proposedAppliedIds: [],
+    proposedUnmatchedIds: list.map((p, idx) => (p?.id !== undefined && p?.id !== null ? String(p.id) : String(idx))),
+    proposedFailedIds: [],
+  };
 }
 
 function checkTextVersionConflict(absPath, params = {}, diskVer = null, { requireVersion = true } = {}) {
@@ -1287,10 +1309,10 @@ async function handleMethod(method, params = {}) {
         assertNotTruncatedWrite(absPath, params, { diskVer });
         const conflict = checkTextVersionConflict(absPath, params, diskVer, { requireVersion: true });
         if (conflict) {
-          const proposedContent = buildHtmlConflictProposal(params.baseContent, params.patches || []);
+          const proposal = buildHtmlConflictProposal(params.baseContent, params.patches || []);
           return {
             ...conflict,
-            proposedContent,
+            ...proposal,
             path: relPath,
             appliedCount: 0,
             appliedIds: [],
@@ -1311,9 +1333,18 @@ async function handleMethod(method, params = {}) {
           if (err?.code === 'PRE_COMMIT_CONFLICT') {
             const liveVer = computeFileVersion(absPath);
             const c = checkTextVersionConflict(absPath, { expectedHash: diskVer.hash }, liveVer);
+            const proposedAppliedIds = Array.isArray(res.appliedIds) ? res.appliedIds.map(String) : [];
+            const proposedUnmatchedIds = Array.isArray(res.unmatchedIds) ? res.unmatchedIds.map(String) : [];
+            const proposedFailedIds = Array.isArray(res.failedIds) ? res.failedIds.map(String) : [];
+            const writable = Boolean(proposedAppliedIds.length > 0 && typeof res.content === 'string' && res.content.length > 0);
             return {
               ...(c || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }),
-              proposedContent: res.content,
+              proposedContent: writable ? res.content : null,
+              proposedWritable: writable,
+              proposedSummary: '',
+              proposedAppliedIds,
+              proposedUnmatchedIds,
+              proposedFailedIds,
               path: relPath,
               appliedCount: 0,
               appliedIds: [],
