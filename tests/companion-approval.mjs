@@ -5,7 +5,7 @@ import { sanitizeHumanText } from '../src/flow/humanizer.js';
 
 // 1. Manifest contract for v3.10.0 agent.companions + app-only interaction tools
 const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-assert.equal(manifest.version, '3.18.2');
+assert.equal(manifest.version, '3.18.3');
 assert.equal(manifest.name, '协同编辑台');
 assert.deepEqual(manifest.agent, { observe: true, tasks: true, targets: true, companions: true, hostTools: ['history','control'] });
 assert.deepEqual(manifest.mcpApps.ui.tools.flow_interaction_detail.visibility, ['app']);
@@ -143,7 +143,7 @@ assert.ok(!sanitizeHumanText('已归档（，队列 ID ybohzg6o46fiofvf2haustu5�
               structuredContent: {
                 sessions: [
                   { id: leadSid, title: '主控任务', orcaRole: 'lead', status: 'active' },
-                  { id: partnerSid, title: '视觉伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-visual' }, status: 'active' },
+                  { id: partnerSid, title: '视觉伙伴', source: 'bot', companion: { role: 'clone', id: 'comp-visual' }, status: 'active' },
                   { id: childTicketSid, title: '子工单核查', parentSessionId: partnerSid, status: 'active', phase: 'waiting-permission' },
                 ],
               },

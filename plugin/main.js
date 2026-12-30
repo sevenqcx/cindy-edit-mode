@@ -4216,6 +4216,29 @@
           if (leads && leads.size > 0) parentId = [...leads][0];
         }
         if (!parentId) continue;
+        if (!item.parentSessionId && !isOrcaWorker && !ownerId(item) && (probedNoParentSet.has(item.id) || item.userSendAt || item.user_send_at)) {
+          if (probedNoParentSet.has(item.id)) {
+            if (childToParentMap.get(item.id) === parentId) childToParentMap.delete(item.id);
+            if (item.isLocal) {
+              const ls = workerToLeads.get(item.rawId);
+              if (ls) {
+                ls.delete(parentId);
+                if (!ls.size) workerToLeads.delete(item.rawId);
+              }
+            }
+            continue;
+          }
+          const first2 = await openingMessage(item.id);
+          if (first2) {
+            const verifiedParent = detectUpstreamParent([first2], null, item, false, parseScopedSessionId(item.id), sessionIndexMap);
+            if (!verifiedParent) {
+              childToParentMap.delete(item.id);
+              if (item.isLocal) workerToLeads.delete(item.rawId);
+              probedNoParentSet.set(item.id, true);
+              continue;
+            }
+          }
+        }
         const pParsed = parseScopedSessionId(parentId);
         if (pParsed.scopedId === leadScope.scopedId || pParsed.rawSessionId === leadScope.rawSessionId) {
           matched.push({
@@ -4233,13 +4256,92 @@
       }
       return matched;
     }
-    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0, leadRoundMeta = null, protectedAncestorIds = null) {
+    async function resolvePeerHandoffRawIds(parentScopedId, model, sessionIndexMap, digestsMap = null) {
+      const excludedRawIds = /* @__PURE__ */ new Set();
+      if (!model) return excludedRawIds;
+      const parentScope = parseScopedSessionId(parentScopedId);
+      const allNodes = [...model.workers || [], ...model.wrappedWorkers || []];
+      const seen = /* @__PURE__ */ new Set();
+      const humanCandidates = [];
+      for (const w of allNodes) {
+        if (!w || w.kind !== "session" || !w.sessionId) continue;
+        const parsed = parseScopedSessionId(w.sessionId);
+        const rawId = w.rawSessionId || parsed.rawSessionId;
+        const scopedId = scopeSessionId(parsed.deviceId || parentScope.deviceId, rawId);
+        if (!rawId || !scopedId || scopedId === parentScope.scopedId || seen.has(scopedId)) continue;
+        seen.add(scopedId);
+        const meta = sessionIndexMap?.get(scopedId) || null;
+        const dg = digestsMap?.get(scopedId) || null;
+        if (!meta && !dg) continue;
+        if (isCompanionRoot(meta) || isCompanionRoot(dg)) {
+          excludedRawIds.add(rawId);
+          continue;
+        }
+        if (isOrcaMember(meta) || isOrcaMember(dg)) continue;
+        const hasExplicitParent = Boolean(
+          meta?.parentSessionId || meta?.parent_session_id || dg?.parentSessionId || dg?.parent_session_id || dg?.leadSessionId || dg?.lead_session_id
+        );
+        if (hasExplicitParent) continue;
+        if (ownerId(meta) || ownerId(dg)) continue;
+        humanCandidates.push({ rawId, scopedId, parsed, meta, dg });
+      }
+      if (humanCandidates.length > 0) {
+        await mapLimited(
+          humanCandidates.filter((c) => !openingBySession.has(c.scopedId)),
+          (c) => openingMessage(c.scopedId),
+          MAX_ACTIVE_ENRICH_CONCURRENCY
+        );
+        for (const c of humanCandidates) {
+          const hasCachedOpening = openingBySession.has(c.scopedId);
+          const first2 = hasCachedOpening ? openingBySession.get(c.scopedId) : null;
+          if (first2) {
+            const verifiedParent = detectUpstreamParent(
+              [first2],
+              c.dg,
+              c.meta,
+              false,
+              c.parsed,
+              sessionIndexMap
+            );
+            if (verifiedParent === null) {
+              excludedRawIds.add(c.rawId);
+              probedNoParentSet.set(c.scopedId, true);
+            }
+          } else if (Boolean(c.meta?.userSendAt || c.meta?.user_send_at || c.dg?.userSendAt || c.dg?.user_send_at)) {
+            excludedRawIds.add(c.rawId);
+          }
+        }
+      }
+      for (const rawId of excludedRawIds) {
+        const scopedChild = scopeSessionId(parentScope.deviceId, rawId);
+        if (childToParentMap.get(scopedChild) === parentScope.scopedId) {
+          childToParentMap.delete(scopedChild);
+        }
+        if (!parentScope.isRemote) {
+          const leads = workerToLeads.get(rawId);
+          if (leads) {
+            leads.delete(parentScope.scopedId);
+            if (leads.size === 0) workerToLeads.delete(rawId);
+          }
+        }
+        const childCache = sessionCaches.get(scopedChild);
+        if (childCache && childCache.parentView === parentScope.scopedId) {
+          childCache.parentView = null;
+          childCache.dirty = true;
+          childCache.revision = ++serial;
+        }
+      }
+      return excludedRawIds;
+    }
+    function buildFlowSnapshotModel(scopedLeadId, messages, digestsBySession, workerActBySession, workingDir, locale, sessionIndexMap = null, viewerSessionId = "", injectedChildren = [], upstream = void 0, leadRoundMeta = null, protectedAncestorIds = null, excludedPeerRawIds = null) {
       const scopeInfo = parseScopedSessionId(scopedLeadId);
       const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
       const leadIndex = sessionIndexMap?.get(scopedLeadId) || null;
       const leadDigest = digestsBySession.get(scopedLeadId) || null;
       if (upstream === void 0) upstream = detectUpstreamParent(messages, leadDigest, leadIndex, false, scopeInfo, sessionIndexMap);
       const upstreamParentIds = new Set(upstream ? [upstream.parentRawSid] : []);
+      const createdSessionIds = /* @__PURE__ */ new Set();
+      const isExcludedPeer = (rawSid) => Boolean(rawSid && excludedPeerRawIds && excludedPeerRawIds.has(rawSid) && !createdSessionIds.has(rawSid));
       const leadLive = !scopeInfo.isRemote ? liveTaskState.get(scopeInfo.rawSessionId) || null : null;
       const leadTool = !scopeInfo.isRemote ? liveToolActivity.get(scopeInfo.rawSessionId) || null : null;
       const receiptCandidates = [];
@@ -4286,6 +4388,10 @@
           } else if (norm.channel === "session") {
             const sid = sessionTarget(norm.input, payload, sessionIndexMap, scopeInfo);
             if (norm.input.receipt_status || upstreamParentIds.has(sid)) continue;
+            const wakeKindP1 = String(payload?.wake_kind || payload?.wakeKind || "").toLowerCase();
+            const hasInputTargetP1 = Boolean(norm.input.target_session_id || norm.input.session_id || norm.input.sessionId || norm.input.partner_id || norm.input.bot_id || norm.input.recipient);
+            if (sid && (wakeKindP1 === "created" || !hasInputTargetP1)) createdSessionIds.add(sid);
+            if (isExcludedPeer(sid)) continue;
             if (sid) {
               const prev = knownMetaBySid.get(sid) || {};
               const tTitle = payload?.target_title || payload?.title || norm.input?.title || prev.title || "";
@@ -4648,6 +4754,8 @@
             const wakeKind = String(payload?.wake_kind || payload?.wakeKind || "").toLowerCase();
             const hasInputTarget = Boolean(input.target_session_id || input.session_id || input.sessionId || input.partner_id || input.bot_id || input.recipient);
             const kind = wakeKind === "created" || !hasInputTarget ? "ticket" : "session";
+            if (sid && kind === "ticket") createdSessionIds.add(sid);
+            if (kind === "session" && isExcludedPeer(sid)) continue;
             const dispatchBody = typeof input.message === "string" ? input.message : typeof input.prompt === "string" ? input.prompt : typeof input.task === "string" ? input.task : "";
             const rawRole = payload?.target_title || payload?.title || input.title || payload?.partner_name || input.partner_name || payload?.target_name || "";
             const fallbackRole = sanitizeHumanText(dispatchBody, 16) || (kind === "ticket" ? "\u72EC\u7ACB\u5DE5\u5355" : "\u8DE8\u4F1A\u8BDD\u534F\u540C");
@@ -4823,6 +4931,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             if (rep.reportKind === "session") {
               const partner = !rep.senderSessionId && partnerOfMessage(msg, sessionIndexMap, scopeInfo);
               const sid = rep.senderSessionId || partner?.rawId || parseScopedSessionId(partner?.id).rawSessionId;
+              if (isExcludedPeer(sid)) continue;
               if (upstreamParentIds.has(sid) || !sid && upstream?.title && companionKey(rep.senderLabel) === companionKey(upstream.title)) continue;
               const known = sid ? nodesMap.get(sid) : null;
               const matched = !sid && rep.senderLabel && [...nodesMap.values()].find((n) => n.dispatchCount && companionKey(n.role) === companionKey(rep.senderLabel));
@@ -4883,7 +4992,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       }
       if (Array.isArray(injectedChildren) && injectedChildren.length > 0) {
         for (const ch of injectedChildren) {
-          if (!ch || !ch.rawId || upstreamParentIds.has(ch.rawId)) continue;
+          if (!ch || !ch.rawId || upstreamParentIds.has(ch.rawId) || isExcludedPeer(ch.rawId)) continue;
           const parsedT = parseWorkerTitle(ch.title || "");
           const existingMeta = knownMetaBySid.get(ch.rawId) || {};
           if (ch.model && !existingMeta.model) {
@@ -4937,6 +5046,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const allDownstreamIds = /* @__PURE__ */ new Set();
       for (const node of nodesMap.values()) {
         if (node.kind === "lead" || upstreamParentIds.has(node.rawSessionId)) continue;
+        if (node.kind === "session" && isExcludedPeer(node.rawSessionId)) continue;
         if (node.rawSessionId) allDownstreamIds.add(node.rawSessionId);
         const idxMeta = sessionIndexMap ? sessionIndexMap.get(node.sessionId) || null : null;
         const dg = node.sessionId ? digestsBySession.get(node.sessionId) : null;
@@ -5874,15 +5984,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         minRounds: Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size),
         atLeast: Boolean(cache.historyHasMore || cache.leadHistoryPruned)
       };
-      let upstream = detectUpstreamParent(
-        orderedMessages,
-        selfDigest,
-        selfIndexMeta,
-        cache.historyHasMore,
-        scope,
-        sessionIndexMap
-      );
-      if (!upstream && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
+      const cachedSelfOpening = openingBySession.has(scope.scopedId) ? openingBySession.get(scope.scopedId) : void 0;
+      let upstream = cachedSelfOpening ? detectUpstreamParent([cachedSelfOpening], selfDigest, selfIndexMeta, false, scope, sessionIndexMap) : detectUpstreamParent(orderedMessages, selfDigest, selfIndexMeta, cache.historyHasMore, scope, sessionIndexMap);
+      if (!upstream && !cachedSelfOpening && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
         const first2 = await openingMessage(scope.scopedId);
         if (first2) upstream = detectUpstreamParent([first2], selfDigest, selfIndexMeta, false, scope, sessionIndexMap);
       }
@@ -5925,7 +6029,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
         const childMeta = effectiveSessionIndexMap.get(scopedChild);
         if (isCompanionRoot(childMeta)) continue;
-        if (prelimWorkerKindByScopedId.get(scopedChild) === "session" && !childMeta?.parentSessionId && !isOrcaMember(childMeta)) {
+        if (prelimWorkerKindByScopedId.get(scopedChild) === "session" && !childMeta?.parentSessionId && !isOrcaMember(childMeta) && !ownerId(childMeta)) {
           const cachedOpening = openingBySession.has(scopedChild) ? openingBySession.get(scopedChild) : void 0;
           const confirmedParent = cachedOpening !== void 0 ? detectUpstreamParent(cachedOpening ? [cachedOpening] : [], null, childMeta, false, parseScopedSessionId(scopedChild), effectiveSessionIndexMap) : void 0;
           if (confirmedParent === null || confirmedParent === void 0 && Boolean(childMeta?.userSendAt || childMeta?.user_send_at)) {
@@ -6012,11 +6116,23 @@ ${String(tasks[i] || "")}`.trim() : brief;
         }
         if (clonedMap) effectiveSessionIndexMap = clonedMap;
       }
-      const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, effectiveSessionIndexMap);
+      const excludedPeerRawIds = await resolvePeerHandoffRawIds(
+        scope.scopedId,
+        prelimFromHistory,
+        effectiveSessionIndexMap,
+        backfilledDigests
+      );
+      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      const excludedPeerIdsForResolve = /* @__PURE__ */ new Set();
+      for (const rawId of excludedPeerRawIds) {
+        excludedPeerIdsForResolve.add(rawId);
+        excludedPeerIdsForResolve.add(scopeSessionId(scope.deviceId, rawId));
+      }
+      const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, effectiveSessionIndexMap, excludedPeerIdsForResolve);
       if (noParentHop && viewerSessionId && args._viewerChild?.id === viewerSessionId && !injectedChildren.some((ch) => ch.id === viewerSessionId) && !prelimFromHistory._allDownstreamIds.has(args._viewerChild.rawId)) {
         injectedChildren.push(args._viewerChild);
       }
-      const hasNewInjected = backfilledDigests.size > 0 || injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
+      const hasNewInjected = backfilledDigests.size > 0 || excludedPeerRawIds.size > 0 || injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
       const prelim = hasNewInjected ? buildFlowSnapshotModel(
         scope.scopedId,
         orderedMessages,
@@ -6028,7 +6144,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         viewerSessionId,
         injectedChildren,
         upstream,
-        leadRoundMeta
+        leadRoundMeta,
+        null,
+        excludedPeerRawIds
       ) : prelimFromHistory;
       const hasAnyOwnDownstream = prelim.workers.length > 0 || prelim.wrappedWorkers.length > 0;
       if (!noParentHop && !hasAnyOwnDownstream && upstream) {
@@ -6143,7 +6261,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
         viewerSessionId,
         injectedChildren,
         upstream,
-        leadRoundMeta
+        leadRoundMeta,
+        null,
+        excludedPeerRawIds
       );
       const wrappedActiveParentCandidates = level1Snapshot.wrappedWorkers.filter((w) => !w.archived && Boolean(w.sessionId) && hasIndexChildrenCandidate(w.sessionId, effectiveSessionIndexMap, visitedTreeKeys));
       for (const w of level1Snapshot.workers) markVisitedNode(w);
@@ -6185,7 +6305,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           const pMessages = Array.isArray(pAct?.rawMessages) ? pAct.rawMessages : [];
           if (pIndexChildren.length === 0 && !pAct?.hasCollabDispatches) continue;
           const pUpstream = pParentId ? { parentRawSid: parseScopedSessionId(pParentId).rawSessionId, parentScopedId: pParentId, title: "" } : null;
-          const prelimSub = buildFlowSnapshotModel(
+          const prelimSubRaw = buildFlowSnapshotModel(
             pNode.sessionId,
             pMessages,
             /* @__PURE__ */ new Map(),
@@ -6198,6 +6318,29 @@ ${String(tasks[i] || "")}`.trim() : brief;
             pUpstream,
             null
           );
+          const pExcludedPeerRawIds = await resolvePeerHandoffRawIds(
+            pNode.sessionId,
+            prelimSubRaw,
+            effectiveSessionIndexMap,
+            digestsBySession
+          );
+          if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+          const prelimSub = pExcludedPeerRawIds.size > 0 ? buildFlowSnapshotModel(
+            pNode.sessionId,
+            pMessages,
+            /* @__PURE__ */ new Map(),
+            /* @__PURE__ */ new Map(),
+            workingDir,
+            locale,
+            effectiveSessionIndexMap,
+            viewerSessionId,
+            pIndexChildren.filter((ch) => !pExcludedPeerRawIds.has(ch.rawId)),
+            pUpstream,
+            null,
+            null,
+            pExcludedPeerRawIds
+          ) : prelimSubRaw;
+          const filteredPIndexChildren = pExcludedPeerRawIds.size > 0 ? pIndexChildren.filter((ch) => !pExcludedPeerRawIds.has(ch.rawId)) : pIndexChildren;
           const subWrappedCandidates = prelimSub.wrappedWorkers.filter((ch) => !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, effectiveSessionIndexMap, visitedTreeKeys));
           const freshChildren = [...prelimSub.workers, ...subWrappedCandidates].filter((ch) => !isNodeVisited(ch));
           if (freshChildren.length === 0) continue;
@@ -6221,7 +6364,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
             parentSessionId: pNode.sessionId,
             parentUpstream: pUpstream,
             parentMessages: pMessages,
-            injectedChildren: pIndexChildren,
+            injectedChildren: filteredPIndexChildren,
+            excludedPeerRawIds: pExcludedPeerRawIds,
             allowedChildIds
           };
           discoveredByParent.set(pNode.id, spec);
@@ -6278,7 +6422,9 @@ ${String(tasks[i] || "")}`.trim() : brief;
             viewerSessionId,
             spec.injectedChildren,
             spec.parentUpstream,
-            null
+            null,
+            null,
+            spec.excludedPeerRawIds
           );
           const allWaveNodes = [...subRes.workers, ...subRes.wrappedWorkers];
           for (const ch of allWaveNodes) {
@@ -6317,7 +6463,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           injectedChildren,
           upstream,
           leadRoundMeta,
-          protectedAncestorIds
+          protectedAncestorIds,
+          excludedPeerRawIds
         );
         const attachVisited = /* @__PURE__ */ new Set([scope.scopedId]);
         const attachQueue = [];
@@ -6345,7 +6492,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
             spec.injectedChildren,
             spec.parentUpstream,
             null,
-            protectedAncestorIds
+            protectedAncestorIds,
+            spec.excludedPeerRawIds
           );
           const kids = [];
           for (const ch of subRes.workers) {

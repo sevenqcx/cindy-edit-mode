@@ -67,8 +67,8 @@ for (const human of [true, false]) {
     history: { assistant: [...(human ? [{ id: '00', role: 'user', content: '交给视觉伙伴' }] : []),
       send('01', { partner_id: 'bot-visual', message: '帮忙核实' }), follow] } }).snapshot('assistant');
   assert.equal(cross.upstreamSession, undefined);
-  assert.deepEqual([...cross.workers, ...cross.wrappedWorkers].map(n => n.sessionId), [root.id]);
-  assert.equal([...cross.workers, ...cross.wrappedWorkers][0].reportCount, 1);
+  // v3.18.3: canonical companion peer handoff is excluded from sender's child cards.
+  assert.deepEqual([...cross.workers, ...cross.wrappedWorkers], []);
 }
 checkParent(await fixture({ sessions: [root, { ...ticket, parentSessionId: root.id }] }).snapshot());
 checkParent(await fixture({ sessions: [ticket], history: { review: [first({ kind: 'session',
@@ -76,5 +76,6 @@ checkParent(await fixture({ sessions: [ticket], history: { review: [first({ kind
 const receiptOnly = await fixture({ history: { review: [first({ kind: 'session',
   senderSessionId: root.id, receipt_status: 'done' }, '已经复核')] } }).snapshot();
 assert.equal(receiptOnly.upstreamSession, undefined);
-assert.deepEqual([...receiptOnly.workers, ...receiptOnly.wrappedWorkers].map(n => n.sessionId), [root.id]);
+// v3.18.3: canonical companion peer receipt is excluded from child cards.
+assert.deepEqual([...receiptOnly.workers, ...receiptOnly.wrappedWorkers], []);
 console.log('3.9.2 PARENT DIRECTION PASSED: partner origins, truncated history, creator, siblings, archived, nested, outgoing first, idle cache');

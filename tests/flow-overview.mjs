@@ -499,5 +499,23 @@ console.log('v3.17.5 merge & drawer-retained stamp alignment PASS');
   const sessRes = (await engine.handleFlowSessions({ sessionId: mainB })).payload;
   assert.ok(sessRes.sessions.some(s => s.id === mainB), 'handleFlowSessions top-level list must include independent human main chat B');
   assert.equal(sessRes.activeRootSessionId, mainB, 'activeRootSessionId must stay on B, never hijacked to A');
+
+  // v3.18.3: Verify "Current" view (handleFlowSnapshot) also excludes peer handoff B and its subtree C from partner A,
+  // while keeping genuine dispatched ticket D under A and keeping B as L0 root with child C under B.
+  const snapA = (await engine.handleFlowSnapshot({ sessionId: partnerA, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const snapAAllIds = [
+    ...snapA.workers.map(w => w.sessionId),
+    ...snapA.wrappedWorkers.map(w => w.sessionId),
+    ...snapA.workers.flatMap(w => (w.children || []).map(c => c.sessionId)),
+  ];
+  assert.ok(!snapAAllIds.includes(mainB), 'Independent human main chat B must NOT appear in A Current view');
+  assert.ok(!snapAAllIds.includes(childC), 'Child C under B must NOT leak into A Current view');
+  assert.ok(snapA.workers.some(w => w.sessionId === realTicketD), 'Real dispatched ticket D must remain in A Current view');
+  assert.equal(snapA.stats.workerCount, 1);
+
+  const snapB = (await engine.handleFlowSnapshot({ sessionId: mainB, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snapB.lead.sessionId, mainB, 'Human main chat B must remain L0 root in its own Current view');
+  assert.equal(snapB.upstreamSession, undefined, 'Human main chat B must not point upstream to A');
+  assert.ok(snapB.workers.some(w => w.sessionId === childC), 'Child C must remain visible under B');
 }
-console.log('v3.18.2 human main chat handoff isolation PASS: keeps Tier-1 session, no A->B edge, B->C & real ticket A->D intact, visible in handleFlowSessions');
+console.log('v3.18.3 human main chat handoff isolation PASS (overview + current snapshot): keeps Tier-1 session, excludes B/C from A, B->C & real ticket A->D intact');

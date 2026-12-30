@@ -2092,6 +2092,27 @@ export function createFlowEngine(deps = {}) {
         if (leads && leads.size > 0) parentId = [...leads][0];
       }
       if (!parentId) continue;
+      // Guard against stale handoff entries injecting an independent human main chat under a sender.
+      if (!item.parentSessionId && !isOrcaWorker && !ownerId(item) && (probedNoParentSet.has(item.id) || item.userSendAt || item.user_send_at)) {
+        if (probedNoParentSet.has(item.id)) {
+          if (childToParentMap.get(item.id) === parentId) childToParentMap.delete(item.id);
+          if (item.isLocal) {
+            const ls = workerToLeads.get(item.rawId);
+            if (ls) { ls.delete(parentId); if (!ls.size) workerToLeads.delete(item.rawId); }
+          }
+          continue;
+        }
+        const first = await openingMessage(item.id);
+        if (first) {
+          const verifiedParent = detectUpstreamParent([first], null, item, false, parseScopedSessionId(item.id), sessionIndexMap);
+          if (!verifiedParent) {
+            childToParentMap.delete(item.id);
+            if (item.isLocal) workerToLeads.delete(item.rawId);
+            probedNoParentSet.set(item.id, true);
+            continue;
+          }
+        }
+      }
       const pParsed = parseScopedSessionId(parentId);
       if (pParsed.scopedId === leadScope.scopedId || pParsed.rawSessionId === leadScope.rawSessionId) {
         matched.push({
@@ -2110,6 +2131,91 @@ export function createFlowEngine(deps = {}) {
     return matched;
   }
 
+  async function resolvePeerHandoffRawIds(parentScopedId, model, sessionIndexMap, digestsMap = null) {
+    const excludedRawIds = new Set();
+    if (!model) return excludedRawIds;
+    const parentScope = parseScopedSessionId(parentScopedId);
+    const allNodes = [...(model.workers || []), ...(model.wrappedWorkers || [])];
+    const seen = new Set();
+    const humanCandidates = [];
+
+    for (const w of allNodes) {
+      if (!w || w.kind !== 'session' || !w.sessionId) continue;
+      const parsed = parseScopedSessionId(w.sessionId);
+      const rawId = w.rawSessionId || parsed.rawSessionId;
+      const scopedId = scopeSessionId(parsed.deviceId || parentScope.deviceId, rawId);
+      if (!rawId || !scopedId || scopedId === parentScope.scopedId || seen.has(scopedId)) continue;
+      seen.add(scopedId);
+
+      const meta = sessionIndexMap?.get(scopedId) || null;
+      const dg = digestsMap?.get(scopedId) || null;
+      if (!meta && !dg) continue;
+
+      // Case 1: Independent canonical companion main chat -> peer handoff, never a child card.
+      if (isCompanionRoot(meta) || isCompanionRoot(dg)) {
+        excludedRawIds.add(rawId);
+        continue;
+      }
+
+      // Skip genuine dispatched children / Orca workers / companion sub-topics.
+      if (isOrcaMember(meta) || isOrcaMember(dg)) continue;
+      const hasExplicitParent = Boolean(
+        meta?.parentSessionId || meta?.parent_session_id
+        || dg?.parentSessionId || dg?.parent_session_id
+        || dg?.leadSessionId || dg?.lead_session_id
+      );
+      if (hasExplicitParent) continue;
+      if (ownerId(meta) || ownerId(dg)) continue;
+
+      // Case 2: Unparented non-worker non-companion session -> verify opening message origin.
+      humanCandidates.push({ rawId, scopedId, parsed, meta, dg });
+    }
+
+    if (humanCandidates.length > 0) {
+      await mapLimited(
+        humanCandidates.filter((c) => !openingBySession.has(c.scopedId)),
+        (c) => openingMessage(c.scopedId),
+        MAX_ACTIVE_ENRICH_CONCURRENCY
+      );
+      for (const c of humanCandidates) {
+        const hasCachedOpening = openingBySession.has(c.scopedId);
+        const first = hasCachedOpening ? openingBySession.get(c.scopedId) : null;
+        if (first) {
+          const verifiedParent = detectUpstreamParent(
+            [first], c.dg, c.meta, false, c.parsed, sessionIndexMap
+          );
+          if (verifiedParent === null) {
+            excludedRawIds.add(c.rawId);
+            probedNoParentSet.set(c.scopedId, true);
+          }
+        } else if (Boolean(c.meta?.userSendAt || c.meta?.user_send_at || c.dg?.userSendAt || c.dg?.user_send_at)) {
+          excludedRawIds.add(c.rawId);
+        }
+      }
+    }
+
+    for (const rawId of excludedRawIds) {
+      const scopedChild = scopeSessionId(parentScope.deviceId, rawId);
+      if (childToParentMap.get(scopedChild) === parentScope.scopedId) {
+        childToParentMap.delete(scopedChild);
+      }
+      if (!parentScope.isRemote) {
+        const leads = workerToLeads.get(rawId);
+        if (leads) {
+          leads.delete(parentScope.scopedId);
+          if (leads.size === 0) workerToLeads.delete(rawId);
+        }
+      }
+      const childCache = sessionCaches.get(scopedChild);
+      if (childCache && childCache.parentView === parentScope.scopedId) {
+        childCache.parentView = null;
+        childCache.dirty = true;
+        childCache.revision = ++serial;
+      }
+    }
+    return excludedRawIds;
+  }
+
   function buildFlowSnapshotModel(
     scopedLeadId,
     messages,
@@ -2122,7 +2228,8 @@ export function createFlowEngine(deps = {}) {
     injectedChildren = [],
     upstream = undefined,
     leadRoundMeta = null,
-    protectedAncestorIds = null
+    protectedAncestorIds = null,
+    excludedPeerRawIds = null
   ) {
     const scopeInfo = parseScopedSessionId(scopedLeadId);
     const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
@@ -2130,6 +2237,8 @@ export function createFlowEngine(deps = {}) {
     const leadDigest = digestsBySession.get(scopedLeadId) || null;
     if (upstream === undefined) upstream = detectUpstreamParent(messages, leadDigest, leadIndex, false, scopeInfo, sessionIndexMap);
     const upstreamParentIds = new Set(upstream ? [upstream.parentRawSid] : []);
+    const createdSessionIds = new Set();
+    const isExcludedPeer = (rawSid) => Boolean(rawSid && excludedPeerRawIds && excludedPeerRawIds.has(rawSid) && !createdSessionIds.has(rawSid));
     const leadLive = !scopeInfo.isRemote ? (liveTaskState.get(scopeInfo.rawSessionId) || null) : null;
     const leadTool = !scopeInfo.isRemote ? (liveToolActivity.get(scopeInfo.rawSessionId) || null) : null;
 
@@ -2182,6 +2291,10 @@ export function createFlowEngine(deps = {}) {
         } else if (norm.channel === 'session') {
           const sid = sessionTarget(norm.input, payload, sessionIndexMap, scopeInfo);
           if (norm.input.receipt_status || upstreamParentIds.has(sid)) continue;
+          const wakeKindP1 = String(payload?.wake_kind || payload?.wakeKind || '').toLowerCase();
+          const hasInputTargetP1 = Boolean(norm.input.target_session_id || norm.input.session_id || norm.input.sessionId || norm.input.partner_id || norm.input.bot_id || norm.input.recipient);
+          if (sid && (wakeKindP1 === 'created' || !hasInputTargetP1)) createdSessionIds.add(sid);
+          if (isExcludedPeer(sid)) continue;
           if (sid) {
             const prev = knownMetaBySid.get(sid) || {};
             const tTitle = payload?.target_title || payload?.title || norm.input?.title || prev.title || '';
@@ -2573,6 +2686,8 @@ export function createFlowEngine(deps = {}) {
           const wakeKind = String(payload?.wake_kind || payload?.wakeKind || '').toLowerCase();
           const hasInputTarget = Boolean(input.target_session_id || input.session_id || input.sessionId || input.partner_id || input.bot_id || input.recipient);
           const kind = (wakeKind === 'created' || !hasInputTarget) ? 'ticket' : 'session';
+          if (sid && kind === 'ticket') createdSessionIds.add(sid);
+          if (kind === 'session' && isExcludedPeer(sid)) continue;
           const dispatchBody = typeof input.message === 'string'
             ? input.message
             : (typeof input.prompt === 'string' ? input.prompt : (typeof input.task === 'string' ? input.task : ''));
@@ -2754,6 +2869,7 @@ export function createFlowEngine(deps = {}) {
           if (rep.reportKind === 'session') {
             const partner = !rep.senderSessionId && partnerOfMessage(msg, sessionIndexMap, scopeInfo);
             const sid = rep.senderSessionId || partner?.rawId || parseScopedSessionId(partner?.id).rawSessionId;
+            if (isExcludedPeer(sid)) continue;
             if (upstreamParentIds.has(sid) || (!sid && upstream?.title &&
                 companionKey(rep.senderLabel) === companionKey(upstream.title))) continue;
             const known = sid ? nodesMap.get(sid) : null;
@@ -2819,7 +2935,7 @@ export function createFlowEngine(deps = {}) {
     // (guarantees zero misses on long sessions where workers were spawned >120 messages ago!)
     if (Array.isArray(injectedChildren) && injectedChildren.length > 0) {
       for (const ch of injectedChildren) {
-        if (!ch || !ch.rawId || upstreamParentIds.has(ch.rawId)) continue;
+        if (!ch || !ch.rawId || upstreamParentIds.has(ch.rawId) || isExcludedPeer(ch.rawId)) continue;
         const parsedT = parseWorkerTitle(ch.title || '');
         const existingMeta = knownMetaBySid.get(ch.rawId) || {};
         if (ch.model && !existingMeta.model) {
@@ -2878,6 +2994,7 @@ export function createFlowEngine(deps = {}) {
 
     for (const node of nodesMap.values()) {
       if (node.kind === 'lead' || upstreamParentIds.has(node.rawSessionId)) continue;
+      if (node.kind === 'session' && isExcludedPeer(node.rawSessionId)) continue;
       if (node.rawSessionId) allDownstreamIds.add(node.rawSessionId);
 
       const idxMeta = sessionIndexMap
@@ -3962,9 +4079,11 @@ export function createFlowEngine(deps = {}) {
     };
 
     // Resolve direction before any incoming report can seed the child index.
-    let upstream = detectUpstreamParent(orderedMessages, selfDigest, selfIndexMeta,
-      cache.historyHasMore, scope, sessionIndexMap);
-    if (!upstream && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
+    const cachedSelfOpening = openingBySession.has(scope.scopedId) ? openingBySession.get(scope.scopedId) : undefined;
+    let upstream = cachedSelfOpening
+      ? detectUpstreamParent([cachedSelfOpening], selfDigest, selfIndexMeta, false, scope, sessionIndexMap)
+      : detectUpstreamParent(orderedMessages, selfDigest, selfIndexMeta, cache.historyHasMore, scope, sessionIndexMap);
+    if (!upstream && !cachedSelfOpening && cache.historyHasMore && !isRootSession(selfIndexMeta) && !isRootSession(selfDigest)) {
       const first = await openingMessage(scope.scopedId);
       if (first) upstream = detectUpstreamParent([first], selfDigest, selfIndexMeta, false, scope, sessionIndexMap);
     }
@@ -4006,7 +4125,7 @@ export function createFlowEngine(deps = {}) {
       const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
       const childMeta = effectiveSessionIndexMap.get(scopedChild);
       if (isCompanionRoot(childMeta)) continue;
-      if (prelimWorkerKindByScopedId.get(scopedChild) === 'session' && !childMeta?.parentSessionId && !isOrcaMember(childMeta)) {
+      if (prelimWorkerKindByScopedId.get(scopedChild) === 'session' && !childMeta?.parentSessionId && !isOrcaMember(childMeta) && !ownerId(childMeta)) {
         const cachedOpening = openingBySession.has(scopedChild) ? openingBySession.get(scopedChild) : undefined;
         const confirmedParent = cachedOpening !== undefined
           ? detectUpstreamParent(cachedOpening ? [cachedOpening] : [], null, childMeta, false, parseScopedSessionId(scopedChild), effectiveSessionIndexMap)
@@ -4105,15 +4224,30 @@ export function createFlowEngine(deps = {}) {
       if (clonedMap) effectiveSessionIndexMap = clonedMap;
     }
 
+    // Pass 1a-filter: exclude peer cross-session handoffs (independent canonical companions
+    // or verified independent human main chats) so they never appear as pseudo-child cards
+    // or pull in their own L2+ subtrees inside the sender's "current" view.
+    const excludedPeerRawIds = await resolvePeerHandoffRawIds(
+      scope.scopedId, prelimFromHistory, effectiveSessionIndexMap, backfilledDigests
+    );
+    if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+    const excludedPeerIdsForResolve = new Set();
+    for (const rawId of excludedPeerRawIds) {
+      excludedPeerIdsForResolve.add(rawId);
+      excludedPeerIdsForResolve.add(scopeSessionId(scope.deviceId, rawId));
+    }
+
     // Pass 1b: inject active resident Orca workers & unarchived secondary tickets (across ANY workingDir!)
-    const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, effectiveSessionIndexMap);
+    const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, effectiveSessionIndexMap, excludedPeerIdsForResolve);
     // A verified viewer can be absent from the recent index or archived.
     if (noParentHop && viewerSessionId && args._viewerChild?.id === viewerSessionId &&
         !injectedChildren.some(ch => ch.id === viewerSessionId) &&
         !prelimFromHistory._allDownstreamIds.has(args._viewerChild.rawId)) {
       injectedChildren.push(args._viewerChild);
     }
-    const hasNewInjected = backfilledDigests.size > 0 || injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
+    const hasNewInjected = backfilledDigests.size > 0
+      || excludedPeerRawIds.size > 0
+      || injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
     const prelim = hasNewInjected
       ? buildFlowSnapshotModel(
         scope.scopedId,
@@ -4124,7 +4258,9 @@ export function createFlowEngine(deps = {}) {
         locale,
         effectiveSessionIndexMap,
         viewerSessionId,
-        injectedChildren, upstream, leadRoundMeta
+        injectedChildren, upstream, leadRoundMeta,
+        null,
+        excludedPeerRawIds
       )
       : prelimFromHistory;
 
@@ -4250,7 +4386,9 @@ export function createFlowEngine(deps = {}) {
 
     const level1Snapshot = buildFlowSnapshotModel(
       scope.scopedId, orderedMessages, digestsBySession, workerActBySession,
-      workingDir, locale, effectiveSessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta
+      workingDir, locale, effectiveSessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta,
+      null,
+      excludedPeerRawIds
     );
     // Hard Rule 2: Also check unarchived wrapped candidates (e.g. a coordinator whose own turn finished >15m ago
     // while its L2/L3/L4 children are still running!) so an entire active subtree is never prematurely hidden!
@@ -4320,10 +4458,25 @@ export function createFlowEngine(deps = {}) {
         const pUpstream = pParentId
           ? { parentRawSid: parseScopedSessionId(pParentId).rawSessionId, parentScopedId: pParentId, title: '' }
           : null;
-        const prelimSub = buildFlowSnapshotModel(
+        const prelimSubRaw = buildFlowSnapshotModel(
           pNode.sessionId, pMessages, new Map(), new Map(),
           workingDir, locale, effectiveSessionIndexMap, viewerSessionId, pIndexChildren, pUpstream, null
         );
+        const pExcludedPeerRawIds = await resolvePeerHandoffRawIds(
+          pNode.sessionId, prelimSubRaw, effectiveSessionIndexMap, digestsBySession
+        );
+        if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+        const prelimSub = pExcludedPeerRawIds.size > 0
+          ? buildFlowSnapshotModel(
+            pNode.sessionId, pMessages, new Map(), new Map(),
+            workingDir, locale, effectiveSessionIndexMap, viewerSessionId,
+            pIndexChildren.filter((ch) => !pExcludedPeerRawIds.has(ch.rawId)),
+            pUpstream, null, null, pExcludedPeerRawIds
+          )
+          : prelimSubRaw;
+        const filteredPIndexChildren = pExcludedPeerRawIds.size > 0
+          ? pIndexChildren.filter((ch) => !pExcludedPeerRawIds.has(ch.rawId))
+          : pIndexChildren;
         const subWrappedCandidates = prelimSub.wrappedWorkers.filter((ch) => (
           !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, effectiveSessionIndexMap, visitedTreeKeys)
         ));
@@ -4350,7 +4503,8 @@ export function createFlowEngine(deps = {}) {
           parentSessionId: pNode.sessionId,
           parentUpstream: pUpstream,
           parentMessages: pMessages,
-          injectedChildren: pIndexChildren,
+          injectedChildren: filteredPIndexChildren,
+          excludedPeerRawIds: pExcludedPeerRawIds,
           allowedChildIds,
         };
         discoveredByParent.set(pNode.id, spec);
@@ -4413,7 +4567,9 @@ export function createFlowEngine(deps = {}) {
       for (const spec of waveParentSpecs) {
         const subRes = buildFlowSnapshotModel(
           spec.parentSessionId, spec.parentMessages, digestsBySession, workerActBySession,
-          workingDir, locale, effectiveSessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null
+          workingDir, locale, effectiveSessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null,
+          null,
+          spec.excludedPeerRawIds
         );
         const allWaveNodes = [...subRes.workers, ...subRes.wrappedWorkers];
         for (const ch of allWaveNodes) {
@@ -4446,7 +4602,8 @@ export function createFlowEngine(deps = {}) {
       const result = buildFlowSnapshotModel(
         scope.scopedId, orderedMessages, digestsBySession, workerActBySession,
         workingDir, locale, effectiveSessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta,
-        protectedAncestorIds
+        protectedAncestorIds,
+        excludedPeerRawIds
       );
 
       // Iteratively attach discovered children across all depths (passing protectedAncestorIds so active branches never hide!)
@@ -4467,7 +4624,8 @@ export function createFlowEngine(deps = {}) {
         const subRes = buildFlowSnapshotModel(
           spec.parentSessionId, spec.parentMessages, digestsBySession, workerActBySession,
           workingDir, locale, effectiveSessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null,
-          protectedAncestorIds
+          protectedAncestorIds,
+          spec.excludedPeerRawIds
         );
         const kids = [];
         for (const ch of subRes.workers) {

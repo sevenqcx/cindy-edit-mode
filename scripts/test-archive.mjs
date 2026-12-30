@@ -633,7 +633,7 @@ function makeDoc({ name, folder = '', path, kind = 'docx', mtimeMs = NOW, docTit
 // 14. Manifest contract, bundle size guardrail & main.js fileOpener routing (zero path logging)
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.18.2');
+  assert.equal(manifest.version, '3.18.3');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.id, 'sidecar-studio');
   assert.equal(manifest.command, 'edit');

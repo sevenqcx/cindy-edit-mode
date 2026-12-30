@@ -166,11 +166,10 @@ import { createFlowEngine } from '../src/flow/flowEngine.js';
   assert.equal(feedRes.payload.title, '总控伙伴 🌾', 'Feed modal title must display live companion name');
   assert.equal(feedRes.payload.role, '总控伙伴 🌾', 'Feed modal role must display live companion name');
 
-  // 1d. Downstream canonical companion worker card (dispatched with stale target_title "Cindy") must show live nickname
+  // 1d. v3.18.3: Downstream canonical companion peer handoff MUST be excluded from sender's "Current" canvas
   const crossSnap = await engine1.handleFlowSnapshot({ sessionId: otherLeadSid, forceRefresh: true, locale: 'zh-CN' });
-  const partnerWorker = crossSnap.payload.workers.find((w) => w.sessionId === rootSid);
-  assert.ok(partnerWorker, 'Dispatched companion root must appear as worker card');
-  assert.equal(partnerWorker.role, '总控伙伴 🌾', 'Companion worker card role must display live nickname');
+  assert.equal(crossSnap.payload.workers.some((w) => w.sessionId === rootSid), false, 'Canonical companion peer handoff must NOT appear as worker card');
+  assert.equal(crossSnap.payload.wrappedWorkers.some((w) => w.sessionId === rootSid), false, 'Canonical companion peer handoff must NOT appear in wrappedWorkers');
 
   // 1e. Child leaf ticket (parent-view) & middle-tier ticket must display live companion name in upstreamSession
   const leafSnap = await engine1.handleFlowSnapshot({ sessionId: childLeafSid, forceRefresh: true, locale: 'zh-CN' });

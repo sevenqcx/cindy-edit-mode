@@ -1137,10 +1137,7 @@ import {
 
   const mockSessions = [
     { id: leadSid, title: '总控主会话', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T12:18:00Z' },
-    { id: partnerFollowupSid, title: '美术伙伴', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T11:50:02Z' },
     { id: cloneUnarchivedSid, title: '排版分身工单', status: 'active', source: 'session', lastActivityAt: '2026-12-29T11:10:00Z' },
-    { id: partnerRecentSid, title: '视觉伙伴', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T12:12:00Z' },
-    { id: partnerOldSid, title: '归档伙伴', status: 'active', source: 'bot', companion: { role: 'canonical' }, lastActivityAt: '2026-12-29T11:30:00Z' },
   ];
 
   const mockCindy = {
@@ -1284,7 +1281,7 @@ import {
 // 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.18.2');
+  assert.equal(manifest.version, '3.18.3');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.mcpApps.host.views[0].title, '协同编辑台');
   assert.equal(manifest.mcpApps.host.contributions[0].title, '协同编辑台');
@@ -4132,7 +4129,146 @@ import {
   assert.equal(trueSnap.lead.phase, 'needs_fix', 'Parent lead must aggregate active needs_fix');
 }
 
-console.log('ALL V3.18.2 WORKFLOW TESTS PASSED (45/45)');
+// 46. v3.18.3: Exclude peer cross-session handoffs (independent canonical companions & verified independent human main chats) from "Current" flow_snapshot view, while keeping genuine created/dispatched tickets (including follow-up sends & scrolled-out creation)
+{
+  const partnerASid = '46000000-0000-4000-8000-000000000001';
+  const companionBSid = '46000000-0000-4000-8000-000000000002';
+  const subUnderCompBSid = '46000000-0000-4000-8000-000000000003';
+  const humanMainCSid = '46000000-0000-4000-8000-000000000004';
+  const childUnderHumanCSid = '46000000-0000-4000-8000-000000000005';
+  const humanNoUserSendDSid = '46000000-0000-4000-8000-000000000006';
+  const realCreatedTicketESid = '46000000-0000-4000-8000-000000000007';
+  const scrolledOutTicketFSid = '46000000-0000-4000-8000-000000000008';
+  const cloneSubtopicGSid = '46000000-0000-4000-8000-000000000009';
+  const peerOnlyPartnerASid = '46000000-0000-4000-8000-000000000010';
+  const now46 = Date.parse('2026-12-30T11:30:00Z');
+  const tIso = (sec) => new Date(now46 - sec * 1000).toISOString();
+
+  const sessions46 = [
+    { id: partnerASid, title: '伙伴甲', source: 'bot', companion: { role: 'canonical', id: 'comp-a' }, status: 'active', userSendAt: tIso(300), lastActivityAt: tIso(10) },
+    { id: peerOnlyPartnerASid, title: '仅转交伙伴', source: 'bot', companion: { role: 'canonical', id: 'comp-only' }, status: 'active', userSendAt: tIso(300), lastActivityAt: tIso(10) },
+    { id: companionBSid, title: '伙伴乙', source: 'bot', companion: { role: 'canonical', id: 'comp-b' }, status: 'active', userSendAt: tIso(200), lastActivityAt: tIso(5) },
+    { id: subUnderCompBSid, title: '伙伴乙子工单', parentSessionId: companionBSid, status: 'active', phase: 'running', lastActivityAt: tIso(4) },
+    { id: humanMainCSid, title: '独立主对话丙', status: 'active', phase: 'running', userSendAt: tIso(900), lastActivityAt: tIso(3) },
+    { id: childUnderHumanCSid, title: '主对话丙子工单', parentSessionId: humanMainCSid, status: 'active', phase: 'running', lastActivityAt: tIso(2) },
+    { id: humanNoUserSendDSid, title: '无时间戳人类主对话丁', status: 'active', phase: 'running', lastActivityAt: tIso(15) },
+    { id: realCreatedTicketESid, title: '先建后追子工单戊', status: 'active', phase: 'running', lastActivityAt: tIso(8) },
+    { id: scrolledOutTicketFSid, title: '历史滚出追派子工单己', status: 'active', phase: 'running', userSendAt: tIso(20), lastActivityAt: tIso(7) },
+    { id: cloneSubtopicGSid, title: '分身子话题庚', source: 'bot', companion: { role: 'clone', id: 'comp-b' }, status: 'active', phase: 'running', lastActivityAt: tIso(6) },
+  ];
+
+  const partnerAMsgs = [
+    { id: 'p46-u0', role: 'user', createdAt: tIso(200), content: '协调相关事务' },
+    // Peer handoff to canonical companion B (even with receipt back!)
+    { id: 'p46-t1', role: 'tool_use', toolUseId: 'tu46-1', createdAt: tIso(180), content: { name: 'send_to_session', input: { target_session_id: companionBSid, message: '同步一条消息给伙伴乙' } } },
+    { id: 'p46-r1', role: 'tool_result', toolUseId: 'tu46-1', createdAt: tIso(179), content: JSON.stringify({ target_session_id: companionBSid, target_title: '伙伴乙', wake_kind: 'woken' }) },
+    { id: 'p46-rep1', role: 'user', createdAt: tIso(170), agentMeta: { origin: { kind: 'session', senderSessionId: companionBSid, senderSessionTitle: '伙伴乙' }, dispatchReceipt: { status: 'done' } }, content: 'receipt_status: "done"\n收到同步。' },
+    // Peer handoff to independent human main chat C (with userSendAt + human opening)
+    { id: 'p46-t2', role: 'tool_use', toolUseId: 'tu46-2', createdAt: tIso(160), content: { name: 'send_to_session', input: { target_session_id: humanMainCSid, message: '转交一条消息给主对话丙' } } },
+    { id: 'p46-r2', role: 'tool_result', toolUseId: 'tu46-2', createdAt: tIso(159), content: JSON.stringify({ target_session_id: humanMainCSid, target_title: '独立主对话丙', wake_kind: 'woken' }) },
+    // Peer handoff to human main chat D (no userSendAt, verified via human openingMessage)
+    { id: 'p46-t3', role: 'tool_use', toolUseId: 'tu46-3', createdAt: tIso(150), content: { name: 'send_to_session', input: { target_session_id: humanNoUserSendDSid, message: '转交一条消息给主对话丁' } } },
+    { id: 'p46-r3', role: 'tool_result', toolUseId: 'tu46-3', createdAt: tIso(149), content: JSON.stringify({ target_session_id: humanNoUserSendDSid, target_title: '无时间戳人类主对话丁', wake_kind: 'woken' }) },
+    // Genuine child ticket E: created first, then follow-up target_session_id send
+    { id: 'p46-t4', role: 'tool_use', toolUseId: 'tu46-4', createdAt: tIso(140), content: { name: 'send_to_session', input: { title: '先建后追子工单戊', message: '首次创建子工单' } } },
+    { id: 'p46-r4', role: 'tool_result', toolUseId: 'tu46-4', createdAt: tIso(139), content: JSON.stringify({ target_session_id: realCreatedTicketESid, target_title: '先建后追子工单戊', wake_kind: 'created' }) },
+    { id: 'p46-t5', role: 'tool_use', toolUseId: 'tu46-5', createdAt: tIso(120), content: { name: 'send_to_session', input: { target_session_id: realCreatedTicketESid, message: '追加第二轮指令' } } },
+    { id: 'p46-r5', role: 'tool_result', toolUseId: 'tu46-5', createdAt: tIso(119), content: JSON.stringify({ target_session_id: realCreatedTicketESid, target_title: '先建后追子工单戊', wake_kind: 'woken' }) },
+    // Genuine child ticket F: wake_kind='created' scrolled out of window, only follow-up seen + userSendAt non-empty, opening proves origin=A
+    { id: 'p46-t6', role: 'tool_use', toolUseId: 'tu46-6', createdAt: tIso(110), content: { name: 'send_to_session', input: { target_session_id: scrolledOutTicketFSid, message: '续发历史子工单' } } },
+    { id: 'p46-r6', role: 'tool_result', toolUseId: 'tu46-6', createdAt: tIso(109), content: JSON.stringify({ target_session_id: scrolledOutTicketFSid, target_title: '历史滚出追派子工单己', wake_kind: 'queued' }) },
+    // Genuine companion clone sub-topic G (role='clone', NOT canonical peer)
+    { id: 'p46-t7', role: 'tool_use', toolUseId: 'tu46-7', createdAt: tIso(100), content: { name: 'send_to_session', input: { target_session_id: cloneSubtopicGSid, message: '请分身子话题处理' } } },
+    { id: 'p46-r7', role: 'tool_result', toolUseId: 'tu46-7', createdAt: tIso(99), content: JSON.stringify({ target_session_id: cloneSubtopicGSid, target_title: '分身子话题庚', wake_kind: 'resumed' }) },
+  ];
+
+  const peerOnlyMsgs = [
+    { id: 'po-t1', role: 'tool_use', toolUseId: 'tupo-1', createdAt: tIso(60), content: { name: 'send_to_session', input: { target_session_id: humanMainCSid, message: '单向转交主对话丙' } } },
+    { id: 'po-r1', role: 'tool_result', toolUseId: 'tupo-1', createdAt: tIso(59), content: JSON.stringify({ target_session_id: humanMainCSid, target_title: '独立主对话丙', wake_kind: 'woken' }) },
+  ];
+
+  const engine46 = createFlowEngine({
+    now: () => now46,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') return { structuredContent: { sessions: sessions46 } };
+          if (tool === 'get_task_digest') {
+            const s = sessions46.find((x) => x.id === args.session_id);
+            return { structuredContent: { phase: s?.phase || 'idle', status: 'active', title: s?.title || '', source: s?.source, companion: s?.companion, userSendAt: s?.userSendAt } };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === partnerASid) return { structuredContent: { messages: [...partnerAMsgs].reverse(), hasMore: false } };
+            if (sid === peerOnlyPartnerASid) return { structuredContent: { messages: [...peerOnlyMsgs].reverse(), hasMore: false } };
+            if (sid === humanMainCSid) {
+              if (args.order === 'asc') return { structuredContent: { messages: [{ id: 'c-open', role: 'user', createdAt: tIso(900), content: '由人类发起的独立主对话丙' }], hasMore: false } };
+              return {
+                structuredContent: {
+                  messages: [
+                    { id: 'c-r1', role: 'tool_result', toolUseId: 'tuc-1', createdAt: tIso(50), content: JSON.stringify({ target_session_id: childUnderHumanCSid, target_title: '主对话丙子工单', wake_kind: 'created' }) },
+                    { id: 'c-t1', role: 'tool_use', toolUseId: 'tuc-1', createdAt: tIso(51), content: { name: 'send_to_session', input: { title: '主对话丙子工单', message: '执行丙的子任务' } } },
+                    { id: 'c-handoff', role: 'user', createdAt: tIso(159), agentMeta: { origin: { kind: 'session', senderSessionId: partnerASid } }, content: '来自伙伴甲的转交消息' },
+                    { id: 'c-open', role: 'user', createdAt: tIso(900), content: '由人类发起的独立主对话丙' },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            if (sid === humanNoUserSendDSid && args.order === 'asc') {
+              return { structuredContent: { messages: [{ id: 'd-open', role: 'user', createdAt: tIso(500), content: '人类开场的无时间戳主对话丁' }], hasMore: false } };
+            }
+            if (sid === scrolledOutTicketFSid && args.order === 'asc') {
+              return { structuredContent: { messages: [{ id: 'f-open', role: 'user', createdAt: tIso(800), agentMeta: { origin: { kind: 'session', senderSessionId: partnerASid, senderSessionTitle: '伙伴甲' } }, content: '历史真实派单' }], hasMore: false } };
+            }
+            if (sid === realCreatedTicketESid && args.order === 'asc') {
+              return { structuredContent: { messages: [{ id: 'e-open', role: 'user', createdAt: tIso(139), agentMeta: { origin: { kind: 'session', senderSessionId: partnerASid } }, content: '首次创建子工单' }], hasMore: false } };
+            }
+            if (sid === cloneSubtopicGSid && args.order === 'asc') {
+              return { structuredContent: { messages: [{ id: 'g-open', role: 'user', createdAt: tIso(300), content: '分身子话题初始内容' }], hasMore: false } };
+            }
+            return { structuredContent: { messages: [], hasMore: false } };
+          }
+          return { structuredContent: {} };
+        },
+      },
+    },
+  });
+
+  // 1) Peer-only partner A -> counts MUST all be 0, zero pseudo-child or L2 leakage
+  const peerOnlySnap = (await engine46.handleFlowSnapshot({ sessionId: peerOnlyPartnerASid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(peerOnlySnap.workers.length, 0, 'Peer-only handoff must produce 0 active workers');
+  assert.equal(peerOnlySnap.wrappedWorkers.length, 0, 'Peer-only handoff must produce 0 wrapped workers');
+  assert.equal(peerOnlySnap.stats.workerCount, 0);
+  assert.equal(peerOnlySnap.stats.activeWorkers, 0);
+  assert.equal(peerOnlySnap.stats.runningWorkers, 0);
+  assert.equal(peerOnlySnap.stats.doneWorkers, 0);
+  assert.equal(peerOnlySnap.lead.workerCount, 0);
+  assert.equal(peerOnlySnap.lead.treeTotalNodes, 0);
+
+  // 2) Mixed partner A: peers B/C/D (and subtrees under B/C) excluded; genuine E/F/G preserved!
+  const snapA = (await engine46.handleFlowSnapshot({ sessionId: partnerASid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  const activeAIds = snapA.workers.map((w) => w.sessionId);
+  const wrappedAIds = snapA.wrappedWorkers.map((w) => w.sessionId);
+  const allAIds = [...activeAIds, ...wrappedAIds, ...snapA.workers.flatMap((w) => (w.children || []).map((c) => c.sessionId))];
+  for (const excluded of [companionBSid, subUnderCompBSid, humanMainCSid, childUnderHumanCSid, humanNoUserSendDSid]) {
+    assert.ok(!allAIds.includes(excluded), `Excluded peer or its subtree ${excluded} must NOT appear in sender view`);
+  }
+  assert.ok(activeAIds.includes(realCreatedTicketESid), 'Created-then-resumed ticket E must stay under A');
+  assert.ok(activeAIds.includes(scrolledOutTicketFSid), 'Scrolled-out ticket F with origin=A must stay under A even with userSendAt');
+  assert.ok(activeAIds.includes(cloneSubtopicGSid), 'Companion clone sub-topic G must stay under A');
+  assert.equal(snapA.stats.workerCount, 3);
+  assert.equal(snapA.lead.workerCount, 3);
+  assert.equal(snapA.lead.treeTotalNodes, 3);
+
+  // 3) Viewing independent human main chat C directly: C is L0 root (no upstreamSession) and displays its own child!
+  const snapC = (await engine46.handleFlowSnapshot({ sessionId: humanMainCSid, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.equal(snapC.lead.sessionId, humanMainCSid, 'Human main chat C must remain L0 root');
+  assert.equal(snapC.upstreamSession, undefined, 'Human main chat C must have no upstreamSession');
+  assert.ok(snapC.workers.some((w) => w.sessionId === childUnderHumanCSid), 'Child under C must display normally under C');
+}
+
+console.log('ALL V3.18.3 WORKFLOW TESTS PASSED (46/46)');
 
 await import('../tests/companion-follow.mjs');
 
