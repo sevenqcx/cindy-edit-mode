@@ -313,6 +313,31 @@ export function createOverview({ activity, humanOpening, rememberMenu, ownerBloc
       groupOwners(index,nodes,active,edges,shared);
       for (const n of nodes.values()) if (n.pendingInteractions.length) work.add(n.sessionId);
       projectBranches(index,nodes,active,edges,work);
+      // Attach unarchived resident Orca workers under any already-visible lead/coordinator
+      // so quiet standing-by team members (e.g. idle workers last active days ago) remain
+      // visible in Chancery without promoting idle partners/roots or archived/stale leads.
+      const edgeSet = new Set(edges.map(([a,b])=>a+'\0'+b));
+      let residentAdded = true;
+      while (residentAdded) {
+        residentAdded = false;
+        for (const [id,t] of index) {
+          if (active.has(id) || !workerSession(t) || excluded(t) || scheduled(t)) continue;
+          const parent = t.parentSessionId || t.inferredLead;
+          if (!parent || parent===id || !active.has(parent)) continue;
+          const pRow = index.get(parent);
+          if (!pRow || pRow.orcaRole!=='lead' || isStaleArchivedRow(pRow) || excluded(pRow) || scheduled(pRow)) continue;
+          const n = nodes.get(id), p = nodes.get(parent);
+          if (!n || !p) continue;
+          n.ticketOrigin = true;
+          active.add(id);
+          const ek = p.id+'\0'+n.id;
+          if (!edgeSet.has(ek)) {
+            edgeSet.add(ek);
+            edges.push([p.id,n.id]);
+          }
+          residentAdded = true;
+        }
+      }
     }
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {

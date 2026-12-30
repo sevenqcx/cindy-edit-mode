@@ -1284,7 +1284,7 @@ import {
 // 15. Manifest Single-Entry Contract, Global Scope, flow_node_feed, Lock Order, Always-On Rounds & Smart Tab Routing
 {
   const manifest = JSON.parse(fs.readFileSync(new URL('../plugin/ghost.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.version, '3.17.3');
+  assert.equal(manifest.version, '3.17.4');
   assert.equal(manifest.name, '协同编辑台');
   assert.equal(manifest.mcpApps.host.views[0].title, '协同编辑台');
   assert.equal(manifest.mcpApps.host.contributions[0].title, '协同编辑台');
@@ -3742,7 +3742,245 @@ import {
   assert.equal(snap.workers.some((w) => w.sessionId === recentDoneNoReceiptSid), true, 'Recent (<24h) done ticket stays visible on main canvas');
 }
 
-console.log('ALL V3.17.3 WORKFLOW TESTS PASSED (43/43)');
+// 44. v3.17.4: Paginated active Orca workers beyond rank #150 (crowded by archived history),
+// targeted get_task_digest backfill, and Chancery overview resident-worker completeness.
+{
+  const leadSid = '738774e9-ab1c-4273-a57d-adf15a66c1e0';
+  const vfxSid = 'e476af63-7272-48a1-81c0-f3a235300773';
+  const editorSid = 'ae2e9782-14b2-4bf5-b207-015cae82a897';
+  const aigcSid = 'fe6bd066-ca24-40a3-8a11-25d72171aa44';
+  const archivedPainterSid = 'd1b211f7-a204-47ca-b48b-70de93744893';
+  const nowMs = Date.parse('2026-12-30T09:30:00Z');
+  const isoAgoMin = (m) => new Date(nowMs - m * 60 * 1000).toISOString();
+
+  // Build 180+ sessions ordered by activity desc:
+  // #0 lead, #1 editor (today), #2 vfx_artist (today), #3..#177 (175 archived historical sessions),
+  // #178 aigc_director (active, idle, 5 days ago -> rank #179!), #179 gpt_painter (archived, done).
+  const allSessions = [
+    {
+      id: leadSid, title: '中原过来人', status: 'active', source: 'bot',
+      companion: { id: 'bot_zy', role: 'canonical' }, orcaRole: 'lead',
+      createdAt: '2026-12-12T06:35:53Z', lastActivityAt: isoAgoMin(1),
+      messageCount: 6205, userSendAt: isoAgoMin(2), queuedCount: 0,
+    },
+    {
+      id: editorSid, title: 'Worker · 剪辑师 · editor', status: 'active', source: 'desktop',
+      orcaRole: 'worker', createdAt: '2026-12-25T06:56:37Z', lastActivityAt: isoAgoMin(2),
+      messageCount: 642, queuedCount: 0,
+    },
+    {
+      id: vfxSid, title: 'Worker · 特效修改师 · vfx_artist', status: 'active', source: 'desktop',
+      orcaRole: 'worker', createdAt: '2026-12-25T06:56:26Z', lastActivityAt: isoAgoMin(3),
+      messageCount: 416, queuedCount: 0,
+    },
+  ];
+  for (let i = 0; i < 175; i++) {
+    allSessions.push({
+      id: `arch-hist-${String(i).padStart(4, '0')}`,
+      title: `历史已归档任务 #${i + 1}`,
+      status: 'archived',
+      source: 'desktop',
+      createdAt: isoAgoMin(60 + i * 20),
+      lastActivityAt: isoAgoMin(10 + i * 20),
+      messageCount: 12,
+      queuedCount: 0,
+    });
+  }
+  allSessions.push(
+    {
+      id: aigcSid, title: 'Worker · AIGC补拍导演 · aigc_director', status: 'active', source: 'desktop',
+      orcaRole: 'worker', createdAt: '2026-12-25T06:56:10Z', lastActivityAt: isoAgoMin(7213),
+      messageCount: 210, queuedCount: 0,
+    },
+    {
+      id: archivedPainterSid, title: 'Worker · 绘师 · gpt_painter', status: 'archived', source: 'desktop',
+      orcaRole: 'worker', createdAt: '2026-12-25T06:56:00Z', lastActivityAt: isoAgoMin(7500),
+      messageCount: 95, queuedCount: 0,
+    }
+  );
+
+  // Simulate host 64 KiB soft-budget pagination (60 rows per page -> 4 pages total; aigc_director sits on page 3/4!).
+  const PAGE_SIZE = 60;
+  let leadPhase = 'running';
+  let vfxPhase = 'running';
+  let editorPhase = 'running';
+  const engine = createFlowEngine({
+    now: () => nowMs,
+    cindy: {
+      companions: { list: async () => ({ companions: [{ id: 'bot_zy', name: '中原过来人', interactions: [] }] }) },
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            const offset = args.cursor ? Number(String(args.cursor).replace('off:', '')) : 0;
+            const pageLimit = Math.min(PAGE_SIZE, Number(args.limit || PAGE_SIZE));
+            const slice = allSessions.slice(offset, offset + pageLimit);
+            const nextOffset = offset + slice.length;
+            const hasMore = nextOffset < allSessions.length;
+            return { structuredContent: { ok: true, sessions: slice, hasMore, ...(hasMore ? { nextCursor: `off:${nextOffset}` } : {}) } };
+          }
+          if (tool === 'list_tasks') {
+            return {
+              structuredContent: {
+                ok: true,
+                tasks: [
+                  { id: leadSid, kind: 'companion', title: '中原过来人', phase: leadPhase, section: leadPhase === 'running' ? 'working' : null, status: 'active', source: 'bot', companion: { id: 'bot_zy', role: 'canonical' }, orcaRole: 'lead', lastActivityAt: isoAgoMin(1), userSendAt: isoAgoMin(2), queuedCount: 0 },
+                ],
+              },
+            };
+          }
+          if (tool === 'list_session_queue') {
+            const sid = args.session_id;
+            const ph = sid === vfxSid ? vfxPhase : sid === editorSid ? editorPhase : sid === aigcSid ? 'finished' : leadPhase;
+            return { structuredContent: { ok: true, session_id: sid, active: ph === 'running', phase: ph, queued_count: 0, queue: [] } };
+          }
+          if (tool === 'get_task_digest') {
+            const sid = args.session_id;
+            const row = allSessions.find((s) => s.id === sid);
+            const ph = sid === vfxSid ? vfxPhase : sid === editorSid ? editorPhase : sid === aigcSid ? 'finished' : leadPhase;
+            return {
+              structuredContent: {
+                ok: true,
+                session_id: sid,
+                title: row?.title || '',
+                phase: ph,
+                queued_count: 0,
+                pending_question: null,
+                error: null,
+                ...(row?.status === 'archived' ? { status: 'archived', archived: true } : {}),
+              },
+            };
+          }
+          if (tool === 'get_chat_history') {
+            const sid = args.session_ids?.[0];
+            if (sid === leadSid) {
+              // Companion root only loads latest 120 msgs; 5-day-old aigc_director is absent from recent lead history!
+              return {
+                structuredContent: {
+                  ok: true,
+                  messages: [
+                    { id: 'm-latest', role: 'user', createdAt: isoAgoMin(2), content: '继续盯一下工牌模糊问题' },
+                  ],
+                  hasMore: true,
+                  nextCursor: 'lead-older',
+                },
+              };
+            }
+            if ([vfxSid, editorSid, aigcSid, archivedPainterSid].includes(sid)) {
+              return {
+                structuredContent: {
+                  ok: true,
+                  messages: [
+                    { id: `open-${sid}`, role: 'user', createdAt: '2026-12-25T06:57:00Z', agentMeta: { origin: { kind: 'orca', senderSessionId: leadSid } }, content: '开始协同执行' },
+                  ],
+                  hasMore: false,
+                },
+              };
+            }
+            return { structuredContent: { ok: true, messages: [], hasMore: false } };
+          }
+          return { structuredContent: { ok: true } };
+        },
+      },
+    },
+  });
+
+  // 44a. Single-session flow view must paginate past 175 archived sessions and show all 3 active Orca workers (not archived 4th).
+  const snapRes = await engine.handleFlowSnapshot({ sessionId: leadSid, forceRefresh: true, locale: 'zh-CN' });
+  assert.equal(snapRes.ok, true);
+  const snap = snapRes.payload;
+  const workerIds = snap.workers.map((w) => w.sessionId).sort();
+  assert.deepEqual(workerIds, [aigcSid, editorSid, vfxSid].sort(), 'Single-session flow view MUST show all 3 active Orca workers including rank-#179 aigc_director');
+  assert.equal(snap.workers.some((w) => w.sessionId === archivedPainterSid), false, 'Archived/done 4th worker gpt_painter MUST NOT enter active workers');
+  assert.equal(snap.lead.workerCount, 3, 'Lead workerCount must be 3');
+  assert.match(snap.lead.humanSummary, /当前统筹 3 位协同成员/, `Lead humanSummary must report 3 members, got: ${snap.lead.humanSummary}`);
+
+  // 44b. Global Chancery overview must also show all 3 active Orca workers under active lead (excluding archived 4th),
+  // and branchSummary must count 3 workers in creation order.
+  const ovRes = await engine.handleFlowOverview({ action: 'read', force: true });
+  assert.equal(ovRes.ok, true);
+  const ov = ovRes.payload;
+  const ovWorkerIds = ov.nodes.filter((n) => n.kind === 'worker').map((n) => n.sessionId).sort();
+  assert.deepEqual(ovWorkerIds, [aigcSid, editorSid, vfxSid].sort(), 'Chancery overview MUST show all 3 active Orca workers under active lead');
+  assert.equal(ov.nodes.some((n) => n.sessionId === archivedPainterSid), false, 'Archived 4th worker MUST NOT appear in Chancery');
+  assert.equal(ov.links.filter(([from]) => from === `global-${leadSid}`).length, 3, 'Lead must link to all 3 active workers in Chancery');
+
+  const { globalCanvas, branchSummary, expandedParents } = await import('../src/flow/globalCanvas.js');
+  const gc = globalCanvas(ov, ov.nodes, expandedParents(ov.links, new Set()));
+  const rootCard = gc.roots.find((r) => r.sessionId === leadSid);
+  assert.ok(rootCard, 'Lead root must appear in globalCanvas');
+  assert.equal(rootCard.children.length, 3);
+  assert.deepEqual(rootCard.children.map((c) => c.sessionId), [aigcSid, vfxSid, editorSid], 'Workers must keep fixed creation order');
+  assert.match(branchSummary(rootCard).label, /3 个协同/, `Chancery capsule must show 3 workers, got: ${branchSummary(rootCard).label}`);
+
+  // 44c. Regression guard: when canonical partner lead AND all 3 workers are idle/finished, idle partner filter MUST STILL hide it from Chancery!
+  leadPhase = 'idle';
+  vfxPhase = 'finished';
+  editorPhase = 'finished';
+  const idleOv = (await engine.handleFlowOverview({ action: 'read', force: true })).payload;
+  assert.equal(idleOv.nodes.some((n) => n.sessionId === leadSid || n.sessionId === aigcSid), false, 'Idle canonical partner with no running work MUST remain hidden in Chancery');
+
+  // 44d. Targeted get_task_digest backfill: even when a known worker from lead history is absent from list_sessions
+  // (e.g. beyond pagination cap or partial page), get_task_digest backfills its active state while excluding archived ones.
+  const backfillLead = 'bf000000-0000-4000-8000-000000000001';
+  const backfillActive = 'bf000000-0000-4000-8000-000000000002';
+  const backfillArchived = 'bf000000-0000-4000-8000-000000000003';
+  const bfEngine = createFlowEngine({
+    now: () => nowMs,
+    cindy: {
+      host: {
+        async call(_, tool, args) {
+          if (tool === 'list_sessions') {
+            // Deliberately omit both backfillActive and backfillArchived from list_sessions
+            return { structuredContent: { ok: true, sessions: [{ id: backfillLead, title: '主控回补测试', status: 'active', orcaRole: 'lead', lastActivityAt: isoAgoMin(1) }] } };
+          }
+          if (tool === 'get_chat_history' && args.session_ids?.[0] === backfillLead) {
+            return {
+              structuredContent: {
+                ok: true,
+                messages: [
+                  {
+                    id: 'bf-tu', role: 'tool_use', toolUseId: 'bf-cw', createdAt: isoAgoMin(5000),
+                    content: {
+                      name: 'create_workers',
+                      input: { workers: [{ role: 'AIGC补拍导演', label: 'aigc_director' }, { role: '绘师', label: 'gpt_painter' }] },
+                    },
+                  },
+                  {
+                    id: 'bf-tr', role: 'tool_result', toolUseId: 'bf-cw', createdAt: isoAgoMin(4999),
+                    content: JSON.stringify({
+                      workers: [
+                        { session_id: backfillActive, role: 'AIGC补拍导演', label: 'aigc_director' },
+                        { session_id: backfillArchived, role: '绘师', label: 'gpt_painter' },
+                      ],
+                    }),
+                  },
+                ],
+                hasMore: false,
+              },
+            };
+          }
+          if (tool === 'get_task_digest') {
+            if (args.session_id === backfillActive) {
+              // Real Cindy digest shape: omits status & orcaRole for active worker
+              return { structuredContent: { ok: true, session_id: backfillActive, title: 'Worker · AIGC补拍导演 · aigc_director', phase: 'finished', queued_count: 0, pending_question: null } };
+            }
+            if (args.session_id === backfillArchived) {
+              return { structuredContent: { ok: true, session_id: backfillArchived, title: 'Worker · 绘师 · gpt_painter', status: 'archived', archived: true, phase: 'finished', queued_count: 0 } };
+            }
+            return { structuredContent: { ok: true, session_id: args.session_id, title: '主控回补测试', phase: 'idle', queued_count: 0 } };
+          }
+          return { structuredContent: { ok: true, messages: [], hasMore: false } };
+        },
+      },
+    },
+  });
+  const bfSnap = (await bfEngine.handleFlowSnapshot({ sessionId: backfillLead, forceRefresh: true, locale: 'zh-CN' })).payload;
+  assert.deepEqual(bfSnap.workers.map((w) => w.sessionId), [backfillActive], 'Targeted get_task_digest backfill must recover active worker absent from list_sessions and exclude archived worker');
+  assert.equal(bfSnap.workers[0].kind, 'worker');
+  assert.equal(bfSnap.lead.workerCount, 1);
+}
+
+console.log('ALL V3.17.4 WORKFLOW TESTS PASSED (44/44)');
 
 await import('../tests/companion-follow.mjs');
 

@@ -1562,6 +1562,28 @@
         groupOwners(index, nodes, active, edges, shared);
         for (const n of nodes.values()) if (n.pendingInteractions.length) work.add(n.sessionId);
         projectBranches(index, nodes, active, edges, work);
+        const edgeSet = new Set(edges.map(([a, b]) => a + "\0" + b));
+        let residentAdded = true;
+        while (residentAdded) {
+          residentAdded = false;
+          for (const [id, t] of index) {
+            if (active.has(id) || !workerSession(t) || excluded(t) || scheduled(t)) continue;
+            const parent = t.parentSessionId || t.inferredLead;
+            if (!parent || parent === id || !active.has(parent)) continue;
+            const pRow = index.get(parent);
+            if (!pRow || pRow.orcaRole !== "lead" || isStaleArchivedRow(pRow) || excluded(pRow) || scheduled(pRow)) continue;
+            const n = nodes.get(id), p = nodes.get(parent);
+            if (!n || !p) continue;
+            n.ticketOrigin = true;
+            active.add(id);
+            const ek = p.id + "\0" + n.id;
+            if (!edgeSet.has(ek)) {
+              edgeSet.add(ek);
+              edges.push([p.id, n.id]);
+            }
+            residentAdded = true;
+          }
+        }
       }
       const visible = [...active].map((id) => nodes.get(id));
       for (const refs of shared.values()) {
@@ -2319,6 +2341,10 @@
   var MAX_STANDALONE_HISTORY_PAGES = Math.ceil(MAX_STANDALONE_HISTORY_MESSAGES / 120);
   var MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
   var INDEX_BACKOFF_STEPS_MS = [2e3, 4e3, 8e3, 15e3];
+  var SESSION_INDEX_PAGE_LIMIT = 200;
+  var MAX_SESSION_INDEX_PAGES = 50;
+  var MAX_REMOTE_SWITCHER_PAGES = 10;
+  var MAX_BACKFILL_CHILDREN = 24;
   var MAX_TURN_COUNT_PAGES = 12;
   var MAX_TREE_NODES = 2e3;
   var DEFAULT_FLOW_PRESETS = [
@@ -3024,8 +3050,8 @@
     const sessionCaches = /* @__PURE__ */ new Map();
     const workerToLeads = new BoundedMap(512);
     const childToParentMap = new BoundedMap(2048);
-    const openingBySession = new BoundedMap(512);
-    const probedNoParentSet = new BoundedMap(512);
+    const openingBySession = new BoundedMap(1024);
+    const probedNoParentSet = new BoundedMap(1024);
     const roundsBySession = new BoundedMap(512);
     const roundsAtLeastBySession = new BoundedMap(512);
     const reads = new BoundedMap(128);
@@ -3052,6 +3078,7 @@
       map: /* @__PURE__ */ new Map(),
       fetchedAt: 0,
       hasEverSucceeded: false,
+      complete: false,
       degraded: false,
       failCount: 0,
       nextRetryAt: 0,
@@ -3567,6 +3594,7 @@
       if (!force && !sessionIndexCache.degraded && sessionIndexCache.fetchedAt > 0 && now - sessionIndexCache.fetchedAt < SESSION_INDEX_TTL_MS) {
         return {
           map: sessionIndexCache.map,
+          complete: Boolean(sessionIndexCache.complete),
           degraded: false,
           indexRetryPending: false,
           nextRetryAt: 0,
@@ -3576,6 +3604,7 @@
       if (!force && sessionIndexCache.degraded && sessionIndexCache.nextRetryAt > now) {
         return {
           map: sessionIndexCache.map,
+          complete: false,
           degraded: true,
           indexRetryPending: true,
           nextRetryAt: sessionIndexCache.nextRetryAt,
@@ -3584,38 +3613,59 @@
       }
       let lastErr = "";
       try {
-        const res = await hostCall("cindy_helper", "list_sessions", {
+        const baseQuery = {
           ...remote ? { device: remote } : {},
           include_deleted: false,
           time_field: "activity",
           order: "desc",
-          limit: 80
-        });
+          limit: SESSION_INDEX_PAGE_LIMIT
+        };
+        const res = await hostCall("cindy_helper", "list_sessions", baseQuery);
         if (res.ok && res.data) {
           const rawGroups = Array.isArray(res.data.groups) ? res.data.groups : null;
           const allGroupsFailed = Boolean(rawGroups && rawGroups.length > 0 && rawGroups.every((g) => !g || g.ok === false));
           if (!allGroupsFailed && (!remote || rawGroups?.some((g) => g?.ok !== false && !g.local && g.deviceId === remote))) {
-            if (verify) {
-              const ownPage = (data) => data?.groups?.find((g) => remote ? !g.local && g.deviceId === remote : g.local || g.deviceId === "local") || (!remote ? data : null);
-              const rows = await verifiedRows(ownPage(res.data), "sessions", async (cursor) => {
-                const page = await hostCall("cindy_helper", "list_sessions", {
-                  ...remote ? { device: remote } : {},
-                  include_deleted: false,
-                  time_field: "activity",
-                  order: "desc",
-                  limit: 1e3,
+            const ownPage = (data) => data?.groups?.find((g) => remote ? !g.local && g.deviceId === remote : g.local || g.deviceId === "local") || (!remote ? data : null);
+            const groups = rawGroups ? rawGroups.map((g) => g && Array.isArray(g.sessions) ? { ...g, sessions: g.sessions.slice() } : g) : Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: "local", sessions: res.data.sessions.slice(), hasMore: res.data.hasMore, has_more: res.data.has_more, nextCursor: res.data.nextCursor, next_cursor: res.data.next_cursor }] : [];
+            const targetGroup = groups.find((g) => g && g.ok !== false && Array.isArray(g.sessions) && (remote ? !g.local && g.deviceId === remote : g.local || g.deviceId === "local")) || null;
+            let complete = true;
+            if (targetGroup) {
+              let page = ownPage(res.data);
+              const seenCursors = /* @__PURE__ */ new Set();
+              let pages = 1;
+              while (page) {
+                const hasMore = Boolean(page.hasMore || page.has_more);
+                const cursor = typeof (page.nextCursor || page.next_cursor) === "string" ? String(page.nextCursor || page.next_cursor).trim() : "";
+                if (!hasMore && !cursor) break;
+                if (!cursor || seenCursors.has(cursor) || pages >= MAX_SESSION_INDEX_PAGES) {
+                  complete = false;
+                  if (verify) throw new Error("Incomplete verification history");
+                  break;
+                }
+                seenCursors.add(cursor);
+                pages += 1;
+                const nextRes = await hostCall("cindy_helper", "list_sessions", {
+                  ...baseQuery,
                   cursor
                 });
-                return page.ok ? ownPage(page.data) : null;
-              });
-              for (const row of rows) {
+                const nextPage = nextRes?.ok ? ownPage(nextRes.data) : null;
+                if (!nextPage || nextPage.ok === false || !Array.isArray(nextPage.sessions)) {
+                  complete = false;
+                  if (verify) throw new Error("Incomplete verification history");
+                  break;
+                }
+                targetGroup.sessions.push(...nextPage.sessions);
+                page = nextPage;
+              }
+            }
+            if (verify && targetGroup) {
+              for (const row of targetGroup.sessions) {
                 const parent = row.parentSessionId || row.parent_session_id || row.leadSessionId;
                 if (!parent || row.archived || ["archived", "deleted"].includes(row.status)) continue;
                 if (verify.tree.has(scopeSessionId(remote, parent)) && !verify.tree.has(scopeSessionId(remote, row.id))) verify.failed = true;
               }
             }
             const nextMap = /* @__PURE__ */ new Map();
-            const groups = rawGroups ? rawGroups : Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: "local", sessions: res.data.sessions }] : [];
             for (const grp of groups) {
               if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
               if (remote && (grp.local || grp.deviceId !== remote)) continue;
@@ -3627,10 +3677,12 @@
                 if (parsed.deviceId && parsed.deviceId !== grp.deviceId && parsed.deviceId !== devId) continue;
                 const rawId = parsed.rawSessionId;
                 if (!rawId) continue;
+                const scopedEntryId = scopeSessionId(devId, rawId);
+                if (nextMap.has(scopedEntryId)) continue;
                 const status = String(s.status || "").toLowerCase();
                 const liveCompName = resolveCompanionDisplayName(s);
                 const entry = {
-                  id: scopeSessionId(devId, rawId),
+                  id: scopedEntryId,
                   queuedCount: Number(s.queuedCount || s.queued_count || 0),
                   rawId,
                   createdAt: s.createdAt || s.created_at || null,
@@ -3665,6 +3717,7 @@
                 map: nextMap,
                 fetchedAt: now,
                 hasEverSucceeded: true,
+                complete,
                 degraded: false,
                 failCount: 0,
                 nextRetryAt: 0,
@@ -3673,6 +3726,7 @@
             }
             return {
               map: nextMap,
+              complete,
               degraded: false,
               indexRetryPending: false,
               nextRetryAt: 0,
@@ -3687,12 +3741,13 @@
         if (verify) verify.failed = true;
         lastErr = err?.message || "list_sessions failed";
       }
-      if (remote) return { map: /* @__PURE__ */ new Map(), degraded: true, error: lastErr };
+      if (remote) return { map: /* @__PURE__ */ new Map(), complete: false, degraded: true, error: lastErr };
       const failCount = sessionIndexCache.failCount + 1;
       const delayMs = INDEX_BACKOFF_STEPS_MS[Math.min(failCount - 1, INDEX_BACKOFF_STEPS_MS.length - 1)];
       const nextRetryAt = now + delayMs;
       sessionIndexCache = {
         ...sessionIndexCache,
+        complete: false,
         degraded: true,
         failCount,
         nextRetryAt,
@@ -3700,6 +3755,7 @@
       };
       return {
         map: sessionIndexCache.map,
+        complete: false,
         degraded: true,
         indexRetryPending: true,
         nextRetryAt,
@@ -4603,13 +4659,14 @@ ${String(tasks[i] || "")}`.trim() : brief;
           if (ch.model && !existingMeta.model) {
             knownMetaBySid.set(ch.rawId, { ...existingMeta, sessionId: ch.rawId, model: ch.model, title: ch.title || existingMeta.title || "" });
           }
+          const existingNode = nodesMap.get(resolveCanonical(ch.rawId, ch.rawId, "", "", ch.kind || "worker"));
           const node = ensureWorker({
             sessionId: ch.id,
             workerId: ch.rawId,
             role: parsedT.role || ch.title || (ch.kind === "worker" ? "\u534F\u540C\u6210\u5458" : "\u72EC\u7ACB\u5DE5\u5355"),
             label: parsedT.label || "",
             title: ch.title || parsedT.role || "",
-            kind: ch.kind || "worker",
+            kind: ch.kind === "worker" || !existingNode ? ch.kind || "worker" : existingNode.kind,
             sessionUrl: ch.sessionUrl || ""
           });
           if (node.dispatchCount === 0) node.dispatchCount = 1;
@@ -5594,6 +5651,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         childToParentMap.set(scope.scopedId, upstream.parentScopedId);
         if (!scope.isRemote) linkWorkerToLead(scope.rawSessionId, upstream.parentScopedId);
       }
+      let effectiveSessionIndexMap = sessionIndexMap;
       const prelimFromHistory = buildFlowSnapshotModel(
         scope.scopedId,
         orderedMessages,
@@ -5601,32 +5659,125 @@ ${String(tasks[i] || "")}`.trim() : brief;
         /* @__PURE__ */ new Map(),
         workingDir,
         locale,
-        sessionIndexMap,
+        effectiveSessionIndexMap,
         viewerSessionId,
         [],
         upstream,
         leadRoundMeta
       );
+      const prelimWorkerKindByScopedId = /* @__PURE__ */ new Map();
+      const prelimArchivedScopedIds = /* @__PURE__ */ new Set();
+      const prelimWrappedNonWorkerIds = /* @__PURE__ */ new Set();
+      for (const w of prelimFromHistory.workers) {
+        if (w.sessionId) {
+          prelimWorkerKindByScopedId.set(w.sessionId, w.kind);
+          if (w.archived) prelimArchivedScopedIds.add(w.sessionId);
+        }
+      }
+      for (const w of prelimFromHistory.wrappedWorkers) {
+        if (w.sessionId) {
+          prelimWorkerKindByScopedId.set(w.sessionId, w.kind);
+          if (w.archived) prelimArchivedScopedIds.add(w.sessionId);
+          else if (w.kind !== "worker") prelimWrappedNonWorkerIds.add(w.sessionId);
+        }
+      }
       for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
         const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
-        const childMeta = sessionIndexMap.get(scopedChild);
+        const childMeta = effectiveSessionIndexMap.get(scopedChild);
         if (isCompanionRoot(childMeta)) continue;
         childToParentMap.set(scopedChild, scope.scopedId);
         if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
       }
-      const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, sessionIndexMap);
+      const backfilledDigests = /* @__PURE__ */ new Map();
+      const missingKnownChildIds = /* @__PURE__ */ new Set();
+      const considerMissingChild = (scopedChildId) => {
+        if (!scopedChildId || scopedChildId === scope.scopedId || scopedChildId === upstream?.parentScopedId) return;
+        if (effectiveSessionIndexMap.has(scopedChildId) || prelimArchivedScopedIds.has(scopedChildId)) return;
+        if (indexResult.complete && prelimWrappedNonWorkerIds.has(scopedChildId)) return;
+        const parsed = parseScopedSessionId(scopedChildId);
+        if (parsed.deviceId !== scope.deviceId) return;
+        missingKnownChildIds.add(scopedChildId);
+      };
+      for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
+        considerMissingChild(scopeSessionId(scope.deviceId, rawChildId));
+      }
+      for (const [childScopedId, parentScopedId] of childToParentMap.entries()) {
+        const pParsed = parseScopedSessionId(parentScopedId);
+        if (pParsed.scopedId === scope.scopedId || !scope.isRemote && pParsed.rawSessionId === scope.rawSessionId) {
+          considerMissingChild(childScopedId);
+        }
+      }
+      if (!scope.isRemote) {
+        for (const [rawWorkerId, leads] of workerToLeads.entries()) {
+          if (leads && leads.has(scope.scopedId)) {
+            considerMissingChild(scopeSessionId(null, rawWorkerId));
+          }
+        }
+      }
+      if (missingKnownChildIds.size > 0) {
+        const backfillTargets = [...missingKnownChildIds].slice(0, MAX_BACKFILL_CHILDREN);
+        const backfillResults = await mapLimited(
+          backfillTargets,
+          async (sid) => [sid, await fetchDigest(sid, forceRefresh)],
+          MAX_ACTIVE_ENRICH_CONCURRENCY
+        );
+        if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+        let clonedMap = null;
+        for (const [sid, dg] of backfillResults) {
+          if (!dg || dg.ok === false) continue;
+          const parsed = parseScopedSessionId(sid);
+          if (dg.session_id && ![sid, parsed.rawSessionId].includes(dg.session_id)) continue;
+          backfilledDigests.set(sid, dg);
+          const status = String(dg.status || (dg.archived ? "archived" : "active")).toLowerCase();
+          const archived = status === "archived" || status === "deleted" || dg.archived === true;
+          const liveCompName = resolveCompanionDisplayName(dg);
+          const titleStr = String(dg.title || "");
+          const inferredWorker = isOrcaMember(dg) || prelimWorkerKindByScopedId.get(sid) === "worker" || /^\s*Worker\s*·/i.test(titleStr);
+          if (!clonedMap) clonedMap = new Map(effectiveSessionIndexMap);
+          clonedMap.set(sid, {
+            id: sid,
+            queuedCount: Number(dg.queued_count ?? dg.queuedCount ?? 0),
+            rawId: parsed.rawSessionId,
+            createdAt: dg.createdAt || dg.created_at || null,
+            rawTitle: titleStr,
+            title: liveCompName || titleStr,
+            status: archived ? status === "deleted" ? "deleted" : "archived" : "active",
+            archived,
+            phase: dg.phase || "",
+            reviewStatus: dg.reviewStatus || dg.review_status || "",
+            activity: dg.activity || null,
+            source: dg.source || "",
+            companion: dg.companion || null,
+            companionId: dg.companionId || dg.botId || "",
+            companionName: liveCompName || dg.companionName || dg.botName || dg.companion?.name || "",
+            creatorBotId: dg.creator_bot_id || dg.creatorBotId || "",
+            orcaRole: dg.orcaRole || (inferredWorker ? "worker" : ""),
+            taskKind: dg.task_kind || dg.taskKind || "",
+            parentSessionId: dg.parentSessionId || dg.parent_session_id || dg.leadSessionId || "",
+            sessionUrl: buildSessionUrl(sid, parsed.deviceId, dg.sessionUrl),
+            model: dg.current_route?.model || dg.currentRoute?.model || dg.model || "",
+            workingDir: dg.workingDir || dg.workdir || "",
+            userSendAt: dg.userSendAt || dg.user_send_at || "",
+            isLocal: !parsed.isRemote,
+            deviceId: parsed.deviceId || null,
+            lastActivityAt: dg.lastActivityAt || dg.updatedAt || dg.createdAt || ""
+          });
+        }
+        if (clonedMap) effectiveSessionIndexMap = clonedMap;
+      }
+      const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, effectiveSessionIndexMap);
       if (noParentHop && viewerSessionId && args._viewerChild?.id === viewerSessionId && !injectedChildren.some((ch) => ch.id === viewerSessionId) && !prelimFromHistory._allDownstreamIds.has(args._viewerChild.rawId)) {
         injectedChildren.push(args._viewerChild);
       }
-      const hasNewInjected = injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
+      const hasNewInjected = backfilledDigests.size > 0 || injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
       const prelim = hasNewInjected ? buildFlowSnapshotModel(
         scope.scopedId,
         orderedMessages,
-        /* @__PURE__ */ new Map(),
+        backfilledDigests,
         /* @__PURE__ */ new Map(),
         workingDir,
         locale,
-        sessionIndexMap,
+        effectiveSessionIndexMap,
         viewerSessionId,
         injectedChildren,
         upstream,
@@ -5683,7 +5834,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
         if (w.sessionId) {
           if (!scope.isRemote) linkWorkerToLead(parseScopedSessionId(w.sessionId).rawSessionId, scope.scopedId);
           canvasWorkersToEnrich.push(w);
-          const idxEntry = sessionIndexMap.get(w.sessionId) || null;
+          if (backfilledDigests.has(w.sessionId)) continue;
+          const idxEntry = effectiveSessionIndexMap.get(w.sessionId) || null;
           const needsDigest = !w.archived && (w.phase === "running" || w.phase === "waiting" || w.phase === "queued" || !w.hasReportSummary || !idxEntry || !idxEntry.phase);
           if (needsDigest) digestTargets.push(w.sessionId);
         }
@@ -5694,7 +5846,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         MAX_ACTIVE_ENRICH_CONCURRENCY
       );
       const displayDigest = args._parentTitle && !selfDigest?.title && !selfIndexMeta?.title ? { ...selfDigest, title: args._parentTitle } : selfDigest;
-      const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
+      const digestsBySession = new Map([[scope.scopedId, displayDigest], ...backfilledDigests, ...digestEntries]);
       const actTargets = canvasWorkersToEnrich.filter((w) => {
         if (w.archived) return false;
         if (verify?.tree.has(w.sessionId)) return true;
@@ -5740,13 +5892,13 @@ ${String(tasks[i] || "")}`.trim() : brief;
         workerActBySession,
         workingDir,
         locale,
-        sessionIndexMap,
+        effectiveSessionIndexMap,
         viewerSessionId,
         injectedChildren,
         upstream,
         leadRoundMeta
       );
-      const wrappedActiveParentCandidates = level1Snapshot.wrappedWorkers.filter((w) => !w.archived && Boolean(w.sessionId) && hasIndexChildrenCandidate(w.sessionId, sessionIndexMap, visitedTreeKeys));
+      const wrappedActiveParentCandidates = level1Snapshot.wrappedWorkers.filter((w) => !w.archived && Boolean(w.sessionId) && hasIndexChildrenCandidate(w.sessionId, effectiveSessionIndexMap, visitedTreeKeys));
       for (const w of level1Snapshot.workers) markVisitedNode(w);
       for (const w of wrappedActiveParentCandidates) markVisitedNode(w);
       const parentIdByNodeId = /* @__PURE__ */ new Map();
@@ -5775,7 +5927,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const waveCandidates = [];
         const indexChildLists = await mapLimited(
           frontier,
-          async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap, visitedTreeKeys),
+          async ({ node }) => resolveActiveChildrenForLead(node.sessionId, effectiveSessionIndexMap, visitedTreeKeys),
           MAX_ACTIVE_ENRICH_CONCURRENCY
         );
         for (let i = 0; i < frontier.length; i++) {
@@ -5793,13 +5945,13 @@ ${String(tasks[i] || "")}`.trim() : brief;
             /* @__PURE__ */ new Map(),
             workingDir,
             locale,
-            sessionIndexMap,
+            effectiveSessionIndexMap,
             viewerSessionId,
             pIndexChildren,
             pUpstream,
             null
           );
-          const subWrappedCandidates = prelimSub.wrappedWorkers.filter((ch) => !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, sessionIndexMap, visitedTreeKeys));
+          const subWrappedCandidates = prelimSub.wrappedWorkers.filter((ch) => !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, effectiveSessionIndexMap, visitedTreeKeys));
           const freshChildren = [...prelimSub.workers, ...subWrappedCandidates].filter((ch) => !isNodeVisited(ch));
           if (freshChildren.length === 0) continue;
           const allowedChildIds = /* @__PURE__ */ new Set();
@@ -5832,7 +5984,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         const waveDigestTargets = [];
         for (const ch of waveCandidates) {
           if (ch.archived || !ch.sessionId || digestsBySession.has(ch.sessionId)) continue;
-          const idxEntry = sessionIndexMap.get(ch.sessionId) || null;
+          const idxEntry = effectiveSessionIndexMap.get(ch.sessionId) || null;
           const needsDigest = ch.phase === "running" || ch.phase === "waiting" || ch.phase === "queued" || !ch.hasReportSummary || !idxEntry || !idxEntry.phase;
           if (needsDigest) waveDigestTargets.push(ch.sessionId);
         }
@@ -5850,7 +6002,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             extractExplicitPhaseFromRecord(dg) || ch.phase,
             !scope.isRemote ? liveTaskState.get(parseScopedSessionId(ch.sessionId).rawSessionId) : null
           );
-          return ph === "running" || ph === "waiting" || ph === "queued" || !ch.hasReportSummary || hasIndexChildrenCandidate(ch.sessionId, sessionIndexMap, visitedTreeKeys);
+          return ph === "running" || ph === "waiting" || ph === "queued" || !ch.hasReportSummary || hasIndexChildrenCandidate(ch.sessionId, effectiveSessionIndexMap, visitedTreeKeys);
         });
         const waveActEntries = await mapLimited(
           waveActTargets,
@@ -5875,7 +6027,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             workerActBySession,
             workingDir,
             locale,
-            sessionIndexMap,
+            effectiveSessionIndexMap,
             viewerSessionId,
             spec.injectedChildren,
             spec.parentUpstream,
@@ -5913,7 +6065,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           workerActBySession,
           workingDir,
           locale,
-          sessionIndexMap,
+          effectiveSessionIndexMap,
           viewerSessionId,
           injectedChildren,
           upstream,
@@ -5941,7 +6093,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
             workerActBySession,
             workingDir,
             locale,
-            sessionIndexMap,
+            effectiveSessionIndexMap,
             viewerSessionId,
             spec.injectedChildren,
             spec.parentUpstream,
@@ -6068,7 +6220,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
       } : model;
       let upstreamSession = null;
       if (upstream) {
-        const pIdx = sessionIndexMap.get(upstream.parentScopedId) || null;
+        const pIdx = effectiveSessionIndexMap.get(upstream.parentScopedId) || null;
         const pDg = upstream.title || pIdx?.title ? null : await fetchDigest(upstream.parentScopedId, false);
         const pCompName = resolveCompanionDisplayName(pIdx, pDg);
         upstreamSession = {
@@ -6096,7 +6248,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
         ...finalModel
       };
       if (cache.requestId === requestId) Object.assign(cache, {
-        completionIndex: sessionIndexMap,
+        completionIndex: effectiveSessionIndexMap,
         lastSnapshot: payload,
         renderedRevision,
         variant,
@@ -6596,7 +6748,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           time_field: "activity",
           order: "desc",
           include_deleted: false,
-          limit: Math.max(limit, 40)
+          limit: Math.max(limit, SESSION_INDEX_PAGE_LIMIT)
         }).catch(() => ({ ok: false, data: null })),
         ensureCompanionsWatch().catch(() => {
         }),
@@ -6618,7 +6770,34 @@ ${String(tasks[i] || "")}`.trim() : brief;
       const secondaryCandidates = [];
       const seen = /* @__PURE__ */ new Set();
       if (sRes.ok && sRes.data) {
-        const groups = Array.isArray(sRes.data.groups) ? sRes.data.groups : Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: "local", deviceName: "\u672C\u673A", local: true, sessions: sRes.data.sessions }] : [];
+        const groups = Array.isArray(sRes.data.groups) ? sRes.data.groups.map((g) => g && Array.isArray(g.sessions) ? { ...g, sessions: g.sessions.slice() } : g) : Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: "local", deviceName: "\u672C\u673A", local: true, sessions: sRes.data.sessions.slice(), hasMore: sRes.data.hasMore, has_more: sRes.data.has_more, nextCursor: sRes.data.nextCursor, next_cursor: sRes.data.next_cursor }] : [];
+        await mapLimited(groups.filter((g) => g && g.ok !== false && Array.isArray(g.sessions)), async (grp) => {
+          const isLocal = Boolean(grp.local);
+          if (isLocal && localView) return;
+          const maxPages = isLocal ? MAX_SESSION_INDEX_PAGES : MAX_REMOTE_SWITCHER_PAGES;
+          const seenCursors = /* @__PURE__ */ new Set();
+          let page = grp;
+          let pages = 1;
+          while (page) {
+            const hasMore = Boolean(page.hasMore || page.has_more);
+            const cursor = typeof (page.nextCursor || page.next_cursor) === "string" ? String(page.nextCursor || page.next_cursor).trim() : "";
+            if (!hasMore && !cursor || !cursor || seenCursors.has(cursor) || pages >= maxPages) break;
+            seenCursors.add(cursor);
+            pages += 1;
+            const nextRes = await hostCall("cindy_helper", "list_sessions", {
+              device: isLocal ? "local" : grp.deviceId || "local",
+              time_field: "activity",
+              order: "desc",
+              include_deleted: false,
+              limit: Math.max(limit, SESSION_INDEX_PAGE_LIMIT),
+              cursor
+            }).catch(() => ({ ok: false, data: null }));
+            const nextPage = nextRes?.ok && nextRes.data ? Array.isArray(nextRes.data.groups) ? nextRes.data.groups.find((g) => g && g.ok !== false && (isLocal ? g.local || g.deviceId === "local" : !g.local && g.deviceId === grp.deviceId)) : isLocal ? nextRes.data : null : null;
+            if (!nextPage || !Array.isArray(nextPage.sessions)) break;
+            grp.sessions.push(...nextPage.sessions);
+            page = nextPage;
+          }
+        }, MAX_ACTIVE_ENRICH_CONCURRENCY);
         for (const grp of groups) {
           if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
           const isLocal = Boolean(grp.local);
@@ -8129,8 +8308,8 @@ ${String(tasks[i] || "")}`.trim() : brief;
           }
           let cursor;
           let found = null;
-          for (let pageIdx = 0; pageIdx < 3 && !found; pageIdx++) {
-            const listArgs = { limit: 100 };
+          for (let pageIdx = 0; pageIdx < 20 && !found; pageIdx++) {
+            const listArgs = { device: "local", include_deleted: false, time_field: "activity", order: "desc", limit: 200 };
             if (cursor) listArgs.cursor = cursor;
             const raw = await cindy.host.call("cindy_helper", "list_sessions", listArgs);
             const data = parseMcpJson(raw);

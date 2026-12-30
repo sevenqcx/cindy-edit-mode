@@ -38,7 +38,7 @@ async function fixture(prefix = '', options = {}) {
     assert.equal(server, 'cindy_helper');
     if (name === 'list_sessions') {
       assert.equal(args.device, prefix ? 'mac' : undefined);
-      if (state.indexPage) {
+      if (state.indexPage === 'race' ? state.ready : state.indexPage) {
         if (args.cursor) {
           state.pages.push(args.cursor);
           return mcp({sessions:[{id:'hidden',parentSessionId:'job',phase:'waiting'}]});
@@ -67,7 +67,8 @@ async function fixture(prefix = '', options = {}) {
       }
       return mcp({messages:[]});
     }
-    if (name === 'get_task_digest') return mcp({ok:true,session_id:args.session_id,phase:'finished',
+    if (name === 'get_task_digest') return mcp({ok:true,session_id:args.session_id,
+      phase: args.session_id === prefix+'hidden' ? 'waiting' : 'finished',
       ...(args.session_id === prefix+'job' ? state.digest : {})});
     if (name === 'complete_sessions') {
       writes.push(args);
@@ -78,7 +79,9 @@ async function fixture(prefix = '', options = {}) {
   } } } });
   const args = {sessionId:prefix+'root',nodeId:'job',target:prefix+'job'};
   const snap = (await engine.handleFlowSnapshot(args)).payload;
-  assert.equal(snap.workers[0].phase,options.receipts?.at(-1)==='blocked'?'waiting':'done');
+  const expectWaiting = options.receipts?.at(-1)==='blocked' || options.indexPage === true;
+  assert.equal(snap.workers[0].phase, expectWaiting ? 'waiting' : 'done');
+  state.ready = true;
   state.complete = async patch => (await engine.handleFlowCompleteSession({...args,...patch})).payload;
   return state;
 }
@@ -140,11 +143,11 @@ for (const source of ['desktop','review','fork']) {
   await f.complete();
   assert.equal(f.writes.length,0);
 }
-for (const options of [{sender:'other'},{receipts:['done','blocked']},{indexPage:true},{historyPage:true},{historyPage:'loop'}]) {
+for (const options of [{sender:'other'},{receipts:['done','blocked']},{indexPage:true},{indexPage:'race'},{historyPage:true},{historyPage:'loop'}]) {
   const f = await fixture('',options);
   await f.complete();
   assert.equal(f.writes.length,0,JSON.stringify(options));
-  if(options.indexPage || options.historyPage) assert.equal(f.pages.length,1);
+  if(options.indexPage || options.historyPage) assert.ok(f.pages.length>=1);
 }
 const resolved = await fixture('',{receipts:['blocked','done']});
 assert.equal((await resolved.complete()).mode,'archived');

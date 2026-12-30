@@ -51,6 +51,10 @@ const MAX_STANDALONE_HISTORY_MESSAGES = 2000;
 const MAX_STANDALONE_HISTORY_PAGES = Math.ceil(MAX_STANDALONE_HISTORY_MESSAGES / 120);
 const MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
 const INDEX_BACKOFF_STEPS_MS = [2000, 4000, 8000, 15000];
+const SESSION_INDEX_PAGE_LIMIT = 200;
+const MAX_SESSION_INDEX_PAGES = 50;
+const MAX_REMOTE_SWITCHER_PAGES = 10;
+const MAX_BACKFILL_CHILDREN = 24;
 const MAX_TURN_COUNT_PAGES = 12;
 const MAX_TREE_NODES = 2000;
 
@@ -941,8 +945,8 @@ export function createFlowEngine(deps = {}) {
   const sessionCaches = new Map();
   const workerToLeads = new BoundedMap(512);
   const childToParentMap = new BoundedMap(2048);
-  const openingBySession = new BoundedMap(512);
-  const probedNoParentSet = new BoundedMap(512);
+  const openingBySession = new BoundedMap(1024);
+  const probedNoParentSet = new BoundedMap(1024);
   const roundsBySession = new BoundedMap(512);
   const roundsAtLeastBySession = new BoundedMap(512);
   const reads = new BoundedMap(128);
@@ -965,6 +969,7 @@ export function createFlowEngine(deps = {}) {
     map: new Map(),
     fetchedAt: 0,
     hasEverSucceeded: false,
+    complete: false,
     degraded: false,
     failCount: 0,
     nextRetryAt: 0,
@@ -1536,6 +1541,7 @@ export function createFlowEngine(deps = {}) {
     if (!force && !sessionIndexCache.degraded && sessionIndexCache.fetchedAt > 0 && (now - sessionIndexCache.fetchedAt) < SESSION_INDEX_TTL_MS) {
       return {
         map: sessionIndexCache.map,
+        complete: Boolean(sessionIndexCache.complete),
         degraded: false,
         indexRetryPending: false,
         nextRetryAt: 0,
@@ -1545,6 +1551,7 @@ export function createFlowEngine(deps = {}) {
     if (!force && sessionIndexCache.degraded && sessionIndexCache.nextRetryAt > now) {
       return {
         map: sessionIndexCache.map,
+        complete: false,
         degraded: true,
         indexRetryPending: true,
         nextRetryAt: sessionIndexCache.nextRetryAt,
@@ -1553,38 +1560,73 @@ export function createFlowEngine(deps = {}) {
     }
     let lastErr = '';
     try {
-      const res = await hostCall('cindy_helper', 'list_sessions', {
+      const baseQuery = {
         ...(remote ? { device: remote } : {}),
         include_deleted: false,
-        time_field: 'activity', order: 'desc',
-        limit: 80,
-      });
+        time_field: 'activity',
+        order: 'desc',
+        limit: SESSION_INDEX_PAGE_LIMIT,
+      };
+      const res = await hostCall('cindy_helper', 'list_sessions', baseQuery);
       if (res.ok && res.data) {
         const rawGroups = Array.isArray(res.data.groups) ? res.data.groups : null;
         const allGroupsFailed = Boolean(rawGroups && rawGroups.length > 0 && rawGroups.every((g) => !g || g.ok === false));
         if (!allGroupsFailed && (!remote || rawGroups?.some(g => g?.ok !== false && !g.local && g.deviceId === remote))) {
-          if (verify) {
-            const ownPage = data => data?.groups?.find(g => remote
-              ? !g.local && g.deviceId === remote : g.local || g.deviceId === 'local') || (!remote ? data : null);
-            const rows = await verifiedRows(ownPage(res.data), 'sessions', async cursor => {
-              const page = await hostCall('cindy_helper', 'list_sessions', {
-                ...(remote ? { device: remote } : {}), include_deleted: false,
-                time_field: 'activity', order: 'desc', limit: 1000, cursor,
+          const ownPage = data => data?.groups?.find(g => remote
+            ? !g.local && g.deviceId === remote : g.local || g.deviceId === 'local') || (!remote ? data : null);
+          const groups = rawGroups
+            ? rawGroups.map((g) => (g && Array.isArray(g.sessions) ? { ...g, sessions: g.sessions.slice() } : g))
+            : (Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: 'local', sessions: res.data.sessions.slice(), hasMore: res.data.hasMore, has_more: res.data.has_more, nextCursor: res.data.nextCursor, next_cursor: res.data.next_cursor }] : []);
+          const targetGroup = groups.find(g => g && g.ok !== false && Array.isArray(g.sessions) && (remote
+            ? (!g.local && g.deviceId === remote)
+            : (g.local || g.deviceId === 'local'))) || null;
+
+          // Paginate through all available session pages (bounded by MAX_SESSION_INDEX_PAGES)
+          // so active Orca workers and child tickets older than the top page are never crowded out
+          // by historical archived sessions (list_sessions does not support status filtering).
+          let complete = true;
+          if (targetGroup) {
+            let page = ownPage(res.data);
+            const seenCursors = new Set();
+            let pages = 1;
+            while (page) {
+              const hasMore = Boolean(page.hasMore || page.has_more);
+              const cursor = typeof (page.nextCursor || page.next_cursor) === 'string'
+                ? String(page.nextCursor || page.next_cursor).trim()
+                : '';
+              if (!hasMore && !cursor) break;
+              if (!cursor || seenCursors.has(cursor) || pages >= MAX_SESSION_INDEX_PAGES) {
+                complete = false;
+                if (verify) throw new Error('Incomplete verification history');
+                break;
+              }
+              seenCursors.add(cursor);
+              pages += 1;
+              const nextRes = await hostCall('cindy_helper', 'list_sessions', {
+                ...baseQuery,
+                cursor,
               });
-              return page.ok ? ownPage(page.data) : null;
-            });
-            // Do not populate the canvas or probe unrelated older conversations.
-            for (const row of rows) {
+              const nextPage = nextRes?.ok ? ownPage(nextRes.data) : null;
+              if (!nextPage || nextPage.ok === false || !Array.isArray(nextPage.sessions)) {
+                complete = false;
+                if (verify) throw new Error('Incomplete verification history');
+                break;
+              }
+              targetGroup.sessions.push(...nextPage.sessions);
+              page = nextPage;
+            }
+          }
+
+          if (verify && targetGroup) {
+            for (const row of targetGroup.sessions) {
               const parent = row.parentSessionId || row.parent_session_id || row.leadSessionId;
               if (!parent || row.archived || ['archived','deleted'].includes(row.status)) continue;
               if (verify.tree.has(scopeSessionId(remote, parent)) &&
                   !verify.tree.has(scopeSessionId(remote, row.id))) verify.failed = true;
             }
           }
+
           const nextMap = new Map();
-          const groups = rawGroups
-            ? rawGroups
-            : (Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: 'local', sessions: res.data.sessions }] : []);
           for (const grp of groups) {
             if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
             if (remote && (grp.local || grp.deviceId !== remote)) continue;
@@ -1596,10 +1638,12 @@ export function createFlowEngine(deps = {}) {
               if (parsed.deviceId && parsed.deviceId !== grp.deviceId && parsed.deviceId !== devId) continue;
               const rawId = parsed.rawSessionId;
               if (!rawId) continue;
+              const scopedEntryId = scopeSessionId(devId, rawId);
+              if (nextMap.has(scopedEntryId)) continue;
               const status = String(s.status || '').toLowerCase();
               const liveCompName = resolveCompanionDisplayName(s);
               const entry = {
-                id: scopeSessionId(devId, rawId),
+                id: scopedEntryId,
                 queuedCount: Number(s.queuedCount || s.queued_count || 0),
                 rawId,
                 createdAt: s.createdAt || s.created_at || null,
@@ -1634,6 +1678,7 @@ export function createFlowEngine(deps = {}) {
               map: nextMap,
               fetchedAt: now,
               hasEverSucceeded: true,
+              complete,
               degraded: false,
               failCount: 0,
               nextRetryAt: 0,
@@ -1642,6 +1687,7 @@ export function createFlowEngine(deps = {}) {
           }
           return {
             map: nextMap,
+            complete,
             degraded: false,
             indexRetryPending: false,
             nextRetryAt: 0,
@@ -1656,12 +1702,13 @@ export function createFlowEngine(deps = {}) {
       if (verify) verify.failed = true;
       lastErr = err?.message || 'list_sessions failed';
     }
-    if (remote) return { map: new Map(), degraded: true, error: lastErr };
+    if (remote) return { map: new Map(), complete: false, degraded: true, error: lastErr };
     const failCount = sessionIndexCache.failCount + 1;
     const delayMs = INDEX_BACKOFF_STEPS_MS[Math.min(failCount - 1, INDEX_BACKOFF_STEPS_MS.length - 1)];
     const nextRetryAt = now + delayMs;
     sessionIndexCache = {
       ...sessionIndexCache,
+      complete: false,
       degraded: true,
       failCount,
       nextRetryAt,
@@ -1669,6 +1716,7 @@ export function createFlowEngine(deps = {}) {
     };
     return {
       map: sessionIndexCache.map,
+      complete: false,
       degraded: true,
       indexRetryPending: true,
       nextRetryAt,
@@ -2658,13 +2706,14 @@ export function createFlowEngine(deps = {}) {
         if (ch.model && !existingMeta.model) {
           knownMetaBySid.set(ch.rawId, { ...existingMeta, sessionId: ch.rawId, model: ch.model, title: ch.title || existingMeta.title || '' });
         }
+        const existingNode = nodesMap.get(resolveCanonical(ch.rawId, ch.rawId, '', '', ch.kind || 'worker'));
         const node = ensureWorker({
           sessionId: ch.id,
           workerId: ch.rawId,
           role: parsedT.role || ch.title || (ch.kind === 'worker' ? '协同成员' : '独立工单'),
           label: parsedT.label || '',
           title: ch.title || parsedT.role || '',
-          kind: ch.kind || 'worker',
+          kind: (ch.kind === 'worker' || !existingNode) ? (ch.kind || 'worker') : existingNode.kind,
           sessionUrl: ch.sessionUrl || '',
         });
         if (node.dispatchCount === 0) node.dispatchCount = 1;
@@ -3794,6 +3843,7 @@ export function createFlowEngine(deps = {}) {
     }
 
     // Pass 1a: extract children already present in recent 120 messages so we don't waste parent probes on them
+    let effectiveSessionIndexMap = sessionIndexMap;
     const prelimFromHistory = buildFlowSnapshotModel(
       scope.scopedId,
       orderedMessages,
@@ -3801,35 +3851,135 @@ export function createFlowEngine(deps = {}) {
       new Map(),
       workingDir,
       locale,
-      sessionIndexMap,
+      effectiveSessionIndexMap,
       viewerSessionId, [], upstream, leadRoundMeta
     );
+    const prelimWorkerKindByScopedId = new Map();
+    const prelimArchivedScopedIds = new Set();
+    const prelimWrappedNonWorkerIds = new Set();
+    for (const w of prelimFromHistory.workers) {
+      if (w.sessionId) {
+        prelimWorkerKindByScopedId.set(w.sessionId, w.kind);
+        if (w.archived) prelimArchivedScopedIds.add(w.sessionId);
+      }
+    }
+    for (const w of prelimFromHistory.wrappedWorkers) {
+      if (w.sessionId) {
+        prelimWorkerKindByScopedId.set(w.sessionId, w.kind);
+        if (w.archived) prelimArchivedScopedIds.add(w.sessionId);
+        else if (w.kind !== 'worker') prelimWrappedNonWorkerIds.add(w.sessionId);
+      }
+    }
     for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
       const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
-      const childMeta = sessionIndexMap.get(scopedChild);
+      const childMeta = effectiveSessionIndexMap.get(scopedChild);
       if (isCompanionRoot(childMeta)) continue;
       childToParentMap.set(scopedChild, scope.scopedId);
       if (!scope.isRemote) linkWorkerToLead(rawChildId, scope.scopedId);
     }
 
+    // Targeted backfill: if a known child (discovered in lead history or prior lineage) is absent
+    // from the session index (e.g. pagination cap hit, partial remote page, or degraded index),
+    // query get_task_digest on demand so active unarchived members are never dropped.
+    const backfilledDigests = new Map();
+    const missingKnownChildIds = new Set();
+    const considerMissingChild = (scopedChildId) => {
+      if (!scopedChildId || scopedChildId === scope.scopedId || scopedChildId === upstream?.parentScopedId) return;
+      if (effectiveSessionIndexMap.has(scopedChildId) || prelimArchivedScopedIds.has(scopedChildId)) return;
+      // Preserve zero-RPC invariant for already wrapped-up non-worker tickets when index is complete.
+      if (indexResult.complete && prelimWrappedNonWorkerIds.has(scopedChildId)) return;
+      const parsed = parseScopedSessionId(scopedChildId);
+      if (parsed.deviceId !== scope.deviceId) return;
+      missingKnownChildIds.add(scopedChildId);
+    };
+    for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
+      considerMissingChild(scopeSessionId(scope.deviceId, rawChildId));
+    }
+    for (const [childScopedId, parentScopedId] of childToParentMap.entries()) {
+      const pParsed = parseScopedSessionId(parentScopedId);
+      if (pParsed.scopedId === scope.scopedId || (!scope.isRemote && pParsed.rawSessionId === scope.rawSessionId)) {
+        considerMissingChild(childScopedId);
+      }
+    }
+    if (!scope.isRemote) {
+      for (const [rawWorkerId, leads] of workerToLeads.entries()) {
+        if (leads && leads.has(scope.scopedId)) {
+          considerMissingChild(scopeSessionId(null, rawWorkerId));
+        }
+      }
+    }
+    if (missingKnownChildIds.size > 0) {
+      const backfillTargets = [...missingKnownChildIds].slice(0, MAX_BACKFILL_CHILDREN);
+      const backfillResults = await mapLimited(
+        backfillTargets,
+        async (sid) => [sid, await fetchDigest(sid, forceRefresh)],
+        MAX_ACTIVE_ENRICH_CONCURRENCY
+      );
+      if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
+      let clonedMap = null;
+      for (const [sid, dg] of backfillResults) {
+        if (!dg || dg.ok === false) continue;
+        const parsed = parseScopedSessionId(sid);
+        if (dg.session_id && ![sid, parsed.rawSessionId].includes(dg.session_id)) continue;
+        backfilledDigests.set(sid, dg);
+        const status = String(dg.status || (dg.archived ? 'archived' : 'active')).toLowerCase();
+        const archived = status === 'archived' || status === 'deleted' || dg.archived === true;
+        const liveCompName = resolveCompanionDisplayName(dg);
+        const titleStr = String(dg.title || '');
+        const inferredWorker = isOrcaMember(dg)
+          || prelimWorkerKindByScopedId.get(sid) === 'worker'
+          || /^\s*Worker\s*·/i.test(titleStr);
+        if (!clonedMap) clonedMap = new Map(effectiveSessionIndexMap);
+        clonedMap.set(sid, {
+          id: sid,
+          queuedCount: Number(dg.queued_count ?? dg.queuedCount ?? 0),
+          rawId: parsed.rawSessionId,
+          createdAt: dg.createdAt || dg.created_at || null,
+          rawTitle: titleStr,
+          title: liveCompName || titleStr,
+          status: archived ? (status === 'deleted' ? 'deleted' : 'archived') : 'active',
+          archived,
+          phase: dg.phase || '',
+          reviewStatus: dg.reviewStatus || dg.review_status || '',
+          activity: dg.activity || null,
+          source: dg.source || '',
+          companion: dg.companion || null,
+          companionId: dg.companionId || dg.botId || '',
+          companionName: liveCompName || dg.companionName || dg.botName || dg.companion?.name || '',
+          creatorBotId: dg.creator_bot_id || dg.creatorBotId || '',
+          orcaRole: dg.orcaRole || (inferredWorker ? 'worker' : ''),
+          taskKind: dg.task_kind || dg.taskKind || '',
+          parentSessionId: dg.parentSessionId || dg.parent_session_id || dg.leadSessionId || '',
+          sessionUrl: buildSessionUrl(sid, parsed.deviceId, dg.sessionUrl),
+          model: dg.current_route?.model || dg.currentRoute?.model || dg.model || '',
+          workingDir: dg.workingDir || dg.workdir || '',
+          userSendAt: dg.userSendAt || dg.user_send_at || '',
+          isLocal: !parsed.isRemote,
+          deviceId: parsed.deviceId || null,
+          lastActivityAt: dg.lastActivityAt || dg.updatedAt || dg.createdAt || '',
+        });
+      }
+      if (clonedMap) effectiveSessionIndexMap = clonedMap;
+    }
+
     // Pass 1b: inject active resident Orca workers & unarchived secondary tickets (across ANY workingDir!)
-    const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, sessionIndexMap);
+    const injectedChildren = await resolveActiveChildrenForLead(scope.scopedId, effectiveSessionIndexMap);
     // A verified viewer can be absent from the recent index or archived.
     if (noParentHop && viewerSessionId && args._viewerChild?.id === viewerSessionId &&
         !injectedChildren.some(ch => ch.id === viewerSessionId) &&
         !prelimFromHistory._allDownstreamIds.has(args._viewerChild.rawId)) {
       injectedChildren.push(args._viewerChild);
     }
-    const hasNewInjected = injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
+    const hasNewInjected = backfilledDigests.size > 0 || injectedChildren.some((ch) => !prelimFromHistory._allDownstreamIds?.has(ch.rawId));
     const prelim = hasNewInjected
       ? buildFlowSnapshotModel(
         scope.scopedId,
         orderedMessages,
-        new Map(),
+        backfilledDigests,
         new Map(),
         workingDir,
         locale,
-        sessionIndexMap,
+        effectiveSessionIndexMap,
         viewerSessionId,
         injectedChildren, upstream, leadRoundMeta
       )
@@ -3885,7 +4035,8 @@ export function createFlowEngine(deps = {}) {
       if (w.sessionId) {
         if (!scope.isRemote) linkWorkerToLead(parseScopedSessionId(w.sessionId).rawSessionId, scope.scopedId);
         canvasWorkersToEnrich.push(w);
-        const idxEntry = sessionIndexMap.get(w.sessionId) || null;
+        if (backfilledDigests.has(w.sessionId)) continue;
+        const idxEntry = effectiveSessionIndexMap.get(w.sessionId) || null;
         const needsDigest = !w.archived && (
           w.phase === 'running'
           || w.phase === 'waiting'
@@ -3905,7 +4056,7 @@ export function createFlowEngine(deps = {}) {
     );
     const displayDigest = args._parentTitle && !selfDigest?.title && !selfIndexMeta?.title
       ? { ...selfDigest, title: args._parentTitle } : selfDigest;
-    const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
+    const digestsBySession = new Map([[scope.scopedId, displayDigest], ...backfilledDigests, ...digestEntries]);
 
     // Call fetchWorkerActivity (get_chat_history) on active/waiting or summary-less main-canvas nodes via bounded queue!
     const actTargets = canvasWorkersToEnrich.filter((w) => {
@@ -3956,14 +4107,14 @@ export function createFlowEngine(deps = {}) {
 
     const level1Snapshot = buildFlowSnapshotModel(
       scope.scopedId, orderedMessages, digestsBySession, workerActBySession,
-      workingDir, locale, sessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta
+      workingDir, locale, effectiveSessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta
     );
     // Hard Rule 2: Also check unarchived wrapped candidates (e.g. a coordinator whose own turn finished >15m ago
     // while its L2/L3/L4 children are still running!) so an entire active subtree is never prematurely hidden!
     const wrappedActiveParentCandidates = level1Snapshot.wrappedWorkers.filter((w) => (
       !w.archived
       && Boolean(w.sessionId)
-      && hasIndexChildrenCandidate(w.sessionId, sessionIndexMap, visitedTreeKeys)
+      && hasIndexChildrenCandidate(w.sessionId, effectiveSessionIndexMap, visitedTreeKeys)
     ));
     for (const w of level1Snapshot.workers) markVisitedNode(w);
     for (const w of wrappedActiveParentCandidates) markVisitedNode(w);
@@ -4011,7 +4162,7 @@ export function createFlowEngine(deps = {}) {
 
       const indexChildLists = await mapLimited(
         frontier,
-        async ({ node }) => resolveActiveChildrenForLead(node.sessionId, sessionIndexMap, visitedTreeKeys),
+        async ({ node }) => resolveActiveChildrenForLead(node.sessionId, effectiveSessionIndexMap, visitedTreeKeys),
         MAX_ACTIVE_ENRICH_CONCURRENCY
       );
 
@@ -4028,10 +4179,10 @@ export function createFlowEngine(deps = {}) {
           : null;
         const prelimSub = buildFlowSnapshotModel(
           pNode.sessionId, pMessages, new Map(), new Map(),
-          workingDir, locale, sessionIndexMap, viewerSessionId, pIndexChildren, pUpstream, null
+          workingDir, locale, effectiveSessionIndexMap, viewerSessionId, pIndexChildren, pUpstream, null
         );
         const subWrappedCandidates = prelimSub.wrappedWorkers.filter((ch) => (
-          !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, sessionIndexMap, visitedTreeKeys)
+          !ch.archived && Boolean(ch.sessionId) && hasIndexChildrenCandidate(ch.sessionId, effectiveSessionIndexMap, visitedTreeKeys)
         ));
         const freshChildren = [...prelimSub.workers, ...subWrappedCandidates].filter((ch) => !isNodeVisited(ch));
         if (freshChildren.length === 0) continue;
@@ -4069,7 +4220,7 @@ export function createFlowEngine(deps = {}) {
       const waveDigestTargets = [];
       for (const ch of waveCandidates) {
         if (ch.archived || !ch.sessionId || digestsBySession.has(ch.sessionId)) continue;
-        const idxEntry = sessionIndexMap.get(ch.sessionId) || null;
+        const idxEntry = effectiveSessionIndexMap.get(ch.sessionId) || null;
         const needsDigest = ch.phase === 'running'
           || ch.phase === 'waiting'
           || ch.phase === 'queued'
@@ -4097,7 +4248,7 @@ export function createFlowEngine(deps = {}) {
           || ph === 'waiting'
           || ph === 'queued'
           || !ch.hasReportSummary
-          || hasIndexChildrenCandidate(ch.sessionId, sessionIndexMap, visitedTreeKeys);
+          || hasIndexChildrenCandidate(ch.sessionId, effectiveSessionIndexMap, visitedTreeKeys);
       });
       const waveActEntries = await mapLimited(
         waveActTargets,
@@ -4119,7 +4270,7 @@ export function createFlowEngine(deps = {}) {
       for (const spec of waveParentSpecs) {
         const subRes = buildFlowSnapshotModel(
           spec.parentSessionId, spec.parentMessages, digestsBySession, workerActBySession,
-          workingDir, locale, sessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null
+          workingDir, locale, effectiveSessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null
         );
         const allWaveNodes = [...subRes.workers, ...subRes.wrappedWorkers];
         for (const ch of allWaveNodes) {
@@ -4151,7 +4302,7 @@ export function createFlowEngine(deps = {}) {
     const recompute = () => {
       const result = buildFlowSnapshotModel(
         scope.scopedId, orderedMessages, digestsBySession, workerActBySession,
-        workingDir, locale, sessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta,
+        workingDir, locale, effectiveSessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta,
         protectedAncestorIds
       );
 
@@ -4172,7 +4323,7 @@ export function createFlowEngine(deps = {}) {
         }
         const subRes = buildFlowSnapshotModel(
           spec.parentSessionId, spec.parentMessages, digestsBySession, workerActBySession,
-          workingDir, locale, sessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null,
+          workingDir, locale, effectiveSessionIndexMap, viewerSessionId, spec.injectedChildren, spec.parentUpstream, null,
           protectedAncestorIds
         );
         const kids = [];
@@ -4324,7 +4475,7 @@ export function createFlowEngine(deps = {}) {
 
     let upstreamSession = null;
     if (upstream) {
-      const pIdx = sessionIndexMap.get(upstream.parentScopedId) || null;
+      const pIdx = effectiveSessionIndexMap.get(upstream.parentScopedId) || null;
       const pDg = (upstream.title || pIdx?.title) ? null : await fetchDigest(upstream.parentScopedId, false);
       const pCompName = resolveCompanionDisplayName(pIdx, pDg);
       upstreamSession = {
@@ -4353,7 +4504,7 @@ export function createFlowEngine(deps = {}) {
       ...finalModel,
     };
     if (cache.requestId === requestId) Object.assign(cache, {
-      completionIndex: sessionIndexMap, lastSnapshot: payload, renderedRevision, variant, recompute, parentView: null, indexDegraded: isIndexDegraded,
+      completionIndex: effectiveSessionIndexMap, lastSnapshot: payload, renderedRevision, variant, recompute, parentView: null, indexDegraded: isIndexDegraded,
     });
     return { ok: true, payload };
   }
@@ -4895,7 +5046,7 @@ export function createFlowEngine(deps = {}) {
         time_field: 'activity',
         order: 'desc',
         include_deleted: false,
-        limit: Math.max(limit, 40),
+        limit: Math.max(limit, SESSION_INDEX_PAGE_LIMIT),
       }).catch(() => ({ ok: false, data: null })),
       ensureCompanionsWatch().catch(() => {}),
       overviewHandler({action:'read',force:true}).catch(()=>null),
@@ -4920,8 +5071,43 @@ export function createFlowEngine(deps = {}) {
 
     if (sRes.ok && sRes.data) {
       const groups = Array.isArray(sRes.data.groups)
-        ? sRes.data.groups
-        : (Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: 'local', deviceName: '本机', local: true, sessions: sRes.data.sessions }] : []);
+        ? sRes.data.groups.map((g) => (g && Array.isArray(g.sessions) ? { ...g, sessions: g.sessions.slice() } : g))
+        : (Array.isArray(sRes.data.sessions) ? [{ ok: true, deviceId: 'local', deviceName: '本机', local: true, sessions: sRes.data.sessions.slice(), hasMore: sRes.data.hasMore, has_more: sRes.data.has_more, nextCursor: sRes.data.nextCursor, next_cursor: sRes.data.next_cursor }] : []);
+      await mapLimited(groups.filter((g) => g && g.ok !== false && Array.isArray(g.sessions)), async (grp) => {
+        const isLocal = Boolean(grp.local);
+        // When localView is already built by overviewHandler (which exhausts all local pages),
+        // only paginate local groups when localView is missing or for remote devices.
+        if (isLocal && localView) return;
+        const maxPages = isLocal ? MAX_SESSION_INDEX_PAGES : MAX_REMOTE_SWITCHER_PAGES;
+        const seenCursors = new Set();
+        let page = grp;
+        let pages = 1;
+        while (page) {
+          const hasMore = Boolean(page.hasMore || page.has_more);
+          const cursor = typeof (page.nextCursor || page.next_cursor) === 'string'
+            ? String(page.nextCursor || page.next_cursor).trim()
+            : '';
+          if ((!hasMore && !cursor) || !cursor || seenCursors.has(cursor) || pages >= maxPages) break;
+          seenCursors.add(cursor);
+          pages += 1;
+          const nextRes = await hostCall('cindy_helper', 'list_sessions', {
+            device: isLocal ? 'local' : (grp.deviceId || 'local'),
+            time_field: 'activity',
+            order: 'desc',
+            include_deleted: false,
+            limit: Math.max(limit, SESSION_INDEX_PAGE_LIMIT),
+            cursor,
+          }).catch(() => ({ ok: false, data: null }));
+          const nextPage = nextRes?.ok && nextRes.data
+            ? (Array.isArray(nextRes.data.groups)
+              ? nextRes.data.groups.find((g) => g && g.ok !== false && (isLocal ? (g.local || g.deviceId === 'local') : (!g.local && g.deviceId === grp.deviceId)))
+              : (isLocal ? nextRes.data : null))
+            : null;
+          if (!nextPage || !Array.isArray(nextPage.sessions)) break;
+          grp.sessions.push(...nextPage.sessions);
+          page = nextPage;
+        }
+      }, MAX_ACTIVE_ENRICH_CONCURRENCY);
       for (const grp of groups) {
         if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
         const isLocal = Boolean(grp.local);

@@ -789,8 +789,8 @@ cindy.onHostMessage(async (msg) => {
         }
         let cursor;
         let found = null;
-        for (let pageIdx = 0; pageIdx < 3 && !found; pageIdx++) {
-          const listArgs = { limit: 100 };
+        for (let pageIdx = 0; pageIdx < 20 && !found; pageIdx++) {
+          const listArgs = { device: 'local', include_deleted: false, time_field: 'activity', order: 'desc', limit: 200 };
           if (cursor) listArgs.cursor = cursor;
           const raw = await cindy.host.call('cindy_helper', 'list_sessions', listArgs);
           const data = parseMcpJson(raw);
