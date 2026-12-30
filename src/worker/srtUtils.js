@@ -284,6 +284,30 @@ export function patchSrtCues(raw, patches = []) {
         from = idx + 1;
       }
 
+      const rawOcc = patch?.occurrence !== undefined && patch?.occurrence !== null
+        ? patch.occurrence
+        : (patch?.occurrenceIndex !== undefined && patch?.occurrenceIndex !== null ? patch.occurrenceIndex : null);
+      const hasOcc = rawOcc !== null;
+      const occ = hasOcc ? Number(rawOcc) : null;
+
+      if (hasOcc) {
+        if (Number.isInteger(occ) && occ >= 0 && occ < cueHits.length) {
+          applyAt(cue, cueHits[occ], cueHits[occ] + oldText.length, newText);
+          appliedCount++;
+          appliedIds.push(patchId);
+          results.push({ id: patchId, status: 'applied' });
+        } else {
+          unmatchedIds.push(patchId);
+          results.push({
+            id: patchId,
+            status: 'unmatched',
+            reason: 'occurrence-out-of-range',
+            message: `字幕条 #${cueIdx + 1} 内指定次序超出匹配数量（共 ${cueHits.length} 处），已保留待改项`,
+          });
+        }
+        continue;
+      }
+
       if (cueHits.length === 1) {
         applyAt(cue, cueHits[0], cueHits[0] + oldText.length, newText);
         appliedCount++;
@@ -293,21 +317,13 @@ export function patchSrtCues(raw, patches = []) {
       }
 
       if (cueHits.length > 1) {
-        const occ = Number.isInteger(patch?.occurrence) ? patch.occurrence : null;
-        if (occ !== null && occ >= 0 && occ < cueHits.length) {
-          applyAt(cue, cueHits[occ], cueHits[occ] + oldText.length, newText);
-          appliedCount++;
-          appliedIds.push(patchId);
-          results.push({ id: patchId, status: 'applied' });
-        } else {
-          unmatchedIds.push(patchId);
-          results.push({ id: patchId, status: 'unmatched', reason: 'ambiguous-in-cue', message: `字幕条 #${cueIdx + 1} 内有 ${cueHits.length} 处相同文案且无精确次序，已保留待改项` });
-        }
+        unmatchedIds.push(patchId);
+        results.push({ id: patchId, status: 'unmatched', reason: 'ambiguous-in-cue', message: `字幕条 #${cueIdx + 1} 内有 ${cueHits.length} 处相同文案且无精确次序，已保留待改项` });
         continue;
       }
 
       // Full-cue trim fallback only when no occurrence constraint was requested
-      if (!Number.isInteger(patch?.occurrence) && cue.text.trim() === oldText.trim()) {
+      if (cue.text.trim() === oldText.trim()) {
         cue.text = newText;
         cue.charCount = countSubtitleChars(cue.text);
         cue.isOverLimit = cue.charCount > 20;
@@ -339,11 +355,28 @@ export function patchSrtCues(raw, patches = []) {
       continue;
     }
 
+    const rawGlobalOcc = patch?.occurrence !== undefined && patch?.occurrence !== null
+      ? patch.occurrence
+      : (patch?.occurrenceIndex !== undefined && patch?.occurrenceIndex !== null ? patch.occurrenceIndex : null);
+    const hasGlobalOcc = rawGlobalOcc !== null;
+    const globalOcc = hasGlobalOcc ? Number(rawGlobalOcc) : null;
+
     let chosen = null;
-    if (matches.length === 1) {
+    if (hasGlobalOcc) {
+      if (Number.isInteger(globalOcc) && globalOcc >= 0 && globalOcc < matches.length) {
+        chosen = matches[globalOcc];
+      } else {
+        unmatchedIds.push(patchId);
+        results.push({
+          id: patchId,
+          status: 'unmatched',
+          reason: 'occurrence-out-of-range',
+          message: `指定字幕匹配次序超出范围（共 ${matches.length} 处），已保留待改项`,
+        });
+        continue;
+      }
+    } else if (matches.length === 1) {
       chosen = matches[0];
-    } else if (Number.isInteger(patch?.occurrence) && patch.occurrence >= 0 && patch.occurrence < matches.length) {
-      chosen = matches[patch.occurrence];
     } else if (patch?.context) {
       const ctxNorm = String(patch.context).trim();
       const ctxHits = matches.filter((m) => m.cue.text.includes(ctxNorm) || ctxNorm.includes(m.cue.text.trim()));

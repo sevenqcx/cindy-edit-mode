@@ -1,5 +1,6 @@
 import { App } from '@modelcontextprotocol/ext-apps';
 import { organizeDocuments } from './docArchive.js';
+import { patchSrtCues } from '../worker/srtUtils.js';
 
 let mdEngineMod = null;
 let mdEnginePromise = null;
@@ -2678,9 +2679,12 @@ function createTruncatedReadOnlyBanner() {
   banner.id = 'truncated-readonly-banner';
   const head = document.createElement('div');
   head.className = 'doc-safety-banner-head';
-  head.textContent = '🔒 超长文件截断只读保护（>520 KB）';
+  const isTrunc = isActiveDocTruncated();
+  head.textContent = isTrunc ? '🔒 超长文件截断只读保护（>520 KB）' : '🔒 只读保护模式';
   const desc = document.createElement('div');
-  desc.textContent = `当前文件大小 ${formatByteSize(state.activeDoc?.size || 0)}，仅预览前 520 KB 内容。为防止截断丢失文件尾部，已自动阻断编辑、保存、撤销与 AI 写入；如需编辑完整文档，请点击右上角「本地打开」。`;
+  desc.textContent = isTrunc
+    ? `当前文件大小 ${formatByteSize(state.activeDoc?.size || 0)}，仅预览前 520 KB 内容。为防止截断丢失文件尾部，已自动阻断编辑、保存、撤销与 AI 写入；如需编辑完整文档，请点击右上角「本地打开」。`
+    : (state.activeDoc?.readOnlyMessage || '当前文件为受保护只读格式或非 UTF-8 编码，已阻断写入修改以防损坏原件；请点击右上角「本地打开」。');
   banner.append(head, desc);
   return banner;
 }
@@ -2809,7 +2813,7 @@ function injectSafetyBannersIntoStage() {
   if (!docStage || !state.activeDoc) return;
   const targetParent = docStage.querySelector('.paper') || docStage;
   const firstChild = targetParent.firstChild;
-  if (isActiveDocTruncated()) {
+  if (isActiveDocTruncated() || (state.activeDoc.readOnly && state.activeDoc.kind !== 'pdf')) {
     targetParent.insertBefore(createTruncatedReadOnlyBanner(), firstChild);
   }
   const conflictEl = createVersionConflictBanner();
@@ -3208,9 +3212,11 @@ function replaceSurgicalInMarkdown(md, original, replacement, context = '', targ
     return { next: md, matched: false, reason: 'offset-mismatch' };
   }
 
-  const occ = Number.isInteger(target?.occurrence)
+  const rawOcc = target?.occurrence !== undefined && target?.occurrence !== null
     ? target.occurrence
-    : (Number.isInteger(target?.occurrenceIndex) ? target.occurrenceIndex : null);
+    : (target?.occurrenceIndex !== undefined && target?.occurrenceIndex !== null ? target.occurrenceIndex : null);
+  const hasOcc = rawOcc !== null;
+  const occ = hasOcc ? Number(rawOcc) : null;
   const charOff = Number.isInteger(target?.charOffset) && target.charOffset >= 0 ? target.charOffset : null;
 
   // 2. Context-scoped match with exact intra-block offset / occurrence
@@ -3227,10 +3233,14 @@ function replaceSurgicalInMarkdown(md, original, replacement, context = '', targ
       let innerIdx = -1;
       if (charOff !== null && context.slice(charOff, charOff + original.length) === original) {
         innerIdx = charOff;
+      } else if (hasOcc) {
+        if (Number.isInteger(occ) && occ >= 0 && occ < innerHits.length) {
+          innerIdx = innerHits[occ];
+        } else {
+          return { next: md, matched: false, reason: 'occurrence-out-of-range' };
+        }
       } else if (innerHits.length === 1) {
         innerIdx = innerHits[0];
-      } else if (occ !== null && occ >= 0 && occ < innerHits.length) {
-        innerIdx = innerHits[occ];
       }
       if (innerIdx >= 0) {
         const absIdx = ctxIdx + innerIdx;
@@ -3243,21 +3253,27 @@ function replaceSurgicalInMarkdown(md, original, replacement, context = '', targ
     }
   }
 
-  // 3. Unique or occurrence-targeted match (never silently replace first occurrence when ambiguous)
+  // 3. Unique or occurrence-targeted match (strictly validate explicit occurrence even when allHits.length === 1)
   const allHits = findAllSubstrPositions(md, original);
-  if (allHits.length === 1) {
-    const directIdx = allHits[0];
-    return {
-      next: md.slice(0, directIdx) + replacement + md.slice(directIdx + original.length),
-      matched: true,
-    };
-  }
-  if (allHits.length > 1) {
-    const docOcc = Number.isInteger(target?.docOccurrence) ? target.docOccurrence : occ;
-    if (docOcc !== null && docOcc >= 0 && docOcc < allHits.length) {
-      const idx = allHits[docOcc];
+  const rawDocOcc = target?.docOccurrence !== undefined && target?.docOccurrence !== null ? target.docOccurrence : rawOcc;
+  const hasDocOcc = rawDocOcc !== null;
+  const docOcc = hasDocOcc ? Number(rawDocOcc) : null;
+
+  if (allHits.length > 0) {
+    if (hasDocOcc) {
+      if (Number.isInteger(docOcc) && docOcc >= 0 && docOcc < allHits.length) {
+        const idx = allHits[docOcc];
+        return {
+          next: md.slice(0, idx) + replacement + md.slice(idx + original.length),
+          matched: true,
+        };
+      }
+      return { next: md, matched: false, reason: 'occurrence-out-of-range' };
+    }
+    if (allHits.length === 1) {
+      const directIdx = allHits[0];
       return {
-        next: md.slice(0, idx) + replacement + md.slice(idx + original.length),
+        next: md.slice(0, directIdx) + replacement + md.slice(directIdx + original.length),
         matched: true,
       };
     }
@@ -3276,10 +3292,16 @@ function replaceSurgicalInMarkdown(md, original, replacement, context = '', targ
         reHits.push({ index: m.index, length: m[0].length });
         if (reHits.length > 40) break;
       }
-      const docOcc = Number.isInteger(target?.docOccurrence) ? target.docOccurrence : occ;
-      const chosen = reHits.length === 1
-        ? reHits[0]
-        : (reHits.length > 1 && docOcc !== null && docOcc >= 0 && docOcc < reHits.length ? reHits[docOcc] : null);
+      let chosen = null;
+      if (hasDocOcc) {
+        if (Number.isInteger(docOcc) && docOcc >= 0 && docOcc < reHits.length) {
+          chosen = reHits[docOcc];
+        } else if (reHits.length > 0) {
+          return { next: md, matched: false, reason: 'occurrence-out-of-range' };
+        }
+      } else if (reHits.length === 1) {
+        chosen = reHits[0];
+      }
       if (chosen) {
         return {
           next: md.slice(0, chosen.index) + replacement + md.slice(chosen.index + chosen.length),
@@ -3290,6 +3312,135 @@ function replaceSurgicalInMarkdown(md, original, replacement, context = '', targ
   }
 
   return { next: md, matched: false, reason: 'not-found' };
+}
+
+function buildDocxSuggestedPreview(docObj, pEdits = [], tEdits = [], aiPatches = []) {
+  const blocks = Array.isArray(docObj?.blocks) ? docObj.blocks : [];
+  if (blocks.length === 0) {
+    if (aiPatches.length > 0) {
+      return aiPatches.map((p, i) => `${i + 1}. 原文：${p.oldText}\n   建议：${p.newText}`).join('\n\n');
+    }
+    return '';
+  }
+  const pMap = new Map(pEdits.map((e) => [e.pIndex, e.text]));
+  const tMap = new Map(tEdits.map((e) => [`${e.tIndex}:${e.rowIndex}:${e.colIndex}`, e.text]));
+
+  const cloned = blocks.map((b) => {
+    if (b.kind === 'paragraph') {
+      return { ...b, text: pMap.has(b.pIndex) ? pMap.get(b.pIndex) : (b.text || '') };
+    }
+    if (b.kind === 'table') {
+      return {
+        ...b,
+        rows: (b.rows || []).map((row, ri) =>
+          row.map((cell, ci) => {
+            const k = `${b.tIndex}:${ri}:${ci}`;
+            return { ...cell, text: tMap.has(k) ? tMap.get(k) : (cell.text || '') };
+          })
+        ),
+      };
+    }
+    return b;
+  });
+
+  for (const p of aiPatches) {
+    const oldText = String(p?.oldText ?? '');
+    const newText = String(p?.newText ?? '');
+    if (!oldText) continue;
+    if (Number.isInteger(p.pIndex)) {
+      const blk = cloned.find((b) => b.kind === 'paragraph' && b.pIndex === p.pIndex);
+      if (blk && typeof blk.text === 'string') {
+        const idx = Number.isInteger(p.startOffset) && blk.text.slice(p.startOffset, p.endOffset) === oldText
+          ? p.startOffset
+          : blk.text.indexOf(oldText);
+        if (idx >= 0) blk.text = blk.text.slice(0, idx) + newText + blk.text.slice(idx + oldText.length);
+      }
+    } else if (Number.isInteger(p.tIndex) && Number.isInteger(p.rowIndex) && Number.isInteger(p.colIndex)) {
+      const tbl = cloned.find((b) => b.kind === 'table' && b.tIndex === p.tIndex);
+      const cell = tbl?.rows?.[p.rowIndex]?.[p.colIndex];
+      if (cell && typeof cell.text === 'string') {
+        const idx = Number.isInteger(p.startOffset) && cell.text.slice(p.startOffset, p.endOffset) === oldText
+          ? p.startOffset
+          : cell.text.indexOf(oldText);
+        if (idx >= 0) cell.text = cell.text.slice(0, idx) + newText + cell.text.slice(idx + oldText.length);
+      }
+    }
+  }
+
+  const lines = [];
+  for (const b of cloned) {
+    if (b.kind === 'paragraph') {
+      const txt = (b.text || '').trim();
+      if (!txt) continue;
+      lines.push(b.heading >= 1 && b.heading <= 6 ? `${'#'.repeat(b.heading)} ${txt}` : txt);
+      lines.push('');
+    } else if (b.kind === 'table' && b.rows?.length) {
+      for (const row of b.rows) {
+        lines.push(`| ${row.map((c) => String(c.text || '').replace(/\n/g, ' ').trim()).join(' | ')} |`);
+      }
+      lines.push('');
+    }
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+function buildPatchFallbackDiffPreview(patches = []) {
+  return patches
+    .map((p, idx) => `#${idx + 1} 原文：${p.oldText}\n   AI 建议：${p.newText}`)
+    .join('\n\n');
+}
+
+function buildHtmlSuggestedPreview(draftHtml, patches = []) {
+  let out = String(draftHtml ?? '');
+  let applied = 0;
+  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  for (const p of patches) {
+    const oldText = String(p?.oldText ?? '');
+    const newText = esc(String(p?.newText ?? ''));
+    if (!oldText) continue;
+    const rawOld = esc(oldText);
+    const hits = findAllSubstrPositions(out, rawOld);
+    if (hits.length === 1) {
+      out = out.slice(0, hits[0]) + newText + out.slice(hits[0] + rawOld.length);
+      applied++;
+    } else if (hits.length > 1) {
+      const wantBefore = String(p?.contextBefore || '').trim().slice(-24);
+      const wantAfter = String(p?.contextAfter || '').trim().slice(0, 24);
+      let pick = -1;
+      for (const pos of hits) {
+        const b = out.slice(Math.max(0, pos - 80), pos);
+        const a = out.slice(pos + rawOld.length, pos + rawOld.length + 80);
+        if ((wantBefore && b.includes(wantBefore)) || (wantAfter && a.includes(wantAfter))) {
+          pick = pos;
+          break;
+        }
+      }
+      if (pick < 0 && Number.isInteger(p?.occurrenceIndex) && p.occurrenceIndex >= 0 && p.occurrenceIndex < hits.length) {
+        pick = hits[p.occurrenceIndex];
+      }
+      if (pick >= 0) {
+        out = out.slice(0, pick) + newText + out.slice(pick + rawOld.length);
+        applied++;
+      }
+    }
+  }
+  return applied > 0 ? out : buildPatchFallbackDiffPreview(patches);
+}
+
+function markStaleStashEntriesForActiveDoc(file) {
+  if (!file || !Array.isArray(state.stash) || state.stash.length === 0) return;
+  const curHash = file.hash || null;
+  const curVersion = file.version || null;
+  for (const item of state.stash) {
+    if (!item) continue;
+    const hashMismatch = Boolean(item.docHash && curHash && item.docHash !== curHash);
+    const versionMismatch = Boolean(!item.docHash && item.docVersion && curVersion && item.docVersion !== curVersion);
+    const pathMismatch = Boolean(item.docPath && file.path && item.docPath !== file.path);
+    if (hashMismatch || versionMismatch || pathMismatch) {
+      item.stale = true;
+      item.lastError = '原文档已被外部更新，该旧版划词已失效，请核对后重新划词或移除';
+    }
+  }
 }
 
 // Inline AI surgical edit (BOTH modes run 100% silently in-place, NEVER posting to the main chat!)
@@ -3311,6 +3462,56 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
   const baseVersion = state.activeDoc.version || null;
   const baseHash = state.activeDoc.hash || null;
   const baseReadToken = state.activeDoc.readToken ?? null;
+
+  const normalizedEntries = entries.map((e, i) => ({
+    ...e,
+    id: e.id || `item-${i}`,
+  }));
+  const reasonMap = new Map();
+
+  // P1-9 guard: Word -> Markdown converted preview is an unsaved in-memory draft (not backed by a .md file on disk).
+  // Never deduct stashed items without confirmed disk persistence!
+  if (targetKind === 'docx' && targetViewMode !== 'word') {
+    const msg = '当前为 Word 转换的 Markdown 未落盘草稿，请先点右上角「保存为 .md」落盘后再执行智能修改，或切回「Word 排版」原地改写';
+    for (const e of normalizedEntries) {
+      reasonMap.set(e.id, '尚未保存为 .md 文件，未执行落盘写入，暂存已保留');
+    }
+    toast(msg, 4600);
+    return {
+      ok: false,
+      appliedIds: [],
+      unmatchedIds: normalizedEntries.map((e) => e.id),
+      failedIds: [],
+      reasonMap,
+    };
+  }
+
+  // P1-2 guard: Verify every stashed/selected entry matches the active file's current hash/version.
+  // Refuse to apply stale selections captured on an older version onto a newer external file!
+  const validEntries = [];
+  const staleVersionIds = [];
+  for (const e of normalizedEntries) {
+    const hashDrift = Boolean(e.docHash && baseHash && e.docHash !== baseHash);
+    const verDrift = Boolean(!e.docHash && e.docVersion && baseVersion && e.docVersion !== baseVersion);
+    const pathDrift = Boolean(e.docPath && e.docPath !== targetPath);
+    if (e.stale || hashDrift || verDrift || pathDrift) {
+      staleVersionIds.push(e.id);
+      reasonMap.set(e.id, '原文档版本已更新，该旧版选区已失效，已阻止套用到新稿');
+    } else {
+      validEntries.push(e);
+    }
+  }
+  if (validEntries.length === 0) {
+    toast('原文档已被更新，旧版划词已失效；已阻止写入新稿，请核对后重新划词', 4600);
+    return {
+      ok: false,
+      appliedIds: [],
+      unmatchedIds: staleVersionIds,
+      failedIds: [],
+      reasonMap,
+    };
+  }
+
   const isStale = () =>
     gen !== loadGeneration ||
     state.workingDir !== targetDir ||
@@ -3322,20 +3523,14 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     label: useContext ? '🤖 结合上下文修改中…' : '⚡ 快速局部修改中…',
   });
   toast(
-    entries.length > 1
-      ? `🤖 正在静默局部修改 ${entries.length} 处…`
+    validEntries.length > 1
+      ? `🤖 正在静默局部修改 ${validEntries.length} 处…`
       : '🤖 正在静默局部修改…',
     15000
   );
 
-  const normalizedEntries = entries.map((e, i) => ({
-    ...e,
-    id: e.id || `item-${i}`,
-  }));
-  const reasonMap = new Map();
-
   try {
-    const payloadItems = normalizedEntries.map((e) => ({
+    const payloadItems = validEntries.map((e) => ({
       id: e.id,
       selectedText: e.text,
       context: e.context || '',
@@ -3346,8 +3541,11 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     if (isStale()) return emptyRes;
 
     const edits = Array.isArray(aiResult.edits) ? aiResult.edits : [];
-    const missingFromAi = Array.isArray(aiResult.missingIds) ? aiResult.missingIds.map(String) : [];
-    for (const mid of missingFromAi) {
+    const missingFromAi = [
+      ...staleVersionIds,
+      ...(Array.isArray(aiResult.missingIds) ? aiResult.missingIds.map(String) : []),
+    ];
+    for (const mid of Array.isArray(aiResult.missingIds) ? aiResult.missingIds.map(String) : []) {
       reasonMap.set(mid, '模型未返回该条目的修改建议');
     }
 
@@ -3364,7 +3562,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       };
     }
 
-    const byId = new Map(normalizedEntries.map((e) => [e.id, e]));
+    const byId = new Map(validEntries.map((e) => [e.id, e]));
     const savedScroll = docScroll.scrollTop;
 
     const handleWriteConflict = (res, suggestedLocalContent = null, onForceApply = null) => {
@@ -3374,8 +3572,8 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         source: 'ai',
         diskVersion: res?.diskVersion || null,
         diskHash: res?.diskHash || null,
-        diskContent: typeof res?.diskContent === 'string' ? res.diskContent : null,
-        localContent: suggestedLocalContent,
+        diskContent: typeof res?.diskContent === 'string' ? res.diskContent : '',
+        localContent: typeof suggestedLocalContent === 'string' ? suggestedLocalContent : '',
         message: 'AI 改稿期间磁盘上的文档已被外部更新，已阻止静默覆盖；请对比外部新稿与 AI 建议稿后决定如何处理。',
         onForceApply,
       };
@@ -3411,26 +3609,8 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
     if (targetKind === 'docx' && targetViewMode === 'word') {
       let curVersion = state.activeDoc.version || baseVersion;
       let curHash = state.activeDoc.hash || baseHash;
-
-      if (state.docxParagraphEdits.size > 0 || state.docxTableEdits.size > 0) {
-        const preSave = await callStudio('studio_write', 'saveDocx', {
-          workingDir: targetDir,
-          path: targetPath,
-          paragraphEdits: [...state.docxParagraphEdits.values()],
-          tableEdits: [...state.docxTableEdits.values()],
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-        });
-        if (isStale()) return emptyRes;
-        if (preSave?.conflict) {
-          return handleWriteConflict(preSave, null, null);
-        }
-        applySavedVersionToActiveDoc(preSave, targetPath);
-        curVersion = state.activeDoc.version;
-        curHash = state.activeDoc.hash;
-        state.docxParagraphEdits.clear();
-        state.docxTableEdits.clear();
-      }
+      const pendingPEdits = [...state.docxParagraphEdits.values()];
+      const pendingTEdits = [...state.docxTableEdits.values()];
 
       const patches = [];
       const touchedP = new Set();
@@ -3465,6 +3645,28 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
         patches.push(patch);
       }
 
+      const docxSuggestedPreview = buildDocxSuggestedPreview(state.activeDoc.doc, pendingPEdits, pendingTEdits, patches);
+
+      if (pendingPEdits.length > 0 || pendingTEdits.length > 0) {
+        const preSave = await callStudio('studio_write', 'saveDocx', {
+          workingDir: targetDir,
+          path: targetPath,
+          paragraphEdits: pendingPEdits,
+          tableEdits: pendingTEdits,
+          ...(curVersion ? { expectedVersion: curVersion } : {}),
+          ...(curHash ? { expectedHash: curHash } : {}),
+        });
+        if (isStale()) return emptyRes;
+        if (preSave?.conflict) {
+          return handleWriteConflict(preSave, docxSuggestedPreview, null);
+        }
+        applySavedVersionToActiveDoc(preSave, targetPath);
+        curVersion = state.activeDoc.version;
+        curHash = state.activeDoc.hash;
+        state.docxParagraphEdits.clear();
+        state.docxTableEdits.clear();
+      }
+
       const submitDocxPatches = async (forceOverwrite = false) =>
         callStudio('studio_write', 'patchDocx', {
           workingDir: targetDir,
@@ -3479,7 +3681,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        return handleWriteConflict(patchRes, null, async () => {
+        return handleWriteConflict(patchRes, docxSuggestedPreview, async () => {
           const forced = await submitDocxPatches(true);
           if (forced?.ok && forced.appliedCount) {
             state.canUndoDisk = Boolean(forced.canUndo);
@@ -3520,26 +3722,6 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       let curHash = state.activeDoc.hash || baseHash;
       let curReadToken = state.activeDoc.readToken ?? baseReadToken;
 
-      if (state.mdDirty) {
-        const preSave = await callStudio('studio_write', 'saveText', {
-          workingDir: targetDir,
-          path: targetPath,
-          content: state.mdDraft,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
-        });
-        if (isStale()) return emptyRes;
-        if (preSave?.conflict) {
-          return handleWriteConflict(preSave, state.mdDraft, null);
-        }
-        applySavedVersionToActiveDoc(preSave, targetPath);
-        curVersion = state.activeDoc.version;
-        curHash = state.activeDoc.hash;
-        curReadToken = state.activeDoc.readToken;
-        state.mdDirty = false;
-      }
-
       const patches = [];
       for (const ed of edits) {
         const entry = byId.get(ed.id);
@@ -3553,6 +3735,28 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
           contextAfter: entry.target?.contextAfter || '',
           ...(Number.isInteger(entry.target?.occurrenceIndex) ? { occurrenceIndex: entry.target.occurrenceIndex } : {}),
         });
+      }
+      // Compute REAL AI-suggested HTML content for conflict comparison (never show stale state.mdDraft!)
+      const suggestedHtmlContent = buildHtmlSuggestedPreview(state.mdDraft, patches);
+
+      if (state.mdDirty) {
+        const preSave = await callStudio('studio_write', 'saveText', {
+          workingDir: targetDir,
+          path: targetPath,
+          content: state.mdDraft,
+          ...(curVersion ? { expectedVersion: curVersion } : {}),
+          ...(curHash ? { expectedHash: curHash } : {}),
+          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
+        });
+        if (isStale()) return emptyRes;
+        if (preSave?.conflict) {
+          return handleWriteConflict(preSave, suggestedHtmlContent, null);
+        }
+        applySavedVersionToActiveDoc(preSave, targetPath);
+        curVersion = state.activeDoc.version;
+        curHash = state.activeDoc.hash;
+        curReadToken = state.activeDoc.readToken;
+        state.mdDirty = false;
       }
 
       const submitHtmlPatches = async (forceOverwrite = false) =>
@@ -3570,7 +3774,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        return handleWriteConflict(patchRes, state.mdDraft, async () => {
+        return handleWriteConflict(patchRes, suggestedHtmlContent, async () => {
           const forced = await submitHtmlPatches(true);
           if (forced?.ok && typeof forced.content === 'string') {
             state.mdDraft = forced.content;
@@ -3620,26 +3824,6 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       let curHash = state.activeDoc.hash || baseHash;
       let curReadToken = state.activeDoc.readToken ?? baseReadToken;
 
-      if (state.mdDirty) {
-        const preSave = await callStudio('studio_write', 'saveText', {
-          workingDir: targetDir,
-          path: targetPath,
-          content: state.mdDraft,
-          ...(curVersion ? { expectedVersion: curVersion } : {}),
-          ...(curHash ? { expectedHash: curHash } : {}),
-          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
-        });
-        if (isStale()) return emptyRes;
-        if (preSave?.conflict) {
-          return handleWriteConflict(preSave, state.mdDraft, null);
-        }
-        applySavedVersionToActiveDoc(preSave, targetPath);
-        curVersion = state.activeDoc.version;
-        curHash = state.activeDoc.hash;
-        curReadToken = state.activeDoc.readToken;
-        state.mdDirty = false;
-      }
-
       const patches = [];
       for (const ed of edits) {
         const entry = byId.get(ed.id);
@@ -3655,6 +3839,31 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
             : {}),
           ...(Number.isInteger(entry.target?.occurrence) ? { occurrence: entry.target.occurrence } : {}),
         });
+      }
+      // Compute REAL AI-suggested SRT content for conflict comparison (never show stale state.mdDraft!)
+      const srtPreviewRes = patchSrtCues(state.mdDraft, patches);
+      const suggestedSrtContent = srtPreviewRes?.ok && typeof srtPreviewRes.content === 'string'
+        ? srtPreviewRes.content
+        : buildPatchFallbackDiffPreview(patches);
+
+      if (state.mdDirty) {
+        const preSave = await callStudio('studio_write', 'saveText', {
+          workingDir: targetDir,
+          path: targetPath,
+          content: state.mdDraft,
+          ...(curVersion ? { expectedVersion: curVersion } : {}),
+          ...(curHash ? { expectedHash: curHash } : {}),
+          ...(curReadToken !== null ? { readToken: curReadToken } : {}),
+        });
+        if (isStale()) return emptyRes;
+        if (preSave?.conflict) {
+          return handleWriteConflict(preSave, suggestedSrtContent, null);
+        }
+        applySavedVersionToActiveDoc(preSave, targetPath);
+        curVersion = state.activeDoc.version;
+        curHash = state.activeDoc.hash;
+        curReadToken = state.activeDoc.readToken;
+        state.mdDirty = false;
       }
 
       const submitSrtPatches = async (forceOverwrite = false) =>
@@ -3672,7 +3881,7 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       if (isStale()) return emptyRes;
 
       if (patchRes?.conflict) {
-        return handleWriteConflict(patchRes, state.mdDraft, async () => {
+        return handleWriteConflict(patchRes, suggestedSrtContent, async () => {
           const forced = await submitSrtPatches(true);
           if (forced?.ok && typeof forced.content === 'string') {
             state.mdDraft = forced.content;
@@ -3752,37 +3961,29 @@ async function runInlineAiEdits(entries, globalInstruction = '') {
       return { ok: false, appliedIds: [], unmatchedIds: localUnmatchedIds, failedIds: [], reasonMap };
     }
 
-    if (EDITABLE_TEXT_KINDS.has(targetKind)) {
-      const saveRes = await callStudio('studio_write', 'saveText', {
-        workingDir: targetDir,
-        path: targetPath,
-        content: nextDraft,
-        ...(baseVersion ? { expectedVersion: baseVersion } : {}),
-        ...(baseHash ? { expectedHash: baseHash } : {}),
-        ...(baseReadToken !== null ? { readToken: baseReadToken } : {}),
-      });
-      if (isStale()) return emptyRes;
+    const saveRes = await callStudio('studio_write', 'saveText', {
+      workingDir: targetDir,
+      path: targetPath,
+      content: nextDraft,
+      ...(baseVersion ? { expectedVersion: baseVersion } : {}),
+      ...(baseHash ? { expectedHash: baseHash } : {}),
+      ...(baseReadToken !== null ? { readToken: baseReadToken } : {}),
+    });
+    if (isStale()) return emptyRes;
 
-      if (saveRes?.conflict) {
-        return handleWriteConflict(saveRes, nextDraft, null);
-      }
-
-      state.pendingConflict = null;
-      pushMdUndoEntry(prevDraft, saveRes.version, saveRes.hash);
-      state.mdDraft = nextDraft;
-      state.mdDirty = false;
-      state.activeDoc.content = nextDraft;
-      state.canUndoDisk = Boolean(saveRes.canUndo);
-      applySavedVersionToActiveDoc(saveRes, targetPath);
-      syncListedDocMeta(targetPath, saveRes.mtimeMs, saveRes.bytes);
-      markManualEdited(targetPath);
-    } else {
-      // Word viewed in MD preview draft mode
-      pushMdUndoEntry(prevDraft, state.activeDoc.version, state.activeDoc.hash);
-      state.mdDraft = nextDraft;
-      state.mdDirty = true;
-      markManualEdited(targetPath);
+    if (saveRes?.conflict) {
+      return handleWriteConflict(saveRes, nextDraft, null);
     }
+
+    state.pendingConflict = null;
+    pushMdUndoEntry(prevDraft, saveRes.version, saveRes.hash);
+    state.mdDraft = nextDraft;
+    state.mdDirty = false;
+    state.activeDoc.content = nextDraft;
+    state.canUndoDisk = Boolean(saveRes.canUndo);
+    applySavedVersionToActiveDoc(saveRes, targetPath);
+    syncListedDocMeta(targetPath, saveRes.mtimeMs, saveRes.bytes);
+    markManualEdited(targetPath);
 
     renderActiveDocument();
     docScroll.scrollTop = savedScroll;
@@ -4281,7 +4482,7 @@ async function insertIntoDraft(text) {
 
 // Floating Selection Popover + Persistent Amber Highlighter Marks
 function triggerPendingSelectionAiEdit(note) {
-  if (!state.pendingSelection || state.aiBusy) return;
+  if (!state.pendingSelection || isAiBusyForDoc(state.activeDoc?.path)) return;
   const sel = state.pendingSelection;
   hidePopover();
   window.getSelection()?.removeAllRanges();
@@ -4292,6 +4493,9 @@ function triggerPendingSelectionAiEdit(note) {
     context: sel.context,
     target: sel.target,
     note: String(note || '').trim(),
+    docPath: sel.docPath || state.activeDoc?.path || '',
+    docHash: sel.docHash ?? state.activeDoc?.hash ?? null,
+    docVersion: sel.docVersion ?? state.activeDoc?.version ?? null,
   }]);
 }
 
@@ -4417,7 +4621,12 @@ function hidePopover() {
 function showSelectionPopover(cx, topY, bottomY, selectionInfo, domRange = null) {
   if (domRange) applySelectionMarks(domRange);
   else clearSelectionMarks();
-  state.pendingSelection = selectionInfo;
+  state.pendingSelection = {
+    ...selectionInfo,
+    docPath: selectionInfo?.docPath || state.activeDoc?.path || '',
+    docHash: selectionInfo?.docHash ?? state.activeDoc?.hash ?? null,
+    docVersion: selectionInfo?.docVersion ?? state.activeDoc?.version ?? null,
+  };
   selNoteInput.value = '';
   selPopover.hidden = false;
   autoGrowNoteTextarea(selNoteInput, 200);
@@ -4469,6 +4678,10 @@ selBtnStash.onclick = () => {
     target: sel.target,
     note,
     charOffset: Number.isInteger(sel.charOffset) ? sel.charOffset : -1,
+    docPath: sel.docPath || state.activeDoc?.path || '',
+    docHash: sel.docHash ?? state.activeDoc?.hash ?? null,
+    docVersion: sel.docVersion ?? state.activeDoc?.version ?? null,
+    stale: false,
   });
   renderStash();
   schedulePersistSessionState(true);
@@ -4989,12 +5202,12 @@ async function saveCurrent(opts = {}) {
           source: 'save',
           diskVersion: res.diskVersion || null,
           diskHash: res.diskHash || null,
-          diskContent: null,
-          localContent: null,
+          diskContent: typeof res.diskContent === 'string' ? res.diskContent : '',
+          localContent: buildDocxSuggestedPreview(state.activeDoc.doc, pEdits, tEdits),
           message: res.message || 'Word 文档已被外部修改，已阻止静默覆盖。',
         };
         renderActiveDocument();
-        toast('Word 文档存在外部修改冲突，已阻止覆盖', 4600);
+        toast('Word 文档存在外部修改冲突，已阻止覆盖并保留双方版本对比', 4600);
         return false;
       }
 
@@ -5566,8 +5779,9 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
       state.pendingConflict = null;
     }
     if (isExternalSync) {
-      // P1-8: Invalidate stale client-side undo chain whenever external changes arrive
+      // P1-8 & P1-2: Invalidate stale client-side undo chain & mark stale stash selections when external changes arrive
       state.mdUndoStack = [];
+      markStaleStashEntriesForActiveDoc(file);
     }
     state.sessionPaths.add(file.path);
     const listedEntry = state.docs.find((d) => d.path === file.path);
@@ -5689,6 +5903,7 @@ async function openDocument(relPath, preserveMode = null, restoreScrollTop = nul
           restoredUnsavedOverChangedDisk = true;
         }
       }
+      markStaleStashEntriesForActiveDoc(file);
       renderStash();
     }
 

@@ -188,6 +188,7 @@ try {
     );
 
     const saveRes = await saveDocx(selfClosePath, {
+      expectedHash: sha256File(selfClosePath),
       paragraphEdits: [
         { pIndex: 0, text: '填入第一空段 & <特殊字符>' },
         { pIndex: 1, text: '填入带属性空段\n第二行' },
@@ -231,6 +232,7 @@ try {
 
     // Edit one word at the tail and insert before tail
     const res1 = await saveDocx(richPath, {
+      expectedHash: sha256File(richPath),
       paragraphEdits: [{ pIndex: 0, text: '重点标题：参考链接补充结尾说明' }],
     });
     assert.equal(res1.ok, true);
@@ -257,11 +259,11 @@ try {
     );
     const complexOrigSha = sha256File(complexPath);
 
-    await assert.rejects(() => saveDocx(complexPath, { paragraphEdits: [{ pIndex: 0, text: '改域' }] }), /复杂域/);
-    await assert.rejects(() => saveDocx(complexPath, { paragraphEdits: [{ pIndex: 1, text: '改修订' }] }), /修订/);
-    await assert.rejects(() => saveDocx(complexPath, { paragraphEdits: [{ pIndex: 2, text: '改批注' }] }), /批注/);
+    await assert.rejects(() => saveDocx(complexPath, { expectedHash: complexOrigSha, paragraphEdits: [{ pIndex: 0, text: '改域' }] }), /复杂域/);
+    await assert.rejects(() => saveDocx(complexPath, { expectedHash: complexOrigSha, paragraphEdits: [{ pIndex: 1, text: '改修订' }] }), /修订/);
+    await assert.rejects(() => saveDocx(complexPath, { expectedHash: complexOrigSha, paragraphEdits: [{ pIndex: 2, text: '改批注' }] }), /批注/);
     await assert.rejects(
-      () => saveDocx(complexPath, { tableEdits: [{ tIndex: 0, rowIndex: 0, colIndex: 0, text: '合并改写' }] }),
+      () => saveDocx(complexPath, { expectedHash: complexOrigSha, tableEdits: [{ tIndex: 0, rowIndex: 0, colIndex: 0, text: '合并改写' }] }),
       /多段复杂/
     );
     assert.equal(sha256File(complexPath), complexOrigSha, 'Blocked edits must leave original complex .docx untouched');
@@ -290,11 +292,15 @@ try {
        </w:tbl>`
     );
 
-    const wPatch = await patchDocxSubstrings(coordDocx, [
-      { id: 'c-ok', tIndex: 0, rowIndex: 1, colIndex: 1, oldText: '待定', newText: '已通过' },
-      { id: 'c-miss', tIndex: 0, rowIndex: 0, colIndex: 1, oldText: '待定', newText: '不该改到0,0' },
-      { id: 'p-miss', pIndex: 1, oldText: '待定', newText: '不该改到p0' },
-    ]);
+    const wPatch = await patchDocxSubstrings(
+      coordDocx,
+      [
+        { id: 'c-ok', tIndex: 0, rowIndex: 1, colIndex: 1, oldText: '待定', newText: '已通过' },
+        { id: 'c-miss', tIndex: 0, rowIndex: 0, colIndex: 1, oldText: '待定', newText: '不该改到0,0' },
+        { id: 'p-miss', pIndex: 1, oldText: '待定', newText: '不该改到p0' },
+      ],
+      { expectedHash: sha256File(coordDocx) }
+    );
     assert.equal(wPatch.ok, true);
     assert.deepEqual(wPatch.appliedIds, ['c-ok']);
     assert.deepEqual(wPatch.unmatchedIds, ['c-miss', 'p-miss']);
@@ -306,10 +312,14 @@ try {
     // 4b. TXT/MD exact offsets & occurrence
     const coordMdPath = path.join(wsDir, 'coord_text.md');
     fs.writeFileSync(coordMdPath, '段落一：目标词 与 目标词 都在这里。\n', 'utf8');
+    const coordMdOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'coord_text.md' });
     const secondIdx = '段落一：目标词 与 目标词 都在这里。\n'.lastIndexOf('目标词');
     const tPatch = await worker.rpc('fs/patchText', {
       workingDir: wsDir,
       path: 'coord_text.md',
+      expectedVersion: coordMdOpen.version,
+      expectedHash: coordMdOpen.hash,
+      readToken: coordMdOpen.readToken,
       patches: [
         { id: 't-ok', oldText: '目标词', newText: '精准词', startOffset: secondIdx, endOffset: secondIdx + 3 },
         { id: 't-miss', oldText: '目标词', newText: '错位词', startOffset: 0, endOffset: 3 },
@@ -410,6 +420,7 @@ try {
       worker.rpc('fs/patchDocx', {
         workingDir: wsDir,
         path: i % 2 === 0 ? 'concurrent_stress.docx' : 'concurrent_link.docx',
+        forceOverwrite: true,
         patches: [{ id: `w-${i}`, pIndex: i, oldText: `段落${i}_ORIG`, newText: `段落${i}_DONE` }],
       })
     );
@@ -607,7 +618,7 @@ try {
     // Same for Word undo
     const undoDocxPath = path.join(wsDir, 'undo_word.docx');
     await createDocxFile(undoDocxPath, '<w:p><w:r><w:t>初始Word</w:t></w:r></w:p>');
-    const sDocx = await saveDocx(undoDocxPath, { paragraphEdits: [{ pIndex: 0, text: '编辑后Word' }] });
+    const sDocx = await saveDocx(undoDocxPath, { expectedHash: sha256File(undoDocxPath), paragraphEdits: [{ pIndex: 0, text: '编辑后Word' }] });
     assert.equal(sDocx.canUndo, true);
     await createDocxFile(undoDocxPath, '<w:p><w:r><w:t>外部改写Word</w:t></w:r></w:p>');
     const uDocx = await undoDocx(undoDocxPath, { expectedVersion: sDocx.version });
@@ -942,7 +953,349 @@ try {
     console.log('[PASS] 16. Opt-4: Long PDF far-page canvas virtualization & zoom anchor preservation');
   }
 
-  console.log('\nALL 16 DOC-SAFETY, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (16/16)');
+  // =========================================================================
+  // 17. QA-1 (P0-1): Stale small-file readToken MUST NOT overwrite >520KB grown file
+  // =========================================================================
+  {
+    const growPath = path.join(wsDir, 'qa_grow_readonly.txt');
+    fs.writeFileSync(growPath, 'test', 'utf8');
+    const smallOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_grow_readonly.txt' });
+    assert.equal(smallOpen.truncated, false);
+    assert.ok(smallOpen.readToken, 'Small file should receive initial full-read token');
+
+    // External process replaces same path with 550,008B file
+    const bigPayload = 'test' + 'a'.repeat(550_000) + 'TAIL';
+    fs.writeFileSync(growPath, bigPayload, 'utf8');
+    const bigSha = sha256File(growPath);
+
+    // Re-open confirms truncated read-only and revokes old token
+    const bigOpen = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_grow_readonly.txt' });
+    assert.equal(bigOpen.truncated, true);
+    assert.equal(bigOpen.readOnly, true);
+    assert.equal(bigOpen.readToken, null);
+    assert.equal(bigOpen.hash, bigSha);
+
+    // Passing new expectedHash + OLD small-file readToken MUST be rejected for both saveText & patchText
+    await assert.rejects(
+      () => worker.rpc('fs/saveText', {
+        workingDir: wsDir,
+        path: 'qa_grow_readonly.txt',
+        content: 'test',
+        expectedHash: bigOpen.hash,
+        readToken: smallOpen.readToken,
+      }),
+      /520 KB|只读|凭据/
+    );
+    await assert.rejects(
+      () => worker.rpc('fs/patchText', {
+        workingDir: wsDir,
+        path: 'qa_grow_readonly.txt',
+        patches: [{ id: 'g1', oldText: 'test', newText: 'HACK' }],
+        expectedHash: bigOpen.hash,
+        readToken: smallOpen.readToken,
+      }),
+      /520 KB|只读|凭据/
+    );
+    assert.equal(fs.statSync(growPath).size, 550_008, '550,008B file size must stay intact');
+    assert.equal(sha256File(growPath), bigSha, '550,008B file content must stay byte-identical');
+    console.log('[PASS] 17. QA-1 (P0-1): Stale readToken blocked from overwriting >520KB grown file');
+  }
+
+  // =========================================================================
+  // 18. QA-2 (P0-2): Word rejects illegal XML 1.0 control chars (a\u0001b, lone surrogate, &#1;)
+  // =========================================================================
+  {
+    const xmlCtrlDocx = path.join(wsDir, 'qa_xml_ctrl.docx');
+    await createDocxFile(xmlCtrlDocx, '<w:p><w:r><w:t>正常原始段落</w:t></w:r></w:p>');
+    const origSha = sha256File(xmlCtrlDocx);
+
+    await assert.rejects(
+      () => saveDocx(xmlCtrlDocx, { expectedHash: origSha, paragraphEdits: [{ pIndex: 0, text: 'a\u0001b' }] }),
+      /非法 XML 1\.0/
+    );
+    await assert.rejects(
+      () => saveDocx(xmlCtrlDocx, { expectedHash: origSha, paragraphEdits: [{ pIndex: 0, text: 'bad\uD800lone' }] }),
+      /非法 XML 1\.0/
+    );
+    const patchBadCtrl = await patchDocxSubstrings(
+      xmlCtrlDocx,
+      [{ id: 'ctrl1', pIndex: 0, oldText: '正常原始段落', newText: 'a\u0001b' }],
+      { expectedHash: origSha }
+    );
+    assert.equal(patchBadCtrl.ok, false);
+    assert.deepEqual(patchBadCtrl.failedIds, ['ctrl1']);
+    assert.equal(sha256File(xmlCtrlDocx), origSha, 'Illegal XML 1.0 chars must leave original .docx untouched');
+    console.log('[PASS] 18. QA-2 (P0-2): Word rejects illegal XML 1.0 control chars & lone surrogates');
+  }
+
+  // =========================================================================
+  // 19. QA-3 (P1-1): patchDocx blocks fldChar on coordinate-less path & cross-paragraph table cells
+  // =========================================================================
+  {
+    const fldPatchDocx = path.join(wsDir, 'qa_fld_noparam.docx');
+    await createDocxFile(
+      fldPatchDocx,
+      `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>REF x</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>target</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
+       <w:tbl><w:tr><w:tc>
+         <w:p><w:r><w:t>tar</w:t></w:r></w:p>
+         <w:p><w:r><w:t>get</w:t></w:r></w:p>
+       </w:tc></w:tr></w:tbl>`
+    );
+    const origSha = sha256File(fldPatchDocx);
+
+    // Case A: no coordinates targeting text inside <w:fldChar> paragraph -> MUST fail & protect field
+    const resFld = await patchDocxSubstrings(
+      fldPatchDocx,
+      [{ id: 'fld-nocord', oldText: 'target', newText: 'broken' }],
+      { expectedHash: origSha }
+    );
+    assert.equal(resFld.ok, false);
+    assert.deepEqual(resFld.failedIds, ['fld-nocord']);
+
+    // Case B: table cell with two paragraphs "tar" + "get", targeting joined "target" -> MUST block cross-paragraph edit
+    const resCellCross = await patchDocxSubstrings(
+      fldPatchDocx,
+      [{ id: 'cell-cross', tIndex: 0, rowIndex: 0, colIndex: 0, oldText: 'target', newText: 'broken' }],
+      { expectedHash: origSha }
+    );
+    assert.equal(resCellCross.ok, false);
+    assert.deepEqual(resCellCross.failedIds, ['cell-cross']);
+    assert.equal(sha256File(fldPatchDocx), origSha, 'Both blocked patchDocx attempts must leave .docx untouched');
+    console.log('[PASS] 19. QA-3 (P1-1): patchDocx blocks fldChar (no-coord) & cross-paragraph table cell');
+  }
+
+  // =========================================================================
+  // 20. QA-4 (P1-2): Out-of-range occurrence on unique match rejected + stash version binding
+  // =========================================================================
+  {
+    // 20a. TXT/MD unique match with occurrence: 2 -> MUST NOT touch occurrence 0
+    const occTxtPath = path.join(wsDir, 'qa_occ_unique.md');
+    fs.writeFileSync(occTxtPath, 'only one target here\n', 'utf8');
+    const openOccTxt = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_occ_unique.md' });
+    const resTxtOcc = await worker.rpc('fs/patchText', {
+      workingDir: wsDir,
+      path: 'qa_occ_unique.md',
+      expectedHash: openOccTxt.hash,
+      readToken: openOccTxt.readToken,
+      patches: [{ id: 'occ-t', oldText: 'target', newText: 'WRONG', occurrence: 2 }],
+    });
+    assert.equal(resTxtOcc.ok, false);
+    assert.deepEqual(resTxtOcc.unmatchedIds, ['occ-t']);
+    assert.equal(fs.readFileSync(occTxtPath, 'utf8'), 'only one target here\n');
+
+    // 20b. Word pIndex:0 unique match with occurrence: 2 -> MUST NOT touch occurrence 0
+    const occDocxPath = path.join(wsDir, 'qa_occ_unique.docx');
+    await createDocxFile(occDocxPath, '<w:p><w:r><w:t>only one target here</w:t></w:r></w:p>');
+    const resDocxOcc = await patchDocxSubstrings(
+      occDocxPath,
+      [{ id: 'occ-w', pIndex: 0, oldText: 'target', newText: 'WRONG', occurrence: 2 }],
+      { expectedHash: sha256File(occDocxPath) }
+    );
+    assert.equal(resDocxOcc.ok, false);
+    assert.deepEqual(resDocxOcc.unmatchedIds, ['occ-w']);
+    assert.equal((await readDocx(occDocxPath)).blocks[0].text, 'only one target here');
+
+    // 20c. SRT cueIndex:0 unique match with occurrence: 2 -> MUST NOT touch occurrence 0
+    const srtUnique = '1\n00:00:01,000 --> 00:00:02,000\nonly one target here\n';
+    const resSrtOcc = patchSrtCues(srtUnique, [{ id: 'occ-s', cueIndex: 0, oldText: 'target', newText: 'WRONG', occurrence: 2 }]);
+    assert.equal(resSrtOcc.ok, false);
+    assert.deepEqual(resSrtOcc.unmatchedIds, ['occ-s']);
+
+    // 20d. Frontend stash binds docHash/docVersion; external replacement invalidates old stash
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    const fnStart = appSrc.indexOf('function markStaleStashEntriesForActiveDoc');
+    const fnEnd = appSrc.indexOf('// Inline AI surgical edit');
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+    const stashSandbox = {
+      state: {
+        stash: [{ id: 'st-old', text: 'first', docPath: 'notes.md', docHash: 'hash-v1', docVersion: 'hash-v1:16:1', stale: false }],
+      },
+      Array,
+      Boolean,
+    };
+    vm.runInNewContext(appSrc.slice(fnStart, fnEnd), stashSandbox);
+    stashSandbox.markStaleStashEntriesForActiveDoc({ path: 'notes.md', hash: 'hash-v2', version: 'hash-v2:19:2' });
+    assert.equal(stashSandbox.state.stash[0].stale, true, 'Reopening externally updated file must mark old stash stale');
+    assert.ok(stashSandbox.state.stash[0].lastError.includes('已失效'));
+    assert.ok(appSrc.includes('const staleVersionIds = []') && appSrc.includes('if (validEntries.length === 0)'), 'runInlineAiEdits must block stale stash entries instead of sending new hash');
+    console.log('[PASS] 20. QA-4 (P1-2): Out-of-range occurrence rejected (TXT/Word/SRT) & stale stash blocked');
+  }
+
+  // =========================================================================
+  // 21. QA-5 (P1-4): Versionless overwrite rejected (VERSION_REQUIRED) & real dual conflict content (Word/HTML/SRT)
+  // =========================================================================
+  {
+    const verReqMd = path.join(wsDir, 'qa_ver_req.md');
+    fs.writeFileSync(verReqMd, '初始内容\n', 'utf8');
+    const resNoVerMd = await worker.rpc('fs/saveText', {
+      workingDir: wsDir,
+      path: 'qa_ver_req.md',
+      content: '无版本覆盖',
+    });
+    assert.equal(resNoVerMd.ok, false);
+    assert.equal(resNoVerMd.conflict, true);
+    assert.equal(resNoVerMd.code, 'VERSION_REQUIRED');
+    assert.equal(resNoVerMd.diskContent, '初始内容\n');
+    assert.equal(fs.readFileSync(verReqMd, 'utf8'), '初始内容\n');
+
+    // Word conflict MUST return readable diskContent for both saveDocx & patchDocxSubstrings
+    const verReqDocx = path.join(wsDir, 'qa_ver_req.docx');
+    await createDocxFile(verReqDocx, '<w:p><w:r><w:t>外部新版Word正文</w:t></w:r></w:p>');
+    const resNoVerDocx = await saveDocx(verReqDocx, { paragraphEdits: [{ pIndex: 0, text: '覆盖' }] });
+    assert.equal(resNoVerDocx.ok, false);
+    assert.equal(resNoVerDocx.conflict, true);
+    assert.equal(resNoVerDocx.code, 'VERSION_REQUIRED');
+    assert.ok(resNoVerDocx.diskContent.includes('外部新版Word正文'), 'Word conflict must include readable diskContent');
+
+    const resWrongHashDocx = await patchDocxSubstrings(
+      verReqDocx,
+      [{ id: 'w1', pIndex: 0, oldText: '外部新版Word正文', newText: '覆盖' }],
+      { expectedHash: '0'.repeat(64) }
+    );
+    assert.equal(resWrongHashDocx.ok, false);
+    assert.equal(resWrongHashDocx.conflict, true);
+    assert.equal(resWrongHashDocx.code, 'VERSION_CONFLICT');
+    assert.ok(resWrongHashDocx.diskContent.includes('外部新版Word正文'));
+
+    // Verify app.js computes REAL suggested content for Word/HTML/SRT conflict panels (not null or stale state.mdDraft)
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    assert.ok(appSrc.includes('buildDocxSuggestedPreview('), 'Word conflict must compute real local/AI suggested preview');
+    assert.ok(appSrc.includes('buildHtmlSuggestedPreview(state.mdDraft, patches)'), 'HTML conflict must compute real AI-suggested HTML preview');
+    assert.ok(appSrc.includes('patchSrtCues(state.mdDraft, patches)'), 'SRT conflict must compute real AI-suggested SRT preview');
+    console.log('[PASS] 21. QA-5 (P1-4): Versionless overwrite rejected & Word/HTML/SRT real dual conflict content');
+  }
+
+  // =========================================================================
+  // 22. QA-6 (P1-5): External overwrite during async 4MB Word zip packing blocked before rename
+  // =========================================================================
+  {
+    const bigDocxPath = path.join(wsDir, 'qa_4mb_race.docx');
+    const zip = new JSZip();
+    zip.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`
+    );
+    zip.file(
+      '_rels/.rels',
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
+    );
+    zip.file(
+      'word/document.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>原始4MB文档</w:t></w:r></w:p><w:sectPr/></w:body></w:document>`
+    );
+    // 4.5 MB incompressible random media blob so DEFLATE packing takes noticeable async time
+    zip.file('word/media/large_blob.bin', crypto.randomBytes(4_500_000));
+    fs.writeFileSync(bigDocxPath, await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' }));
+    const baseHash = sha256File(bigDocxPath);
+
+    // Prepare external replacement docx buffer in advance so we can overwrite cleanly mid-pack
+    const extDocxPath = path.join(wsDir, 'qa_4mb_ext_tmp.docx');
+    await createDocxFile(extDocxPath, '<w:p><w:r><w:t>外部中途保存的新稿_MUST_SURVIVE</w:t></w:r></w:p>');
+    const extBuf = fs.readFileSync(extDocxPath);
+    fs.unlinkSync(extDocxPath);
+
+    // Fire saveDocx with valid baseHash, and overwrite disk 15ms later while async zip packing runs
+    const savePromise = saveDocx(bigDocxPath, {
+      expectedHash: baseHash,
+      paragraphEdits: [{ pIndex: 0, text: '延迟打包的旧修改' }],
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    fs.writeFileSync(bigDocxPath, extBuf);
+    const raceRes = await savePromise;
+
+    assert.equal(raceRes.ok, false, 'Mid-pack external overwrite MUST abort commit');
+    assert.equal(raceRes.conflict, true);
+    assert.equal(raceRes.code, 'VERSION_CONFLICT');
+    assert.ok(raceRes.diskContent.includes('外部中途保存的新稿_MUST_SURVIVE'));
+    const surviving = await readDocx(bigDocxPath);
+    assert.equal(surviving.blocks[0].text, '外部中途保存的新稿_MUST_SURVIVE', 'External docx written during zip pack MUST survive');
+    console.log('[PASS] 22. QA-6 (P1-5): 4MB Word mid-pack external overwrite caught before rename');
+  }
+
+  // =========================================================================
+  // 23. QA-7 (P1-6): UTF-8 BOM + %PDF-1.7, NUL/invalid UTF-8 after 5000B, and UTF-16 LE/BE all blocked
+  // =========================================================================
+  {
+    const bomPdfTxt = path.join(wsDir, 'qa_bom_pdf.txt');
+    const lateNulMd = path.join(wsDir, 'qa_late_nul.md');
+    const utf16LeTxt = path.join(wsDir, 'qa_utf16_le.txt');
+    const utf16BeTxt = path.join(wsDir, 'qa_utf16_be.txt');
+
+    fs.writeFileSync(bomPdfTxt, Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('%PDF-1.7\n1 0 obj\n')]));
+    fs.writeFileSync(lateNulMd, Buffer.concat([Buffer.from('a'.repeat(5000)), Buffer.from([0x00, 0xFF, 0xFE, 0x80])]));
+    fs.writeFileSync(utf16LeTxt, Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from('你好UTF16', 'utf16le')]));
+    const beBody = Buffer.from('hello', 'utf16le');
+    for (let i = 0; i < beBody.length; i += 2) { const tmp = beBody[i]; beBody[i] = beBody[i + 1]; beBody[i + 1] = tmp; }
+    fs.writeFileSync(utf16BeTxt, Buffer.concat([Buffer.from([0xFE, 0xFF]), beBody]));
+
+    const shas = {
+      bomPdf: sha256File(bomPdfTxt),
+      lateNul: sha256File(lateNulMd),
+      utf16Le: sha256File(utf16LeTxt),
+      utf16Be: sha256File(utf16BeTxt),
+    };
+
+    // fs/open marks UTF-16 & disguised binary files as readOnly with no readToken
+    const openUtf16 = await worker.rpc('fs/open', { workingDir: wsDir, path: 'qa_utf16_le.txt' });
+    assert.equal(openUtf16.readOnly, true);
+    assert.equal(openUtf16.readToken, null);
+
+    // All write/patch attempts MUST fail without touching disk bytes
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'qa_bom_pdf.txt', content: 'x', expectedHash: shas.bomPdf }), /PDF|魔数/);
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'qa_late_nul.md', content: 'x', expectedHash: shas.lateNul }), /NUL|二进制/);
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'qa_utf16_le.txt', content: 'x', expectedHash: shas.utf16Le }), /UTF-16/);
+    await assert.rejects(() => worker.rpc('fs/saveText', { workingDir: wsDir, path: 'qa_utf16_be.txt', content: 'x', expectedHash: shas.utf16Be }), /UTF-16/);
+    await assert.rejects(() => worker.rpc('fs/patchText', { workingDir: wsDir, path: 'qa_utf16_le.txt', patches: [{ oldText: 'a', newText: 'b' }], expectedHash: shas.utf16Le }), /UTF-16/);
+
+    assert.equal(sha256File(bomPdfTxt), shas.bomPdf);
+    assert.equal(sha256File(lateNulMd), shas.lateNul);
+    assert.equal(sha256File(utf16LeTxt), shas.utf16Le);
+    assert.equal(sha256File(utf16BeTxt), shas.utf16Be);
+    console.log('[PASS] 23. QA-7 (P1-6): UTF-8 BOM+%PDF, >5000B NUL, and UTF-16 LE/BE blocked cleanly');
+  }
+
+  // =========================================================================
+  // 24. QA-8 (P1-9): Word -> Markdown unsaved draft MUST NOT deduct stash items on AI edit
+  // =========================================================================
+  {
+    const appSrc = fs.readFileSync(appSrcPath, 'utf8');
+    const fnStart = appSrc.indexOf('async function runInlineAiEdits');
+    const fnEnd = appSrc.indexOf('// Undo handler (P1-8:');
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+    let toasted = '';
+    const sandbox = {
+      state: {
+        activeDoc: { path: 'sample.docx', kind: 'docx', version: 'v1', hash: 'h1' },
+        workingDir: '/tmp/ws',
+        viewMode: 'md',
+        mdSub: 'source',
+        mdDraft: '# Converted draft\nfoo bar\n',
+        stash: [{ id: 'st-unsaved', text: 'foo', docPath: 'sample.docx', docHash: 'h1' }],
+        aiEngine: 'fast',
+      },
+      loadGeneration: 1,
+      isActiveDocReadOnly: () => false,
+      isAiBusyForDoc: () => false,
+      toast: (msg) => { toasted = msg; },
+      Map,
+      Set,
+      Boolean,
+      Array,
+    };
+    vm.runInNewContext(appSrc.slice(fnStart, fnEnd), sandbox);
+    const res = await sandbox.runInlineAiEdits(sandbox.state.stash, '');
+    assert.equal(res.ok, false);
+    assert.deepEqual([...res.appliedIds], [], 'Unsaved Word->MD draft must NOT report any appliedIds');
+    assert.deepEqual([...res.unmatchedIds], ['st-unsaved']);
+    assert.match(toasted, /保存为 \.md/);
+    // Simulating stash deduction leaves stash length at 1
+    const appliedSet = new Set(res.appliedIds);
+    const remaining = sandbox.state.stash.filter((it) => !appliedSet.has(it.id));
+    assert.equal(remaining.length, 1, 'Stash item must remain intact when Word->MD draft is unsaved');
+    console.log('[PASS] 24. QA-8 (P1-9): Word->MD unsaved draft blocks false stash deduction');
+  }
+
+  console.log('\nALL 24 DOC-SAFETY, QA REGRESSION, ARCHIVE & PDF VIRTUALIZATION TESTS PASSED (24/24)');
 } finally {
   worker.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

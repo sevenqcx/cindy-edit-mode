@@ -392,6 +392,11 @@ function sanitizeDocState(raw) {
         target: s.target && typeof s.target === 'object' ? s.target : { kind: 'md-read' },
         note: typeof s.note === 'string' ? s.note : '',
         charOffset: Number.isInteger(Number(s.charOffset)) ? Number(s.charOffset) : -1,
+        docPath: typeof s.docPath === 'string' ? s.docPath : '',
+        docHash: typeof s.docHash === 'string' ? s.docHash : null,
+        docVersion: typeof s.docVersion === 'string' ? s.docVersion : null,
+        stale: Boolean(s.stale),
+        ...(typeof s.lastError === 'string' && s.lastError ? { lastError: s.lastError.slice(0, 240) } : {}),
       }))
     : [];
 

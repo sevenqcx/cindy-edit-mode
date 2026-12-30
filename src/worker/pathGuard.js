@@ -414,12 +414,15 @@ export function exclusiveWriteTextFile(absPath, data) {
   throw new Error(`无法为 ${path.basename(absPath)} 生成不重名的导出文件名`);
 }
 
-export function atomicWriteFile(absPath, data) {
+export function atomicWriteFile(absPath, data, { beforeRenameCheck = null } = {}) {
   const dir = path.dirname(absPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(dir, `.sidecar-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   try {
     fs.writeFileSync(tmpPath, data);
+    if (typeof beforeRenameCheck === 'function') {
+      beforeRenameCheck();
+    }
     fs.renameSync(tmpPath, absPath);
   } catch (err) {
     try {

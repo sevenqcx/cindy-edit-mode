@@ -117,13 +117,24 @@ function extractExpectedHash(params = {}) {
 }
 
 // Full-read tokens to prevent truncated (>520KB) previews from overwriting full files (P0-1)
-const fullReadTokens = new Map(); // token -> { key, hash, issuedAt }
+const fullReadTokens = new Map(); // token -> { key, hash, size, issuedAt }
 const MAX_FULL_READ_TOKENS = 512;
 
-function issueFullReadToken(absPath, hash) {
+function revokeFullReadTokensForPath(absPath) {
+  const key = canonicalPath(absPath);
+  for (const [tok, entry] of fullReadTokens.entries()) {
+    if (entry.key === key) {
+      fullReadTokens.delete(tok);
+    }
+  }
+}
+
+function issueFullReadToken(absPath, hash, size = 0) {
+  if (size > MAX_INLINE_TEXT_BYTES) return null;
+  revokeFullReadTokensForPath(absPath);
   const token = crypto.randomBytes(18).toString('hex');
   const key = canonicalPath(absPath);
-  fullReadTokens.set(token, { key, hash, issuedAt: Date.now() });
+  fullReadTokens.set(token, { key, hash, size, issuedAt: Date.now() });
   if (fullReadTokens.size > MAX_FULL_READ_TOKENS) {
     const oldest = fullReadTokens.keys().next().value;
     if (oldest) fullReadTokens.delete(oldest);
@@ -131,11 +142,21 @@ function issueFullReadToken(absPath, hash) {
   return token;
 }
 
-function verifyFullReadToken(absPath, token) {
+function verifyFullReadToken(absPath, token, currentDiskHash = null, currentDiskSize = null) {
   if (typeof token !== 'string' || !token.trim()) return false;
   const entry = fullReadTokens.get(token.trim());
   if (!entry) return false;
-  return entry.key === canonicalPath(absPath);
+  const key = canonicalPath(absPath);
+  if (entry.key !== key) return false;
+  if (typeof currentDiskSize === 'number' && currentDiskSize > MAX_INLINE_TEXT_BYTES) {
+    // Any token issued before a file grew >520KB is immediately invalidated
+    revokeFullReadTokensForPath(absPath);
+    return false;
+  }
+  if (currentDiskHash && entry.hash !== currentDiskHash) {
+    return false;
+  }
+  return true;
 }
 
 // Editable extension whitelist & PDF/binary magic byte guard (P1-6)
@@ -179,56 +200,110 @@ function assertEditableExt(absPath, expectedCategory = 'any') {
   }
 }
 
-function assertNotBinaryOrPdfFile(absPath) {
-  if (!fs.existsSync(absPath)) return;
+function inspectTextFileSafety(absPath) {
+  if (!fs.existsSync(absPath)) return { ok: true };
+  const st = fs.statSync(absPath);
+  if (st.size === 0) return { ok: true };
+
   const fd = fs.openSync(absPath, 'r');
-  let head;
-  let bytesRead = 0;
   try {
-    const buf = Buffer.alloc(4096);
-    bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
-    head = buf.subarray(0, bytesRead);
+    const chunkBuf = Buffer.alloc(65536);
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    let pos = 0;
+    let firstChunk = true;
+
+    while (pos < st.size) {
+      const readLen = fs.readSync(fd, chunkBuf, 0, Math.min(chunkBuf.length, st.size - pos), pos);
+      if (readLen <= 0) break;
+      const slice = chunkBuf.subarray(0, readLen);
+
+      if (firstChunk) {
+        firstChunk = false;
+        // 1. Explicitly reject UTF-32 and UTF-16 BOM files so UTF-8 read/write never corrupts them
+        const isUtf32Le = readLen >= 4 && slice[0] === 0xFF && slice[1] === 0xFE && slice[2] === 0x00 && slice[3] === 0x00;
+        const isUtf32Be = readLen >= 4 && slice[0] === 0x00 && slice[1] === 0x00 && slice[2] === 0xFE && slice[3] === 0xFF;
+        if (isUtf32Le || isUtf32Be) {
+          return {
+            ok: false,
+            code: 'UNSUPPORTED_ENCODING',
+            message: '检测到 UTF-32 编码文件，为防止破坏编码禁止以 UTF-8 写入修改（请用本地编辑器打开）',
+          };
+        }
+        const isUtf16Le = readLen >= 2 && slice[0] === 0xFF && slice[1] === 0xFE;
+        const isUtf16Be = readLen >= 2 && slice[0] === 0xFE && slice[1] === 0xFF;
+        if (isUtf16Le || isUtf16Be) {
+          return {
+            ok: false,
+            code: 'UNSUPPORTED_ENCODING',
+            message: '检测到 UTF-16 编码文件，为防止破坏编码禁止以 UTF-8 写入修改（请用本地编辑器打开）',
+          };
+        }
+
+        // 2. Strip optional UTF-8 BOM (EF BB BF) before checking binary / PDF magic bytes
+        const hasUtf8Bom = readLen >= 3 && slice[0] === 0xEF && slice[1] === 0xBB && slice[2] === 0xBF;
+        const head = hasUtf8Bom ? slice.subarray(3) : slice;
+        const hLen = head.length;
+
+        if (hLen >= 5 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46 && head[4] === 0x2D) {
+          return { ok: false, code: 'PDF_READONLY', message: '检测到 PDF 文件魔数（%PDF-），禁止以文本方式写入修改' };
+        }
+        if (hLen >= 4 && head[0] === 0x50 && head[1] === 0x4B && (head[2] === 0x03 || head[2] === 0x05)) {
+          return { ok: false, code: 'BINARY_READONLY', message: '检测到二进制压缩包魔数（PK），禁止以文本方式写入修改' };
+        }
+        const isPng = hLen >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47;
+        const isJpeg = hLen >= 3 && head[0] === 0xFF && head[1] === 0xD8 && head[2] === 0xFF;
+        const isGif = hLen >= 4 && head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38;
+        const isElf = hLen >= 4 && head[0] === 0x7F && head[1] === 0x45 && head[2] === 0x4C && head[3] === 0x46;
+        const isGzip = hLen >= 2 && head[0] === 0x1F && head[1] === 0x8B;
+        const isRar = hLen >= 4 && head[0] === 0x52 && head[1] === 0x61 && head[2] === 0x72 && head[3] === 0x21;
+        const is7z = hLen >= 4 && head[0] === 0x37 && head[1] === 0x7A && head[2] === 0xBC && head[3] === 0xAF;
+        const isMachO =
+          hLen >= 4 &&
+          (
+            (head[0] === 0xCF && head[1] === 0xFA && head[2] === 0xED && head[3] === 0xFE) ||
+            (head[0] === 0xFE && head[1] === 0xED && head[2] === 0xFA && head[3] === 0xCF) ||
+            (head[0] === 0xCE && head[1] === 0xFA && head[2] === 0xED && head[3] === 0xFE) ||
+            (head[0] === 0xFE && head[1] === 0xED && head[2] === 0xFA && head[3] === 0xCE)
+          );
+        if (isPng || isJpeg || isGif || isElf || isGzip || isRar || is7z || isMachO) {
+          return { ok: false, code: 'BINARY_READONLY', message: '检测到二进制文件头，禁止以文本方式写入修改' };
+        }
+      }
+
+      // 3. Full-file NUL byte scan (catches binary payloads beyond 4096B)
+      if (slice.includes(0x00)) {
+        return { ok: false, code: 'BINARY_READONLY', message: '检测到二进制 NUL 字节，禁止以文本方式写入修改' };
+      }
+
+      // 4. Full-file strict UTF-8 validation (catches invalid UTF-8 / binary blobs anywhere in the file)
+      try {
+        decoder.decode(slice, { stream: true });
+      } catch {
+        return { ok: false, code: 'BINARY_READONLY', message: '检测到非法 UTF-8 字节序列或二进制内容，禁止以文本方式写入修改' };
+      }
+
+      pos += readLen;
+    }
+
+    try {
+      decoder.decode();
+    } catch {
+      return { ok: false, code: 'BINARY_READONLY', message: '检测到截断的非法 UTF-8 字节序列，禁止以文本方式写入修改' };
+    }
+    return { ok: true };
   } finally {
     fs.closeSync(fd);
   }
-  if (bytesRead === 0) return;
+}
 
-  // PDF magic: %PDF-
-  if (bytesRead >= 5 && head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46 && head[4] === 0x2D) {
-    throw Object.assign(new Error('检测到 PDF 文件魔数（%PDF-），禁止以文本方式写入修改'), { code: -32020 });
-  }
-  // ZIP / OOXML magic: PK\x03\x04 or PK\x05\x06
-  if (bytesRead >= 4 && head[0] === 0x50 && head[1] === 0x4B && (head[2] === 0x03 || head[2] === 0x05)) {
-    throw Object.assign(new Error('检测到二进制压缩包魔数（PK），禁止以文本方式写入修改'), { code: -32020 });
-  }
-  // PNG / JPEG / GIF / ELF / GZIP / Mach-O
-  const isPng = bytesRead >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47;
-  const isJpeg = bytesRead >= 3 && head[0] === 0xFF && head[1] === 0xD8 && head[2] === 0xFF;
-  const isGif = bytesRead >= 4 && head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38;
-  const isElf = bytesRead >= 4 && head[0] === 0x7F && head[1] === 0x45 && head[2] === 0x4C && head[3] === 0x46;
-  const isGzip = bytesRead >= 2 && head[0] === 0x1F && head[1] === 0x8B;
-  const isMachO =
-    bytesRead >= 4 &&
-    (
-      (head[0] === 0xCF && head[1] === 0xFA && head[2] === 0xED && head[3] === 0xFE) ||
-      (head[0] === 0xFE && head[1] === 0xED && head[2] === 0xFA && head[3] === 0xCF) ||
-      (head[0] === 0xCE && head[1] === 0xFA && head[2] === 0xED && head[3] === 0xFE) ||
-      (head[0] === 0xFE && head[1] === 0xED && head[2] === 0xFA && head[3] === 0xCE)
-    );
-  if (isPng || isJpeg || isGif || isElf || isGzip || isMachO) {
-    throw Object.assign(new Error('检测到二进制文件头，禁止以文本方式写入修改'), { code: -32020 });
-  }
-
-  // NUL byte guard (allow UTF-16 BOM FF FE / FE FF)
-  const hasUtf16Bom =
-    bytesRead >= 2 &&
-    ((head[0] === 0xFF && head[1] === 0xFE) || (head[0] === 0xFE && head[1] === 0xFF));
-  if (!hasUtf16Bom && head.includes(0x00)) {
-    throw Object.assign(new Error('检测到二进制 NUL 字节，禁止以文本方式写入修改'), { code: -32020 });
+function assertNotBinaryOrPdfFile(absPath) {
+  const check = inspectTextFileSafety(absPath);
+  if (!check.ok) {
+    throw Object.assign(new Error(check.message), { code: -32020, safetyCode: check.code });
   }
 }
 
-function assertNotTruncatedWrite(absPath, params = {}, { isWholeFileOverwrite = false } = {}) {
+function assertNotTruncatedWrite(absPath, params = {}, { isWholeFileOverwrite = false, diskVer = null } = {}) {
   if (params?.truncated === true || params?.readOnly === true) {
     throw Object.assign(
       new Error('当前文档处于超长截断只读保护状态，禁止写入覆盖原件'),
@@ -236,17 +311,22 @@ function assertNotTruncatedWrite(absPath, params = {}, { isWholeFileOverwrite = 
     );
   }
   if (!fs.existsSync(absPath)) return;
-  const st = fs.statSync(absPath);
-  if (st.size > MAX_INLINE_TEXT_BYTES) {
-    if (!verifyFullReadToken(absPath, params?.readToken)) {
+  const ver = diskVer || computeFileVersion(absPath);
+  if (ver.size > MAX_INLINE_TEXT_BYTES) {
+    // Always revoke any stale token from when this path used to be small, and require matching current hash + full-read token
+    revokeFullReadTokensForPath(absPath);
+    if (!verifyFullReadToken(absPath, params?.readToken, ver.hash, ver.size)) {
       throw Object.assign(
-        new Error('文件超过 520 KB 处于截断只读保护状态，缺少完整读取凭据，已拒绝写入覆盖原件'),
+        new Error('文件超过 520 KB 处于截断只读保护状态，缺少匹配当前磁盘版本的完整读取凭据，已拒绝写入覆盖原件'),
         { code: -32021 }
       );
     }
-  } else if (isWholeFileOverwrite && params?.readToken !== undefined && params?.readToken !== null && params?.readToken !== '') {
-    // When a readToken is supplied, verify it matches the target file
-    if (!verifyFullReadToken(absPath, params.readToken)) {
+    return;
+  }
+  if (isWholeFileOverwrite && params?.readToken !== undefined && params?.readToken !== null && params?.readToken !== '') {
+    // Verify supplied token belongs to this file (note: hash drift is handled by version conflict check unless forceOverwrite)
+    const entry = fullReadTokens.get(String(params.readToken).trim());
+    if (!entry || entry.key !== canonicalPath(absPath)) {
       throw Object.assign(
         new Error('读取凭据与目标文件不匹配，已拒绝写入覆盖'),
         { code: -32021 }
@@ -255,10 +335,30 @@ function assertNotTruncatedWrite(absPath, params = {}, { isWholeFileOverwrite = 
   }
 }
 
-function checkTextVersionConflict(absPath, params = {}, diskVer = null) {
+function checkTextVersionConflict(absPath, params = {}, diskVer = null, { requireVersion = true } = {}) {
   if (params?.forceOverwrite) return null;
+  if (!diskVer) return null;
   const expectedHash = extractExpectedHash(params);
-  if (!expectedHash || !diskVer) return null;
+  if (!expectedHash) {
+    if (!requireVersion) return null;
+    let diskContent;
+    try {
+      if (diskVer.size <= MAX_INLINE_TEXT_BYTES) {
+        diskContent = fs.readFileSync(absPath, 'utf8');
+      }
+    } catch {}
+    return {
+      ok: false,
+      conflict: true,
+      code: 'VERSION_REQUIRED',
+      message: '覆盖既有文件必须携带文件版本或哈希（expectedVersion / expectedHash），已阻止静默覆盖',
+      diskVersion: diskVer.version,
+      diskHash: diskVer.hash,
+      diskMtimeMs: diskVer.mtimeMs,
+      diskSize: diskVer.size,
+      ...(diskContent !== undefined ? { diskContent } : {}),
+    };
+  }
   if (expectedHash === diskVer.hash) return null;
   let diskContent;
   try {
@@ -277,6 +377,23 @@ function checkTextVersionConflict(absPath, params = {}, diskVer = null) {
     diskSize: diskVer.size,
     ...(diskContent !== undefined ? { diskContent } : {}),
   };
+}
+
+function commitTextWithPreRenameCheck(absPath, content, expectedBaseHash, { forceOverwrite = false, existed = true } = {}) {
+  atomicWriteFile(absPath, content, {
+    beforeRenameCheck: () => {
+      if (forceOverwrite || !existed || !expectedBaseHash) return;
+      if (!fs.existsSync(absPath)) {
+        throw Object.assign(new Error('目标文件在落盘瞬间已被删除或移动'), { code: 'PRE_COMMIT_CONFLICT' });
+      }
+      const liveVer = computeFileVersion(absPath);
+      if (liveVer.hash !== expectedBaseHash) {
+        throw Object.assign(new Error('文件在落盘瞬间已被外部修改，已取消覆盖以保护外部新稿'), {
+          code: 'PRE_COMMIT_CONFLICT',
+        });
+      }
+    },
+  });
 }
 
 // Coalesced in-flight fs/listDocs requests (优化-2)
@@ -611,9 +728,11 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
 
     // 2. Context-scoped mode (e.g. reading view block context + occurrence/charOffset)
     const contextStr = typeof patch?.context === 'string' && patch.context.trim() ? patch.context : '';
-    const occ = Number.isInteger(patch?.occurrence)
+    const rawOcc = patch?.occurrence !== undefined && patch?.occurrence !== null
       ? patch.occurrence
-      : (Number.isInteger(patch?.occurrenceIndex) ? patch.occurrenceIndex : null);
+      : (patch?.occurrenceIndex !== undefined && patch?.occurrenceIndex !== null ? patch.occurrenceIndex : null);
+    const hasOcc = rawOcc !== null;
+    const occ = hasOcc ? Number(rawOcc) : null;
     const charOff = Number.isInteger(patch?.charOffset) && patch.charOffset >= 0 ? patch.charOffset : null;
 
     if (contextStr && contextStr.includes(oldText)) {
@@ -629,10 +748,16 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
         let innerIdx = -1;
         if (charOff !== null && contextStr.slice(charOff, charOff + oldText.length) === oldText) {
           innerIdx = charOff;
+        } else if (hasOcc) {
+          if (Number.isInteger(occ) && occ >= 0 && occ < innerHits.length) {
+            innerIdx = innerHits[occ];
+          } else {
+            unmatchedIds.push(patchId);
+            results.push({ id: patchId, status: 'unmatched', reason: 'occurrence-out-of-range', message: '目标段落内指定出现次序超出范围，已保留待改项' });
+            continue;
+          }
         } else if (innerHits.length === 1) {
           innerIdx = innerHits[0];
-        } else if (occ !== null && occ >= 0 && occ < innerHits.length) {
-          innerIdx = innerHits[occ];
         }
         if (innerIdx >= 0) {
           const absStart = ctxPos + innerIdx;
@@ -651,23 +776,13 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
         });
         continue;
       }
-      // If context itself was explicitly provided along with occurrence/charOffset and didn't match uniquely,
-      // do not blindly fall back to an unrelated first match when multiple matches exist!
     }
 
-    // 3. Occurrence-targeted or unique full-text match (refuse ambiguous replacements)
+    // 3. Occurrence-targeted or unique full-text match (strictly validate explicit occurrence even when allHits.length === 1)
     const allHits = findAllOccurrences(next, oldText);
-    if (allHits.length === 1) {
-      const idx = allHits[0];
-      next = next.slice(0, idx) + newText + next.slice(idx + oldText.length);
-      appliedCount++;
-      appliedIds.push(patchId);
-      results.push({ id: patchId, status: 'applied' });
-      continue;
-    }
-    if (allHits.length > 1) {
-      if (occ !== null) {
-        if (occ >= 0 && occ < allHits.length) {
+    if (allHits.length > 0) {
+      if (hasOcc) {
+        if (Number.isInteger(occ) && occ >= 0 && occ < allHits.length) {
           const idx = allHits[occ];
           next = next.slice(0, idx) + newText + next.slice(idx + oldText.length);
           appliedCount++;
@@ -675,8 +790,19 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
           results.push({ id: patchId, status: 'applied' });
         } else {
           unmatchedIds.push(patchId);
-          results.push({ id: patchId, status: 'unmatched', reason: 'occurrence-out-of-range', message: '指定出现次序超出范围，已保留待改项' });
+          results.push({
+            id: patchId,
+            status: 'unmatched',
+            reason: 'occurrence-out-of-range',
+            message: `指定出现次序超出范围（共 ${allHits.length} 处匹配），已保留待改项`,
+          });
         }
+      } else if (allHits.length === 1) {
+        const idx = allHits[0];
+        next = next.slice(0, idx) + newText + next.slice(idx + oldText.length);
+        appliedCount++;
+        appliedIds.push(patchId);
+        results.push({ id: patchId, status: 'applied' });
       } else {
         unmatchedIds.push(patchId);
         results.push({
@@ -704,10 +830,16 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
           if (reHits.length > 40) break;
         }
         let chosen = null;
-        if (reHits.length === 1) {
+        if (hasOcc) {
+          if (Number.isInteger(occ) && occ >= 0 && occ < reHits.length) {
+            chosen = reHits[occ];
+          } else if (reHits.length > 0) {
+            unmatchedIds.push(patchId);
+            results.push({ id: patchId, status: 'unmatched', reason: 'occurrence-out-of-range', message: '指定出现次序超出范围，已保留待改项' });
+            continue;
+          }
+        } else if (reHits.length === 1) {
           chosen = reHits[0];
-        } else if (reHits.length > 1 && occ !== null && occ >= 0 && occ < reHits.length) {
-          chosen = reHits[occ];
         }
         if (chosen) {
           next = next.slice(0, chosen.index) + newText + next.slice(chosen.index + chosen.length);
@@ -740,10 +872,28 @@ function patchTextSubstrings(absPath, patches = [], opts = {}) {
     };
   }
 
-  atomicWriteFile(absPath, next);
+  try {
+    commitTextWithPreRenameCheck(absPath, next, diskVer.hash, {
+      forceOverwrite: Boolean(opts.forceOverwrite),
+      existed: true,
+    });
+  } catch (err) {
+    if (err?.code === 'PRE_COMMIT_CONFLICT') {
+      const liveVer = computeFileVersion(absPath);
+      const conflictRes = checkTextVersionConflict(absPath, { expectedHash: diskVer.hash }, liveVer);
+      return {
+        ...(conflictRes || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }),
+        appliedCount: 0,
+        appliedIds: [],
+        unmatchedIds: [],
+        failedIds: [],
+      };
+    }
+    throw err;
+  }
   const nextVer = computeFileVersion(absPath);
   pushTextSnapshot(absPath, { content: orig, prevHash: diskVer.hash, afterHash: nextVer.hash });
-  const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash) : null;
+  const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash, nextVer.size) : null;
   return {
     ok: true,
     appliedCount,
@@ -866,20 +1016,27 @@ async function handleMethod(method, params = {}) {
 
       if (kind === 'markdown' || kind === 'code' || kind === 'text' || kind === 'srt' || kind === 'html') {
         const truncated = ver.size > MAX_INLINE_TEXT_BYTES;
+        const safety = inspectTextFileSafety(absPath);
+        if (truncated || !safety.ok) {
+          revokeFullReadTokensForPath(absPath);
+        }
+        const readOnly = truncated || !safety.ok;
+        const readOnlyReason = truncated ? 'truncated' : (!safety.ok ? safety.code : null);
         const fd = fs.openSync(absPath, 'r');
         try {
           const readLen = Math.min(ver.size, MAX_INLINE_TEXT_BYTES);
           const buf = Buffer.alloc(readLen);
           fs.readSync(fd, buf, 0, readLen, 0);
-          const readToken = truncated ? null : issueFullReadToken(absPath, ver.hash);
+          const readToken = readOnly ? null : issueFullReadToken(absPath, ver.hash, ver.size);
           return {
             ...baseInfo,
             content: buf.toString('utf8'),
             truncated,
-            readOnly: truncated,
-            readOnlyReason: truncated ? 'truncated' : null,
+            readOnly,
+            readOnlyReason,
+            ...(safety.ok ? {} : { readOnlyMessage: safety.message }),
             readToken,
-            canUndo: truncated ? false : canUndoText(absPath, ver.hash),
+            canUndo: readOnly ? false : canUndoText(absPath, ver.hash),
           };
         } finally {
           fs.closeSync(fd);
@@ -1028,7 +1185,7 @@ async function handleMethod(method, params = {}) {
             ? written.absPath
             : path.relative(realRoot, written.absPath).replace(/\\/g, '/');
           const ver = computeFileVersion(written.absPath);
-          const readToken = ver.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(written.absPath, ver.hash) : null;
+          const readToken = ver.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(written.absPath, ver.hash, ver.size) : null;
           return {
             ok: true,
             path: finalRel,
@@ -1046,28 +1203,37 @@ async function handleMethod(method, params = {}) {
 
       return await withPathLock(absPath, async () => {
         const existed = fs.existsSync(absPath);
+        let prevVer = null;
+        let prevContent = null;
         if (existed) {
           assertNotBinaryOrPdfFile(absPath);
-          assertNotTruncatedWrite(absPath, params, { isWholeFileOverwrite: true });
+          prevVer = computeFileVersion(absPath);
+          assertNotTruncatedWrite(absPath, params, { isWholeFileOverwrite: true, diskVer: prevVer });
+          const conflict = checkTextVersionConflict(absPath, params, prevVer, { requireVersion: true });
+          if (conflict) return { ...conflict, path: relPath };
+          try { prevContent = fs.readFileSync(absPath, 'utf8'); } catch {}
         } else if (params.truncated === true || params.readOnly === true) {
           throw Object.assign(new Error('截断只读保护状态下禁止写入覆盖'), { code: -32021 });
         }
 
-        let prevVer = null;
-        let prevContent = null;
-        if (existed) {
-          prevVer = computeFileVersion(absPath);
-          const conflict = checkTextVersionConflict(absPath, params, prevVer);
-          if (conflict) return { ...conflict, path: relPath };
-          try { prevContent = fs.readFileSync(absPath, 'utf8'); } catch {}
+        try {
+          commitTextWithPreRenameCheck(absPath, content, prevVer?.hash || null, {
+            forceOverwrite: Boolean(params.forceOverwrite),
+            existed,
+          });
+        } catch (err) {
+          if (err?.code === 'PRE_COMMIT_CONFLICT') {
+            const liveVer = computeFileVersion(absPath);
+            const conflict = checkTextVersionConflict(absPath, { expectedHash: prevVer?.hash }, liveVer);
+            return { ...(conflict || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }), path: relPath };
+          }
+          throw err;
         }
-
-        atomicWriteFile(absPath, content);
         const nextVer = computeFileVersion(absPath);
         if (existed && prevContent !== null && prevVer && prevVer.hash !== nextVer.hash) {
           pushTextSnapshot(absPath, { content: prevContent, prevHash: prevVer.hash, afterHash: nextVer.hash });
         }
-        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash) : null;
+        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash, nextVer.size) : null;
         return {
           ok: true,
           path: relPath,
@@ -1087,7 +1253,8 @@ async function handleMethod(method, params = {}) {
       assertEditableExt(absPath, 'text');
       return await withPathLock(absPath, async () => {
         assertNotBinaryOrPdfFile(absPath);
-        assertNotTruncatedWrite(absPath, params);
+        const diskVer = computeFileVersion(absPath);
+        assertNotTruncatedWrite(absPath, params, { diskVer });
         const res = patchTextSubstrings(absPath, params.patches || [], {
           expectedVersion: params.expectedVersion,
           expectedHash: params.expectedHash,
@@ -1102,9 +1269,9 @@ async function handleMethod(method, params = {}) {
       assertEditableExt(absPath, 'html');
       return await withPathLock(absPath, async () => {
         assertNotBinaryOrPdfFile(absPath);
-        assertNotTruncatedWrite(absPath, params);
         const diskVer = computeFileVersion(absPath);
-        const conflict = checkTextVersionConflict(absPath, params, diskVer);
+        assertNotTruncatedWrite(absPath, params, { diskVer });
+        const conflict = checkTextVersionConflict(absPath, params, diskVer, { requireVersion: true });
         if (conflict) {
           return { ...conflict, path: relPath, appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] };
         }
@@ -1113,10 +1280,22 @@ async function handleMethod(method, params = {}) {
         if (!res.ok) {
           return { ...res, path: relPath };
         }
-        atomicWriteFile(absPath, res.content);
+        try {
+          commitTextWithPreRenameCheck(absPath, res.content, diskVer.hash, {
+            forceOverwrite: Boolean(params.forceOverwrite),
+            existed: true,
+          });
+        } catch (err) {
+          if (err?.code === 'PRE_COMMIT_CONFLICT') {
+            const liveVer = computeFileVersion(absPath);
+            const c = checkTextVersionConflict(absPath, { expectedHash: diskVer.hash }, liveVer);
+            return { ...(c || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }), path: relPath, appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] };
+          }
+          throw err;
+        }
         const nextVer = computeFileVersion(absPath);
         pushTextSnapshot(absPath, { content: orig, prevHash: diskVer.hash, afterHash: nextVer.hash });
-        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash) : null;
+        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash, nextVer.size) : null;
         return {
           ok: true,
           path: relPath,
@@ -1142,9 +1321,9 @@ async function handleMethod(method, params = {}) {
       assertEditableExt(absPath, 'srt');
       return await withPathLock(absPath, async () => {
         assertNotBinaryOrPdfFile(absPath);
-        assertNotTruncatedWrite(absPath, params);
         const diskVer = computeFileVersion(absPath);
-        const conflict = checkTextVersionConflict(absPath, params, diskVer);
+        assertNotTruncatedWrite(absPath, params, { diskVer });
+        const conflict = checkTextVersionConflict(absPath, params, diskVer, { requireVersion: true });
         if (conflict) {
           return { ...conflict, path: relPath, appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] };
         }
@@ -1153,10 +1332,22 @@ async function handleMethod(method, params = {}) {
         if (!res.ok) {
           return { ...res, path: relPath };
         }
-        atomicWriteFile(absPath, res.content);
+        try {
+          commitTextWithPreRenameCheck(absPath, res.content, diskVer.hash, {
+            forceOverwrite: Boolean(params.forceOverwrite),
+            existed: true,
+          });
+        } catch (err) {
+          if (err?.code === 'PRE_COMMIT_CONFLICT') {
+            const liveVer = computeFileVersion(absPath);
+            const c = checkTextVersionConflict(absPath, { expectedHash: diskVer.hash }, liveVer);
+            return { ...(c || { ok: false, conflict: true, code: 'VERSION_CONFLICT', message: err.message }), path: relPath, appliedCount: 0, appliedIds: [], unmatchedIds: [], failedIds: [] };
+          }
+          throw err;
+        }
         const nextVer = computeFileVersion(absPath);
         pushTextSnapshot(absPath, { content: orig, prevHash: diskVer.hash, afterHash: nextVer.hash });
-        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash) : null;
+        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash, nextVer.size) : null;
         return {
           ok: true,
           path: relPath,
@@ -1182,13 +1373,13 @@ async function handleMethod(method, params = {}) {
       assertEditableExt(absPath, 'text');
       return await withPathLock(absPath, async () => {
         assertNotBinaryOrPdfFile(absPath);
-        assertNotTruncatedWrite(absPath, params, { isWholeFileOverwrite: true });
+        const curVer = computeFileVersion(absPath);
+        assertNotTruncatedWrite(absPath, params, { isWholeFileOverwrite: true, diskVer: curVer });
         const key = canonicalPath(absPath);
         const stack = textUndoHistory.get(key);
         if (!stack || stack.length === 0) throw new Error('没有可撤销的历史记录');
         // Peek first; only pop after version check & confirmed write
         const top = stack[stack.length - 1];
-        const curVer = computeFileVersion(absPath);
         const expectedHash = extractExpectedHash(params);
         if (
           (top.afterHash && top.afterHash !== curVer.hash) ||
@@ -1208,10 +1399,30 @@ async function handleMethod(method, params = {}) {
             message: '文件已被外部修改，旧撤销链已失效，已阻止覆盖外部新稿',
           };
         }
-        atomicWriteFile(absPath, top.content);
+        try {
+          commitTextWithPreRenameCheck(absPath, top.content, curVer.hash, { forceOverwrite: false, existed: true });
+        } catch (err) {
+          if (err?.code === 'PRE_COMMIT_CONFLICT') {
+            textUndoHistory.delete(key);
+            const liveVer = computeFileVersion(absPath);
+            return {
+              ok: false,
+              conflict: true,
+              code: 'UNDO_STALE',
+              path: relPath,
+              canUndo: false,
+              diskVersion: liveVer.version,
+              diskHash: liveVer.hash,
+              diskMtimeMs: liveVer.mtimeMs,
+              diskSize: liveVer.size,
+              message: '文件在撤销落盘瞬间已被外部修改，旧撤销链已失效，已阻止覆盖外部新稿',
+            };
+          }
+          throw err;
+        }
         stack.pop();
         const nextVer = computeFileVersion(absPath);
-        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash) : null;
+        const readToken = nextVer.size <= MAX_INLINE_TEXT_BYTES ? issueFullReadToken(absPath, nextVer.hash, nextVer.size) : null;
         return {
           ok: true,
           path: relPath,
