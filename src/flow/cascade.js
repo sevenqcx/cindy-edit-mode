@@ -74,13 +74,18 @@ export async function cascadeLineage(index, evidence, limited, must, sender) {
 
   // Read archived records only when an unarchived descendant needs that
   // path. Never include the archived intermediates in the write list.
+  // Keep malformed unrelated historical records non-fatal unless they connect
+  // to the target subtree checked by safePlan.
   async function archivedLink(row) {
     const {parent:opening,human}=await openingInfo(row,must,sender);
     const ids=new Set([...parentIds(row),opening].filter(Boolean));
-    if (ids.size>1 || (ids.size && !valid([...ids][0]))) throw Error('Ambiguous archived parent');
-    if (!ids.size && !row.userSendAt && !row.user_send_at && !human && !scheduled(row) && row.kind!=='companion')
-      throw Error('Unknown archived origin');
-    return {parent:[...ids][0],opening,metadata:parentIds(row)};
+    if (ids.size>1 || (ids.size && !valid([...ids][0]))) {
+      return {parent:'',ambiguous:true,candidates:[...ids],opening,metadata:parentIds(row)};
+    }
+    if (!ids.size && !row.userSendAt && !row.user_send_at && !human && !scheduled(row) && row.kind!=='companion') {
+      return {parent:'',unknown:true,candidates:[],opening,metadata:parentIds(row)};
+    }
+    return {parent:[...ids][0] || '',opening,metadata:parentIds(row)};
   }
   let frontier=new Set([...direct.values()].flatMap(ids=>[...ids]));
   while (frontier.size) {
@@ -89,24 +94,39 @@ export async function cascadeLineage(index, evidence, limited, must, sender) {
     await limited(batch,async id=>{
       const link=await archivedLink(evidence.get(id));
       bridges.set(id,link);
-      if (link.parent) frontier.add(link.parent);
+      const next=link.parent ? [link.parent] : (link.candidates || []).filter(valid);
+      for (const pid of next) frontier.add(pid);
     });
   }
-  for (const [id,sources] of direct) for (let parent of sources) {
-    const seen=new Set([id]);
-    while (bridges.has(parent)) {
-      if (seen.has(parent)) throw Error('Cyclic archived parent');
-      seen.add(parent);
-      parent=bridges.get(parent).parent;
-    }
-    if (parent) {
-      add(children,parent,id);
-      add(parents,id,parent);
+  const ambiguous=new Set();
+  for (const [id,sources] of direct) {
+    const stack=[...sources].map(p=>({p,seen:new Set([id]),ambig:false}));
+    while (stack.length) {
+      const {p,seen,ambig}=stack.pop();
+      if (!p) continue;
+      if (bridges.has(p)) {
+        if (seen.has(p)) { ambiguous.add(id); continue; }
+        const nextSeen=new Set(seen);
+        nextSeen.add(p);
+        const link=bridges.get(p);
+        if (link.parent) {
+          stack.push({p:link.parent,seen:nextSeen,ambig:ambig || !!link.ambiguous || !!link.unknown});
+        } else if (link.candidates?.length) {
+          for (const cand of link.candidates) {
+            if (valid(cand)) stack.push({p:cand,seen:nextSeen,ambig:true});
+          }
+        }
+      } else {
+        add(children,p,id);
+        add(parents,id,p);
+        if (ambig) ambiguous.add(id);
+      }
     }
   }
-  async function recheck(rows) {
+  async function recheck(rows, scope = null) {
     const latest=new Map(rows.map(r=>[r.id,r]));
-    await limited([...bridges],async ([id,old])=>{
+    const entries=scope ? [...scope].filter(id=>bridges.has(id)).map(id=>[id,bridges.get(id)]) : [...bridges];
+    await limited(entries,async ([id,old])=>{
       const row=latest.get(id);
       if (row?.status!=='archived' || JSON.stringify(await archivedLink(row))!==JSON.stringify(old))
         throw Error('Archived parent changed');
@@ -117,9 +137,11 @@ export async function cascadeLineage(index, evidence, limited, must, sender) {
     const ids=direct.get(child);
     if (ids) return ids.size===1 && ids.has(parent);
     const row=evidence.get(child);
-    return row?.status==='archived' && (await archivedLink(row)).parent===parent;
+    if (row?.status!=='archived') return false;
+    const link=await archivedLink(row);
+    return !link.ambiguous && !link.unknown && link.parent===parent;
   }
-  return {parents,children,direct,bridges,recheck,reportsTo};
+  return {parents,children,direct,bridges,ambiguous,recheck,reportsTo};
 }
 
 export async function verifyTicket(id,parent,record,history,sender,reportsTo) {

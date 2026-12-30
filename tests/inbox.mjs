@@ -437,3 +437,111 @@ for (const badSource of ['scheduler', 'plugin-page', 'fork', 'review', 'remote',
   assert.equal(res.reason, 'ACTIVE_CHILDREN');
 }
 console.log('v3.17.2 complete linkage PASS: empty/same/visible/isCurrent foreground, desktop/plugin/mobile, 10 archived + residual worker, negative guards');
+
+// v3.17.3: Historical remnants under archived or stale-archived sub-leads must
+// never falsely block main session archival with CHILD_CONFLICT when verified
+// quiet (not running/queued/waiting/pinned), while genuine live/waiting risks
+// still hard-block with zero writes.
+{
+  const f = setup();
+  const bridge = f.task('bridge', { title: '总控桥', source: 'desktop', unread: true, attention: true });
+  const liveDoneChild = f.task('doneChild', { title: '开发总控桥 v2.0.3', parentSessionId: 'bridge', userSendAt: null, section: 'inbox', unread: true, attention: true });
+  f.rows.push(bridge, liveDoneChild);
+  // Two archived Orca leads + one stale-archived lead (status=active in list_sessions, absent from list_tasks(view=all))
+  f.rows.push(
+    f.task('archLeadA', { status: 'archived', section: 'archived', orcaRole: 'lead', userSendAt: null }),
+    f.task('archLeadB', { status: 'archived', section: 'archived', orcaRole: 'lead', userSendAt: null }),
+    f.task('staleLead', { kind: undefined, status: 'active', section: undefined, phase: undefined, orcaRole: 'lead', userSendAt: null })
+  );
+  const wErr = f.task('wErr', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+  const wStop = f.task('wStop', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+  const wInt = f.task('wInt', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+  const wMulti = f.task('wMulti', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, parentSessionId: 'archLeadB', userSendAt: null });
+  const wStale = f.task('wStale', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+  // Unrelated unlinked historical worker + unrelated ambiguous archived lead must not poison bridge.
+  const unrelatedUnlinked = f.task('orphanNoParent', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+  const unrelatedAmbig = f.task('ambigOld', { status: 'archived', section: 'archived', parentSessionId: 'otherA', userSendAt: null });
+  const unrelatedAmbigW = f.task('ambigOldW', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null });
+  f.rows.push(wErr, wStop, wInt, wMulti, wStale, unrelatedUnlinked, unrelatedAmbig, unrelatedAmbigW);
+
+  f.messages = {
+    doneChild: [assigned('bridge')],
+    archLeadA: [assigned('bridge')],
+    archLeadB: [assigned('bridge')],
+    staleLead: [assigned('bridge')],
+    wErr: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'archLeadA' } } }],
+    wStop: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'archLeadA' } } }],
+    wInt: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'archLeadB' } } }],
+    // Multi-lead historical reference (parentSessionId=archLeadB, opening=archLeadA)
+    wMulti: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'archLeadA' } } }],
+    wStale: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'staleLead' } } }],
+    orphanNoParent: [{ role: 'user', content: 'unlinked historical text' }],
+    ambigOld: [assigned('otherB')],
+    ambigOldW: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'ambigOld' } } }],
+  };
+  f.queue = {
+    wErr: { active: false, phase: 'errored', queued_count: 0, queue: [] },
+    wStop: { active: false, phase: 'stopped', queued_count: 0, queue: [] },
+    wInt: { active: false, phase: 'interrupted', queued_count: 0, queue: [] },
+    wMulti: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    wStale: { active: false, phase: 'errored', queued_count: 0, queue: [] },
+    staleLead: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    orphanNoParent: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+    ambigOldW: { active: false, phase: 'completed', queued_count: 0, queue: [] },
+  };
+  f.digest = {
+    wErr: { phase: 'errored', error: 'Selected model is at capacity', queued_count: 0, pending_question: null },
+    wStop: { phase: 'stopped', queued_count: 0, pending_question: undefined },
+    wInt: { phase: 'interrupted', queued_count: 0, pending_question: null },
+    wMulti: { phase: 'idle', queued_count: 0, pending_question: null },
+    wStale: { phase: 'errored', error: 'old error', queued_count: 0, pending_question: null },
+    staleLead: { phase: 'finished', queued_count: 0, pending_question: null },
+  };
+  await f.run('read');
+  const res = await f.dismiss('bridge');
+  assert.equal(res.mode, 'archived', 'bridge with static historical remnants must archive cleanly');
+  assert.deepEqual(f.batches, [['doneChild', 'bridge']], 'must cascade unarchived done child + bridge only, never write old workers or stale-archived leads');
+}
+
+// Negative guards: genuine live/queued/waiting/pinned residual worker under archived or stale-archived lead MUST hard-block.
+for (const risk of ['running', 'queued', 'waiting', 'pinned', 'staleLeadRunning', 'staleWorkerWaiting']) {
+  const f = setup();
+  const isStaleCase = risk.startsWith('stale');
+  f.rows.push(
+    isStaleCase
+      ? f.task('histLead', { kind: undefined, status: 'active', section: undefined, phase: undefined, orcaRole: 'lead', userSendAt: null })
+      : f.task('histLead', { status: 'archived', section: 'archived', orcaRole: 'lead', userSendAt: null }),
+    f.task('histW', { kind: undefined, orcaRole: 'worker', status: 'active', section: undefined, phase: undefined, userSendAt: null })
+  );
+  f.messages = {
+    histLead: [assigned('main')],
+    histW: [{ role: 'user', agentMeta: { origin: { kind: 'orca', senderSessionId: 'histLead' } } }],
+  };
+  f.queue = {
+    histLead: { active: risk === 'staleLeadRunning', phase: risk === 'staleLeadRunning' ? 'running' : 'completed', queued_count: 0, queue: [] },
+    histW: {
+      active: risk === 'running',
+      phase: risk === 'running' ? 'running' : risk === 'queued' ? 'queued' : (risk === 'waiting' || risk === 'staleWorkerWaiting') ? 'waiting' : 'completed',
+      queued_count: risk === 'queued' ? 1 : 0,
+      queue: risk === 'queued' ? [{ queued_message_id: 'q1', position: 0, consuming: false }] : [],
+    },
+  };
+  f.digest = {
+    histLead: { phase: risk === 'staleLeadRunning' ? 'running' : 'finished', active: risk === 'staleLeadRunning', queued_count: 0, pending_question: null },
+    histW: {
+      phase: risk === 'running' ? 'running' : (risk === 'waiting' || risk === 'staleWorkerWaiting') ? 'waiting-answer' : 'finished',
+      active: risk === 'running',
+      queued_count: risk === 'queued' ? 1 : 0,
+      pending_question: (risk === 'waiting' || risk === 'staleWorkerWaiting') ? '确认继续？' : null,
+      pinned: risk === 'pinned',
+    },
+  };
+  await f.run('read');
+  const res = await f.dismiss('main');
+  assert.deepEqual(f.batches, [], 'must hard-block with zero writes: ' + risk);
+  assert.equal(res.code, 'UNVERIFIED', risk);
+  if (risk === 'pinned') assert.equal(res.reason, 'PINNED', risk);
+  else if (risk === 'waiting' || risk === 'staleWorkerWaiting') assert.equal(res.reason, 'PENDING_APPROVAL', risk);
+  else assert.equal(res.reason, 'ACTIVE_CHILDREN', risk);
+}
+console.log('v3.17.3 historical remnant & stale-archived bridge PASS: static errored/stopped/interrupted/multi-parent/stale-lead allow archive; running/queued/waiting/pinned hard-block');
