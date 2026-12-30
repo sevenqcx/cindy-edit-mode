@@ -6681,20 +6681,22 @@ async function boot() {
       setStudioTab('flow');
       if (flowController) flowController.injectSnapshotForTest(snap, opts);
     },
-    injectDemoDoc: (title, markdown) => {
+    injectDemoDoc: (title, content, kind = 'markdown') => {
+      const ext = kind === 'html' ? '.html' : '.md';
+      const fileName = title.endsWith(ext) ? title : `${title}${ext}`;
       state.activeDoc = {
-        path: `${title}.md`,
-        name: `${title}.md`,
-        kind: 'markdown',
-        content: markdown,
+        path: fileName,
+        name: fileName,
+        kind,
+        content,
         mtimeMs: Date.now(),
-        size: markdown.length,
+        size: content.length,
       };
       state.docs = [{ ...state.activeDoc, folder: '' }];
       updateDocTabCountBadge();
-      state.viewMode = 'md';
+      state.viewMode = kind === 'html' ? 'word' : 'md';
       state.mdSub = 'read';
-      state.mdDraft = markdown;
+      state.mdDraft = content;
       setStudioTab('doc');
       syncTriggerHeader();
       renderActiveDocument();

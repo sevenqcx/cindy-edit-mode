@@ -649,9 +649,72 @@ def worker_names(browser,width,theme):
     print('L2 names, old error reopen and single completion PASS',width,theme)
     page.close()
 
+def doc_layout_guard(browser):
+    chancery_html = (ui / 'chancery.html').read_text()
+    for width, theme in [(580, 'light'), (640, 'dark'), (760, 'light'), (760, 'dark')]:
+        page = browser.new_page(viewport={'width': width, 'height': 810}, color_scheme=theme, device_scale_factor=1.5)
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        page.set_default_timeout(4000)
+        page.route('**/*', shared['route'])
+        page.set_content('<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe src="https://studio.test/studio.html"></iframe>')
+        f = page.frames[1]
+        f.wait_for_function('!!window.__SIDECAR_STUDIO_TEST__')
+        f.evaluate('([name, content]) => window.__SIDECAR_STUDIO_TEST__.injectDemoDoc(name, content, "html")', ['chancery.html', chancery_html])
+        f.locator('#right-rail').wait_for(state='visible')
+        f.locator('.paper.html-paper .html-preview-shell').wait_for(state='visible')
+        metrics = f.evaluate("""()=>{
+          const vw = window.innerWidth;
+          const cs = el => getComputedStyle(el);
+          const stage = document.querySelector('#doc-stage-container');
+          const scroll = document.querySelector('#doc-scroll');
+          const paper = document.querySelector('.paper.html-paper');
+          const shell = document.querySelector('.html-preview-shell');
+          const rail = document.querySelector('#right-rail');
+          const rect = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width }; };
+          const railRect = rect(rail);
+          const railBtns = [...rail.querySelectorAll('button')].filter(b => b.offsetParent !== null).map(b => ({ id: b.id || b.textContent.trim(), ...rect(b) }));
+          const topBtns = [...document.querySelectorAll('.topbar button')].filter(b => b.offsetParent !== null).map(b => ({ id: b.id || b.textContent.trim(), ...rect(b) }));
+          return {
+            vw,
+            stageDir: cs(stage).flexDirection,
+            scrollBg: cs(scroll).backgroundColor,
+            paperBg: cs(paper).backgroundColor,
+            railBg: cs(rail).backgroundColor,
+            railRect,
+            railScrollWidth: rail.scrollWidth,
+            railClientWidth: rail.clientWidth,
+            scrollRect: rect(scroll),
+            paperRect: rect(paper),
+            shellRect: rect(shell),
+            railBtns,
+            topBtns,
+          };
+        }""")
+        assert not errors, errors
+        assert metrics['scrollBg'] == 'rgba(0, 0, 0, 0)', metrics
+        assert metrics['paperBg'] != 'rgba(0, 0, 0, 0)', metrics
+        assert metrics['railBg'] != 'rgba(0, 0, 0, 0)', metrics
+        expected_dir = 'column' if width <= 720 else 'row'
+        assert metrics['stageDir'] == expected_dir, (width, theme, metrics)
+        assert metrics['railRect']['left'] >= -0.5 and metrics['railRect']['right'] <= width + 0.5, (width, theme, metrics['railRect'])
+        assert metrics['railScrollWidth'] <= metrics['railClientWidth'] + 1, (width, theme, metrics['railScrollWidth'], metrics['railClientWidth'])
+        assert metrics['paperRect']['right'] <= width + 0.5, (width, theme, metrics['paperRect'])
+        assert metrics['shellRect']['right'] <= width + 0.5, (width, theme, metrics['shellRect'])
+        if expected_dir == 'row':
+            assert metrics['scrollRect']['right'] <= metrics['railRect']['left'] + 1, (width, theme, metrics['scrollRect'], metrics['railRect'])
+        assert len(metrics['railBtns']) >= 4, (width, theme, metrics['railBtns'])
+        for btn in metrics['railBtns']:
+            assert btn['left'] >= metrics['railRect']['left'] - 0.5 and btn['right'] <= metrics['railRect']['right'] + 0.5 and btn['right'] <= width + 0.5, (width, theme, btn, metrics['railRect'])
+        for btn in metrics['topBtns']:
+            assert btn['right'] <= width + 0.5, (width, theme, btn)
+        page.close()
+    print('Doc HTML preview mid-width & side-by-side layout guard PASS (580/640/760 light+dark)')
+
 if __name__ == '__main__':
     with sync_playwright() as pw:
         browser=pw.chromium.launch()
+        doc_layout_guard(browser)
         run_rounds(browser)
         for tail in ('receipt','worker','human'):
             run_rounds(browser,420 if tail=='human' else 1040,tail)
