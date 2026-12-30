@@ -49,18 +49,24 @@ export function createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,
   function drawer(node) {
     const m = mergeFor(node.sessionId);
     if (!m) return '';
-    const button = (action,text,row={},disabled=false) =>
-      '<button type="button" class="flow-act-btn" data-flow-action="merge-'+action+'" data-target="'+esc(m.target)+
-      '" data-id="'+esc(row.id||'')+'" '+(disabled || busy?'disabled':'')+'>'+esc(text)+'</button>';
+    const button = (action,text,row={}) =>
+      '<button type="button" class="wf-merge-action" data-flow-action="merge-'+action+'" data-target="'+esc(m.target)+
+      '" data-id="'+esc(row.id||'')+'" '+(busy?'disabled':'')+'>'+esc(text)+'</button>';
     const rows = m.rows.map(r=>{
       const title = r.title || t('受保护或未知来源','Protected or unknown');
-      const source = r.source ? '<button class="flow-act-btn wf-source" title="'+esc(title)+'" '+
-        jumpAttrs({sessionId:r.source},'cindy://session/'+r.source)+'>'+esc(title)+'</button>' : '<span class="wf-source">'+esc(title)+'</span>';
-      const actions = !r.rank ? '' : !r.canCancel ? '<span class="wf-meta-pill">'+t('受保护或投递中','Protected / sending')+'</span>' :
-        button('move',r.rank===1?t('已置顶','First'):r.canMove?t('置顶插队','Move first'):t('不可越过','Blocked'),r,!r.canMove)+
+      const source = r.source ? '<button type="button" class="wf-source" title="'+esc(title)+'" '+
+        jumpAttrs({sessionId:r.source},'cindy://session/'+r.source)+'>'+esc(title)+'</button>' :
+        '<span class="wf-source">'+esc(title)+'</span>';
+      const rank = r.done ? '✓' : r.rank ? '#'+r.rank : '<i class="wf-merge-dot"></i>';
+      const current = r.source && r.source===root() ?
+        '<span class="wf-merge-current">'+t('当前','Current')+'</span>' : '';
+      const actions = r.done ? t('已完成','Done') : !r.rank ?
+        '<span class="wf-merge-running">'+t('进行中','Running')+'</span>' :
+        !r.canCancel ? t('自动排队','Auto-queued') :
         button('cancel',t('撤回','Withdraw'),r);
-      return '<div class="wf-merge-row">'+source+'<span class="wf-meta-pill">'+label(r)+
-        (r.source===root()?t('（当前）',' (here)'):'')+'</span>'+actions+'</div>';
+      return '<div class="wf-merge-row"><span class="wf-merge-rank">'+rank+'</span>'+
+        '<div class="wf-merge-title">'+source+current+'</div>'+
+        '<div class="wf-merge-actions">'+actions+'</div></div>';
     }).join('');
     let footer = m.done ? button('preview',t('批量收起关联主对话','Review chats to close')) : '';
     if (confirmation?.target===m.target) {
@@ -76,7 +82,9 @@ export function createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,
           button('confirm',t('确认撤回','Confirm withdrawal'),row)+button('back',t('取消','Cancel'));
       }
     }
-    return '<section class="wf-merge"><strong class="flow-drawer-desc">'+t('合流队列','Shared queue')+'</strong>'+rows+footer+'</section>';
+    return '<section class="wf-merge"><strong class="wf-merge-heading">'+t('合流队列','Shared queue')+
+      '</strong><div class="wf-merge-list">'+rows+
+      (footer?'<div class="wf-merge-footer">'+footer+'</div>':'')+'</div></section>';
   }
   async function read(force=false) {
     if (!scope || busy || (!force && Date.now()-lastRead<4500)) return;
@@ -97,10 +105,10 @@ export function createOverviewView({state,esc,jumpAttrs,callTool,onToast,render,
     if (act==='cancel' && row?.canCancel) {confirmation={target,row}; render(); return;}
     const args={target,action:act};
     if (act==='complete' && confirmation?.target===target) args.choices=confirmation.choices;
-    else if (act==='confirm' || act==='move') {
-      const selected=act==='confirm'?confirmation?.row:row;
-      if (!selected || selected.id!==id || selected.source!==row?.source || selected.rank!==row?.rank) return;
-      Object.assign(args,{action:act==='confirm'?'cancel':'move',id,source:row.source,rank:row.rank});
+    else if (act==='confirm' && confirmation?.target===target) {
+      const selected=confirmation.row;
+      if (!row?.canCancel || !selected || selected.id!==id || selected.source!==row?.source || selected.rank!==row?.rank) return;
+      Object.assign(args,{action:'cancel',id,source:row.source,rank:row.rank});
     } else if (act!=='preview') return;
     confirmation=null;
     busy=true;

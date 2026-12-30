@@ -76,14 +76,13 @@ host=r"""()=>{
         const rows=id==='job'?queue:[];
         return reply({ok:true,session_id:id,phase:byId(id).phase,queued_count:rows.length,queue:rows});
       }
-      if(name==='move_session_queued_message'||name==='cancel_session_queued_message'){
+      if(name==='cancel_session_queued_message'){
         writes.push([name,a]);
         if(window.deny) return {isError:true};
         const i=queue.findIndex(x=>x.queued_message_id===a.queued_message_id);
-        const row=queue.splice(i,1)[0];
-        if(name.startsWith('move'))queue.unshift(row);
+        queue.splice(i,1);
         queue.forEach((x,i)=>x.position=i);
-        return reply({ok:true,position:0,cancelled:true});
+        return reply({ok:true,cancelled:true});
       }
       throw Error(name);
     }}
@@ -117,7 +116,9 @@ def run(browser,width,theme):
     f.locator('#flow-refresh-btn').click()
     f.locator('.wf-merge-label').first.wait_for()
     def shot(name):
-        if '--capture' in argv:
+        if '--capture' in argv or ('--drawers' in argv and name.startswith('drawer')):
+            if name.startswith('drawer'):
+                f.wait_for_function("document.querySelector('#toast').hidden")
             f.evaluate('Promise.all(document.getAnimations().filter(x=>x instanceof CSSTransition).map(x=>x.finished.catch(()=>{})))')
             page.screenshot(path=str(Path(__file__).parent.parent/'tests'/('overview-'+name+'.png')))
     assert f.locator('#wf-scope .studio-tab-dot').count()==1
@@ -187,29 +188,54 @@ def run(browser,width,theme):
     f.locator('[data-node-id=global-job]').click()
     f.locator('.wf-merge-row').first.wait_for()
     assert f.locator('.wf-merge-row').count()==3
-    if width==1040:shot('drawer')
-    if width==420:shot('drawer-narrow')
+    assert f.evaluate('''()=>{
+      const drawer=document.querySelector('.flow-drawer');
+      const rows=[...drawer.querySelectorAll('.wf-merge-row')];
+      const rect=e=>e.getBoundingClientRect();
+      const first=rect(rows[0].querySelector('.wf-source'));
+      const right=rect(rows[0].querySelector('.wf-merge-actions')).right;
+      return drawer.scrollWidth<=drawer.clientWidth &&
+        rect(drawer.querySelector('.flow-drawer-desc')).bottom<=rect(drawer.querySelector('.wf-merge')).top &&
+        rect(drawer.querySelector('.wf-merge')).bottom<=rect(drawer.querySelector('.flow-drawer-actions')).top &&
+        rows.every(r=>{
+          const el=r.querySelector('.wf-source'), style=getComputedStyle(el);
+          return rect(r).height===34 && r.scrollWidth<=r.clientWidth && rect(el).left===first.left &&
+            rect(r.querySelector('.wf-merge-actions')).right===right &&
+            style.backgroundColor==='rgba(0, 0, 0, 0)' && style.borderTopWidth==='0px' &&
+            style.fontSize==='12.5px' && style.textOverflow==='ellipsis';
+        });
+    }''')
+    if width==1040 and theme=='light':shot('drawer')
+    if width==420 and theme=='dark':shot('drawer-narrow')
+    assert f.locator('.wf-merge-rank').all_inner_texts()==['','#1','#2']
+    assert f.locator('.wf-merge-actions button').all_inner_texts()==['撤回','撤回']
+    assert f.locator('.wf-merge-current').count()==1
+    assert f.locator('.wf-merge-running').inner_text()=='进行中'
+    f.locator('.wf-source').nth(1).evaluate("e=>e.textContent='很长的来源标题'.repeat(24)")
+    assert f.locator('.wf-source').nth(1).evaluate('e=>e.scrollWidth>e.clientWidth && e.getBoundingClientRect().height<=34')
     f.locator('.wf-source').nth(1).click()
     f.wait_for_function("window.navTarget==='second'")
     f.locator('#wf-scope button').first.click()
     f.locator('[data-node-id=job]').click()
-    f.locator('[data-flow-action=merge-move]').last.click()
-    f.wait_for_function("document.querySelectorAll('.wf-source')[1]?.textContent==='豫东风物'")
+    assert f.locator('.wf-source').all_inner_texts()==['城市记忆 · 纪录片','非遗口述史','豫东风物']
+    assert f.evaluate('writes.length===0')
     f.evaluate('window.deny=true')
     f.locator('[data-flow-action=merge-cancel]').first.click()
     f.locator('[data-flow-action=merge-confirm]').click()
     f.wait_for_function("document.querySelector('#toast').textContent.includes('未能确认')")
-    assert f.evaluate('queue.length===2 && writes.length===2')
+    assert f.evaluate('queue.length===2 && writes.length===1')
     f.evaluate("window.deny=false;queue[0].source='user'")
     f.locator('#flow-refresh-btn').click()
-    f.wait_for_function("document.querySelector('.wf-merge')?.textContent.includes('受保护')")
-    assert f.locator('[data-flow-action=merge-move]').last.is_disabled()
+    f.wait_for_function("document.querySelector('.wf-merge')?.textContent.includes('自动排队')")
+    assert f.locator('.wf-merge-row').nth(1).locator('.wf-merge-actions button').count()==0
+    assert f.locator('.wf-merge-actions button').all_inner_texts()==['撤回']
+    assert f.evaluate("writes[0][0]==='cancel_session_queued_message'")
     f.evaluate('finish()')
     f.locator('#flow-refresh-btn').click()
-    f.locator('[data-flow-action=merge-preview]').click()
+    f.locator('.wf-merge-footer [data-flow-action=merge-preview]').click()
     confirm=f.locator('[data-flow-action=merge-complete]')
     confirm.wait_for()
-    assert f.evaluate('writes.length===2')
+    assert f.evaluate('writes.length===1')
     assert '非遗口述史' in f.locator('.wf-merge .flow-drawer-desc').last.inner_text()
     if width==1040:
         for change in ['worker','split']:
@@ -224,7 +250,7 @@ def run(browser,width,theme):
             }''',change)
             confirm.click()
             f.wait_for_function("document.querySelector('#toast').textContent.includes('0/2')")
-            assert f.evaluate('writes.length===2')
+            assert f.evaluate('writes.length===1')
             f.evaluate('''()=>{
               window.onDigest=null;
               if(meta.at(-1).id==='race')meta.pop();
@@ -235,7 +261,7 @@ def run(browser,width,theme):
             f.locator('[data-flow-action=merge-preview]').click()
             confirm.wait_for()
     confirm.click()
-    f.wait_for_function('writes.length===4')
+    f.wait_for_function('writes.length===3')
     assert f.evaluate("writes.slice(-2).map(x=>x[1])")==['second','third']
     if width==1040:
         f.evaluate('''()=>{
@@ -257,8 +283,8 @@ def run(browser,width,theme):
     assert not errors,errors
     print('PASS',width,theme,browser.version)
     page.close()
-def run_rounds(browser):
-    page=browser.new_page(viewport={'width':540,'height':760},device_scale_factor=1.5)
+def run_rounds(browser,width=540,tail=None):
+    page=browser.new_page(viewport={'width':width,'height':760},device_scale_factor=1.5)
     errors=[]
     page.on('pageerror',lambda e:errors.append(str(e)))
     page.set_default_timeout(5000)
@@ -266,12 +292,13 @@ def run_rounds(browser):
     page.set_content('<style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style><iframe src="https://studio.test/studio.html"></iframe>')
     f=page.frames[1]
     f.wait_for_function('!!window.__SIDECAR_STUDIO_TEST__')
-    f.evaluate(r"""()=>{
+    f.evaluate(r"""tail=>{
       const root='main',job='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
       const listeners=[],replies=new Map();
       let serial=0;
       const rows=[{id:root,title:'城市记忆 · 纪录片',orcaRole:'lead'},{id:job,title:'字幕校对',parentSessionId:root}]
         .map(x=>({...x,kind:'task',status:'active',phase:'running',source:'desktop',lastActivityAt:new Date().toISOString()}));
+      if(tail)delete rows[1].parentSessionId;
       const turn=(text,meta={})=>({id:'turn-'+(++serial),role:'user',createdAt:new Date(Date.now()-50000+serial*100).toISOString(),
         content:{text},agentMeta:{autoReviewUserText:text,delivery:'turn',...meta}});
       const order=()=>turn('复核人名',{origin:{kind:'session',senderSessionId:root},
@@ -283,6 +310,9 @@ def run_rounds(browser):
         messages[job].push(order(),turn('补查时间码'),
           turn('复核结果',{origin:{kind:'orca',reportOutcome:'done'},autoReviewUserText:{kind:'delegated-continuation'}}));
         messages[job].push(order());
+        if(tail==='human')messages[job].push(turn('人工追问'));
+        if(tail==='receipt')messages[job].push(turn('回执',{origin:{kind:'session',senderSessionId:'review',dispatchReceipt:{status:'done'}}}));
+        if(tail==='worker')messages[job].push(turn('校验完成',{origin:{kind:'orca',senderSessionId:'review',reportOutcome:'done'}}));
         for(const sessionId of [root,job])listeners.forEach(fn=>fn({type:'event',name:'did-message-created',data:{sessionId,role:'user'}}));
       };
       const result=structuredContent=>({structuredContent});
@@ -307,7 +337,7 @@ def run_rounds(browser):
         replies.set(callId,resolve);
         listeners.forEach(fn=>fn({type:'tool-call',tool,args,callId}));
       });
-    }""")
+    }""",tail)
     f.add_script_tag(content=(ui.parent/'main.js').read_text())
     f.locator('#flow-refresh-btn').click()
     lead=f.locator('.wf-lead-card .wf-meta-pill')
@@ -317,23 +347,29 @@ def run_rounds(browser):
     f.evaluate('followUps()')
     f.locator('#flow-refresh-btn').click()
     f.wait_for_function("document.querySelector('.wf-lead-card .wf-meta-pill')?.innerText==='第 8 轮'")
-    assert job.inner_text()=='第 4 轮',job.inner_text()
-    if '--capture' in argv:
+    expected='第 5 轮' if tail=='human' else '第 4 轮'
+    assert job.inner_text()==expected,job.inner_text()
+    if '--capture' in argv and not tail:
         page.screenshot(path=str(ui.parent.parent/'tests'/'overview-rounds.png'))
     f.locator('.wf-card').first.dblclick()
-    assert f.locator('.wf-feed-head .wf-meta-pill').inner_text()=='第 4 轮'
+    assert f.locator('.wf-feed-head .wf-meta-pill').inner_text()==expected
     f.locator('[data-flow-action=close-feed]').click()
     f.locator('#wf-scope button').last.click()
     f.wait_for_function("document.querySelector('[data-node-id=global-main] .wf-meta-pill')?.innerText==='第 8 轮'")
-    assert f.locator('[data-feed-session^=bbbb] .wf-meta-pill').first.inner_text()=='第 4 轮'
+    assert f.locator('[data-feed-session^=bbbb] .wf-meta-pill').first.inner_text()==expected
+    assert f.locator('.wf-global .wf-wires-svg > *').count()==1
+    f.locator('.wf-global [data-feed-session^=bbbb]').dblclick()
+    assert f.locator('.wf-feed-head .wf-meta-pill').inner_text()==expected
     assert not errors,errors
-    print('Chromium rounds PASS: 1 → 8 lead, 1 → 4 ticket on current, global and ticket feed')
+    print('Chromium rounds PASS',width,tail,'lead 8, ticket current/global/feed',expected)
     page.close()
 
 with sync_playwright() as pw:
     browser=pw.chromium.launch()
     run_rounds(browser)
-    for width,theme in [(1040,'light'),(540,'light'),(420,'dark'),(480,'light')]:
+    for tail in ('receipt','worker','human'):
+        run_rounds(browser,420 if tail=='human' else 1040,tail)
+    for width,theme in [(1040,'light'),(420,'dark'),(1040,'dark'),(420,'light'),(540,'light'),(480,'light')]:
         run(browser,width,theme)
     if '--preview' in argv:
         # Self-contained local file. The SDK and all task data are synthetic.
@@ -350,5 +386,11 @@ with sync_playwright() as pw:
         page.locator('.wf-forest .wf-approve-seal').wait_for(timeout=4000)
         page.locator('[data-node-id=global-job]').click()
         assert page.locator('.wf-merge-row').count()==3
+        assert page.locator('.wf-merge-actions button').all_inner_texts()==['撤回','撤回']
+        page.locator('[data-flow-action=merge-cancel]').last.click()
+        assert page.evaluate('writes.length===0')
+        page.locator('[data-flow-action=merge-confirm]').click()
+        page.wait_for_function("queue.length===1 && document.querySelectorAll('.wf-merge-row').length===2")
+        assert page.evaluate("writes.length===1 && writes[0][0]==='cancel_session_queued_message' && queue[0].source_label==='second'")
         print('Offline preview PASS',dest)
     browser.close()

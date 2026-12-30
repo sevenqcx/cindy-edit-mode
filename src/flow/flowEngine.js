@@ -1,5 +1,5 @@
 import { safeBase, toolInput, visibleText } from './feedText.js';
-import { createOverview } from './overview.js';
+import { createOverview, dispatchSource } from './overview.js';
 // Real-time Orca & Subagent Workflow Backend Engine for Sidecar Studio v3.0.0.
 // Runs inside Cindy plugin sandbox main.js (and supports dependency injection for Node tests).
 
@@ -5578,7 +5578,8 @@ export function createFlowEngine(deps = {}) {
   const overviewRoundCache = new BoundedMap(256);
   async function overviewRounds(node, meta, force) {
     const sid = node.sessionId;
-    const human = node.kind === 'session' && !meta.parentSessionId;
+    // Card layout can change with the latest sender. Counting identity cannot.
+    const human = !node.ticketOrigin && !meta.parentSessionId && !isOrcaMember(meta);
     const stamp = JSON.stringify([human,meta.latestInputId ||
       [meta.userSendAt,meta.messageCount,meta.lastActivityAt,revisionFor(sid)]]);
     const old = overviewRoundCache.get(sid);
@@ -5613,6 +5614,11 @@ export function createFlowEngine(deps = {}) {
 
   const handleFlowOverview = createOverview({
     overviewRounds,
+    async firstDispatch(id) {
+      const first = await openingMessage(id);
+      if (!isDispatchTurn(first) || !['session','ticket'].includes(first.agentMeta?.origin?.kind)) return '';
+      return dispatchSource(first);
+    },
     read: (tool,args) => hostCall('cindy_helper',tool,args),
     write: (tool,args) => getCindy().host.call('cindy_helper',tool,args),
     phase: mapPhaseString, limited: mapLimited, now: getNow,

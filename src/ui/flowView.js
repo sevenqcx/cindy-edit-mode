@@ -1748,6 +1748,8 @@ export function createFlowViewController({
     const rawLogs = detail?.rawLogs || node.rawLogs || [];
     const sessionUrl = detail?.sessionUrl || node.sessionUrl || '';
     const reworkNote = node.reworkSummary || '';
+    const mergeDrawer = overview.drawer(node);
+    const description = '<div class="flow-drawer-desc">'+esc(summary)+'</div>';
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
     const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
 
@@ -1765,9 +1767,9 @@ export function createFlowViewController({
           </div>
           <button type="button" class="flow-icon-btn" data-flow-action="close-drawer" aria-label="Close">${uiIcon('close', 13)}</button>
         </div>
-        ${overview.drawer(node)}
+        ${mergeDrawer ? description : ''}
         ${renderApprovalBlock(node, { inModal: false, extraSource: detail, sessionUrl })}
-        <div class="flow-drawer-desc">${esc(summary)}</div>
+        ${mergeDrawer || description}
         ${reworkNote ? `<div class="flow-drawer-note"><strong>${esc(txt.reworkPrefix)}</strong>${esc(reworkNote)}</div>` : ''}
         <div class="flow-drawer-actions">
           ${node.kind === 'lead' ? `

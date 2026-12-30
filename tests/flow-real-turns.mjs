@@ -75,3 +75,23 @@ messages.get(root).push(human());
 engine.handleHostEvent({name:'did-message-created',data:{sessionId:root,role:'user'}});
 assert.equal((await snapshot()).lead.roundCount,9);
 console.log('Real turn shapes PASS: first round, 8→9 human, 7 ticket, legacy request, scheduled inputs, receipts and Orca direction');
+
+// The last user-shaped input is not proof of ticket ownership. Use the first
+// verified assignment even when the session index omits parentSessionId.
+delete sessions[1].parentSessionId;
+const base=[delegated(),human(),delegated(),delegated()];
+for (const [last,count] of [
+  [turn('已完成',{origin:{kind:'session',senderSessionId:child,dispatchReceipt:{status:'done'}}}),4],
+  [orca('worker'),4],
+  [human(),5]
+]) {
+  messages.set(job,[...base,last]);
+  engine.handleHostEvent({name:'did-message-created',data:{sessionId:job,role:'user'}});
+  const v=await overview();
+  assert.equal(card(v,job).kind,'ticket');
+  assert.equal(card(v,job).roundCount,count);
+  assert.equal(v.links.filter(([a,b])=>a==='global-'+root && b==='global-'+job).length,1);
+  assert.equal(v.merges.length,0);
+  assert.equal((await feed(job)).roundCount,count);
+}
+console.log('Parentless ticket PASS: historical first assignment, receipt, Worker report and human follow-up');

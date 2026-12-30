@@ -10,7 +10,7 @@ export function dispatchSource(message) {
   const meta = message?.agentMeta, o = meta?.origin;
   if (!['session','orca','ticket'].includes(o?.kind) || meta.scheduled || meta.isScheduled || meta.cron || meta.timer ||
       meta.receipt_status || o.receipt_status || message.content?.receipt_status || meta.dispatchReceipt || o.dispatchReceipt ||
-      o.reportOutcome || o.reportSummary || o.role === 'worker' || o.orcaRole === 'worker') return '';
+      o.reportOutcome || o.reportSummary || message.content?.orcaSource === 'worker' || o.role === 'worker' || o.orcaRole === 'worker') return '';
   return o.senderSessionId || o.leadSessionId || o.sessionId || '';
 }
 
@@ -18,7 +18,6 @@ export function queueRows(q, index) {
   if (!Array.isArray(q?.queue) || q.ok === false || q.queued_count !== q.queue.length) return null;
   const ids = new Set(q.queue.map(x=>x.queued_message_id));
   if (ids.size!==q.queue.length || q.queue.some(x=>!x.queued_message_id)) return null;
-  let blocked = !!(q.queue_block || q.queue_paused || q.queue_stall);
   return [...q.queue].sort((a,b) => a.position - b.position).map((x,i) => {
     const source = x.source === 'session' ? x.source_label : '';
     const known = local(source) && index.has(source) && source !== q.session_id;
@@ -26,9 +25,8 @@ export function queueRows(q, index) {
       typeof x.queued_message_id === 'string' && !!x.queued_message_id;
 
     const canCancel = !!(known && valid && !q.queue_block && !q.queue_paused && !q.queue_stall && x.can_cancel !== false);
-    if (!canCancel || x.can_move === false) blocked = true;
     return { source:known ? source : '', title:known ? index.get(source).title : '',
-      id:x.queued_message_id, rank:i+1, canCancel, canMove:!blocked && i>0 };
+      id:x.queued_message_id, rank:i+1, canCancel };
   });
 }
 
@@ -65,7 +63,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ overviewRounds, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -89,7 +87,7 @@ export function createOverview({ overviewRounds, read, write, phase, pending, re
     return rows;
   }
   const sessionQuery={limit:200,time_field:'activity',order:'desc',include_deleted:false};
-  async function collect(strict = false) {
+  async function collect(strict = false, display = false) {
     await refresh(strict);
     const tasks = await list('list_tasks','tasks',{view:'all',limit:100});
     const index = new Map(tasks.filter(t => local(t.id) && available(t) && ['task','companion'].includes(t.kind)).map(t => [t.id,t]));
@@ -198,6 +196,30 @@ export function createOverview({ overviewRounds, read, write, phase, pending, re
       const rows = [...sent].filter(id=>index.has(id)).reverse().map(source=>({source,title:index.get(source).title,done:true}));
       if (rows.length>=2 || (strict && sent.size>=2)) merges.push({target,rows,done:true});
     }
+    // A receipt, Worker report or human follow-up carries no live sender.
+    // Recover the original ticket identity for display only. Never manufacture
+    // an executing queue row, a cancellation right or a completion candidate.
+    if (display) {
+      const incoming = new Set(edges.map(([,child])=>child));
+      const ancestry = await limited([...active], async id=>{
+        const t=index.get(id);
+        if (t.orcaRole==='worker' || t.companion?.role==='canonical') return null;
+        const parent=t.parentSessionId || await firstDispatch(id);
+        return local(parent) && parent!==id ? {id,parent} : null;
+      });
+      for (const {id,parent} of ancestry.filter(Boolean)) {
+        nodes.get(id).ticketOrigin=true;
+        if (!incoming.has(key(id)) && index.has(parent)) {
+          active.add(parent);
+          edges.push([key(parent),key(id)]);
+          const p=nodes.get(parent);
+          if (!live(p.phase)) {
+            p.phase=nodes.get(id).phase==='queued' ? 'queued' : 'running';
+            p.isCoordinating=true;
+          }
+        }
+      }
+    }
     const visible = [...active].map(id=>nodes.get(id));
     for (const refs of shared.values()) {
       const items=[...refs.values()];
@@ -206,7 +228,7 @@ export function createOverview({ overviewRounds, read, write, phase, pending, re
         approvalGroup:true, pendingInteractions:items});
     }
     const children = new Set(edges.map(([,child])=>child));
-    for (const n of visible) if (!children.has(n.id) && n.kind==='ticket') n.kind='session';
+    for (const n of visible) if (!n.ticketOrigin && !children.has(n.id) && n.kind==='ticket') n.kind='session';
     return {index,active,view:{nodes:visible,merges,partial,...overviewLayout(visible,edges)}};
   }
 
@@ -291,7 +313,7 @@ export function createOverview({ overviewRounds, read, write, phase, pending, re
     if (action === 'read') {
       if (busy) return fail();
       if (!args.force && cached && now()-cached.at<5000) return reply(cached.view);
-      if (!updating) updating = collect().then(async ({view,index}) => {
+      if (!updating) updating = collect(false,true).then(async ({view,index}) => {
         await limited(view.nodes.filter(n=>n.sessionId),async node=>{
           Object.assign(node,await overviewRounds(node,index.get(node.sessionId),args.force));
         });
@@ -330,21 +352,20 @@ export function createOverview({ overviewRounds, read, write, phase, pending, re
         if (done.length===plan.choices.length) recent.delete(target);
         return reply({done});
       }
-      if (!['move','cancel'].includes(action) || !local(args.source) || !id) return fail();
+      if (action!=='cancel' || !local(args.source) || !id) return fail();
       const old = cached?.view.merges.find(m=>m.target===target)?.rows.find(x=>x.id===id);
       if (!old || old.source!==args.source || old.rank!==args.rank) return fail();
       const {view,index} = await collect();
       if (view.partial || !index.get(target)?.verified) return fail();
       const row = view.merges.find(m=>m.target===target)?.rows.find(x=>x.id===id);
-      if (!row || row.source!==old.source || row.rank!==old.rank || !(action==='move'?row.canMove:row.canCancel)) return fail();
+      if (!row || row.source!==old.source || row.rank!==old.rank || !row.canCancel) return fail();
       const fresh=await must('list_session_queue',{session_id:target});
       const control=queueRows(fresh,index)?.find(x=>x.id===id);
       if (fresh.session_id!==target || !control || control.source!==old.source || control.rank!==old.rank ||
-          !(action==='move'?control.canMove:control.canCancel)) return fail();
-      const raw = await write(action+'_session_queued_message',{session_id:target,queued_message_id:id,
-        ...(action==='move'?{position:0}:{})});
+          !control.canCancel) return fail();
+      const raw = await write('cancel_session_queued_message',{session_id:target,queued_message_id:id});
       const result = raw?.structuredContent || JSON.parse(raw?.content?.[0]?.text || '{}');
-      return !raw?.isError && result.ok!==false && (action==='move'?result.position===0:result.cancelled===true)
+      return !raw?.isError && result.ok!==false && result.cancelled===true
         ? reply({changed:true}) : fail();
     } catch { return fail(); }
     finally { busy=false; cached=null; }

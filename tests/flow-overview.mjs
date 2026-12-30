@@ -74,17 +74,20 @@ function setup(){
   const idx=new Map(f.tasks.map(t=>[t.id,t]));
   for(const patch of [{consuming:true},{source:'user'},{source:'orca'},{source:'plugin'},{protected:true},{held:true},{source_label:'remote::b'}]){
     const rows=queueRows({queue:[{...f.queue[0],...patch},f.queue[1]],queued_count:2},idx);
-    assert(!rows[0].canCancel && !rows[1].canMove);
+    assert(!rows[0].canCancel && rows[1].canCancel);
   }
 }
 const args={id:'q1',source:'c',rank:2};
-for(const op of ['move','cancel']){
+{
+  const actions=manifest.tools.find(t=>t.name==='flow_overview').parameters.properties.action.enum;
+  assert.deepEqual(actions,['read','cancel','preview','complete']);
   const f=setup();
   await f.run('read');
-  assert.equal((await f.run(op,args)).changed,true);
-  assert.equal(f.writes[0][0],op+'_session_queued_message');
-  assert.equal(f.writes[0][1].queued_message_id,'q1');
-  assert.equal(f.writes[0][1].position,op==='move'?0:undefined);
+  assert((await f.run('move',args)).code);
+  assert.deepEqual(f.writes,[]);
+  await f.run('read');
+  assert.equal((await f.run('cancel',args)).changed,true);
+  assert.deepEqual(f.writes,[['cancel_session_queued_message',{session_id:'job',queued_message_id:'q1'}]]);
 }
 for(const patch of [{consuming:true},{source:'user'},{source_label:'b'},{protected:true},{position:4},{can_cancel:false}]){
   const f=setup();
