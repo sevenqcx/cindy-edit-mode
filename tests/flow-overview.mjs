@@ -87,7 +87,7 @@ function setup(){
 const args={id:'q1',source:'c',rank:2};
 {
   const actions=manifest.tools.find(t=>t.name==='flow_overview').parameters.properties.action.enum;
-  assert.deepEqual(actions,['read','cancel','preview','complete','dismiss']);
+  assert.deepEqual(actions,['read','cancel','preview','complete','dismiss','canvas']);
   const f=setup();
   await f.run('read');
   assert((await f.run('move',args)).code);

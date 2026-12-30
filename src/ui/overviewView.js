@@ -13,7 +13,7 @@ export function overviewWires(view, boxes) {
   });
 }
 
-export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail}) {
+export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail,watchCanvas}) {
   const scope = document.getElementById?.('wf-scope');
   const t = (zh,en)=>String(getLocale?.()).startsWith('en') ? en : zh;
   let generation=0, busy=false, confirmation=null, lastRead=0, reveal=false;
@@ -222,6 +222,7 @@ export function createOverviewView({state,esc,jumpAttrs,uiIcon,roundLabel,callTo
     const next=btn===scope.lastElementChild;
     if (next===!!state.global) return;
     state.global=next;
+    watchCanvas?.();
     state.globalExpanded.clear();
     state.orderLocked=true;
     reveal=next;

@@ -7,6 +7,12 @@ from playwright.sync_api import sync_playwright
 shared=run_path(str(Path(__file__).with_name('test-workflow-browser.py')))
 ui=shared['ui']
 host=r"""()=>{
+  const origFetch=window.fetch;
+  window.fetch=async (url,opts)=> {
+    if(url!=='/kv')return origFetch(url,opts);
+    if(opts?.method==='PUT')window.savedKv=JSON.parse(opts.body);
+    return Response.json(window.savedKv || {});
+  };
   const handlers=[], replies=new Map();
   let seq=0;
   window.writes=[];

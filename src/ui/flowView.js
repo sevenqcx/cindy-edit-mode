@@ -1,3 +1,4 @@
+import { sharedCanvas } from './sharedCanvas.js';
 import { workerName } from '../flow/workerName.js';
 import { GLOBAL_KEY, globalCanvas, revealAncestors } from '../flow/globalCanvas.js';
 import { summarizeFeed } from '../flow/feedText.js';
@@ -715,7 +716,18 @@ export function createFlowViewController({
   const listen = (target, type, fn, options) =>
     target.addEventListener(type, fn, { ...options, signal: listeners.signal });
   const overview = createOverviewView({state,esc,jumpAttrs,uiIcon,
-    roundLabel:n=>formatRoundLabel(n.roundCount,Boolean(n.roundCountAtLeast),tr()),callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail});
+    roundLabel:n=>formatRoundLabel(n.roundCount,Boolean(n.roundCountAtLeast),tr()),callTool,onToast,render,getLocale,refreshSnapshot,listen,stageEl,clearDetail,watchCanvas});
+  const syncCanvas=sharedCanvas({callTool,store:dismissStore,key:GLOBAL_KEY,source:globalOnly?'main':'sidebar',
+    readOrder:readSavedOrder,writeOrder:writeSavedOrder,render,
+    visible:()=>state.global && state.active && !document.hidden,
+    onError:()=>onToast(overview.t('全局画布同步失败，请刷新重试','Canvas sync failed. Refresh to retry.'))});
+  let canvasTimer;
+  function watchCanvas() {
+    clearInterval(canvasTimer);
+    if (!state.global || !state.active || document.hidden) return;
+    void syncCanvas();
+    canvasTimer=setInterval(()=>syncCanvas(),900);
+  }
   function clearDetail() {
     clearTimeout(detailTimer);
     detailGeneration++;
@@ -1801,7 +1813,7 @@ export function createFlowViewController({
             </button>
           ` : ''}
           ${node.kind !== 'lead' && !node.approvalGroup ? `
-            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(txt.btnDismissTip)}">
+            <button type="button" class="flow-act-btn wf-drawer-dismiss-btn" data-flow-action="dismiss-node" data-dismiss-node-id="${esc(node.id)}" title="${esc(state.global ? overview.t('收起至已收尾。符合条件的完工工单和无主停摆任务会同时尝试归档','Hide in Completed and attempt to archive eligible finished tickets or stopped orphan tasks.') : txt.btnDismissTip)}">
               <span>${esc(txt.btnDismiss)}</span>
             </button>
           ` : ''}
@@ -2330,7 +2342,19 @@ export function createFlowViewController({
   function renderGlobal(width) {
     const raw=state.overview;
     onOverview?.(raw);
-    const {snapshot,wokenIds}=dismissStore.applyToSnapshot(GLOBAL_KEY,{workers:raw?.nodes || [],wrappedWorkers:[]});
+    const previous=dismissStore.readMap(GLOBAL_KEY);
+    const {snapshot,wokenIds,nextDismissedMap,watermarkUpdated}=dismissStore.applyToSnapshot(GLOBAL_KEY,{workers:raw?.nodes || [],wrappedWorkers:[]});
+    if (wokenIds.length || watermarkUpdated) {
+      const observed={},dismissed={},wake={};
+      for (const [id,r] of Object.entries(previous)) {
+        if (!nextDismissedMap[id]) wake[id]=r.dismissedAt;
+        else if (JSON.stringify(r)!==JSON.stringify(nextDismissedMap[id])) {
+          observed[id]=r.dismissedAt;
+          dismissed[id]=nextDismissedMap[id];
+        }
+      }
+      void syncCanvas({wake,dismissed,observed});
+    }
     for (const id of wokenIds) revealAncestors(id,raw.links,state.globalExpanded);
     const view=raw && globalCanvas(raw,snapshot.workers,state.globalExpanded,readSavedOrder(GLOBAL_KEY));
     const nodes=view?.nodes || [];
@@ -2890,6 +2914,7 @@ export function createFlowViewController({
       if (from<0 || to<0 || from===to) return;
       ids.splice(to,0,...ids.splice(from,1));
       writeSavedOrder(GLOBAL_KEY,ids);
+      void syncCanvas({order:ids});
       render();
       return;
     }
@@ -3376,16 +3401,24 @@ export function createFlowViewController({
         if (!target || original.approvalGroup) return;
         const at=Date.now();
         let mode, message=txt.dismissedToast;
-        if (!state.overview.partial && !original.archived && original.phase==='done' &&
-            ['ticket','session'].includes(original.kind) && original.lastActivityAt) {
+        const orphan=['error','interrupted','stopped'].includes(original.phase) &&
+          ['worker','session','ticket'].includes(original.kind);
+        if (orphan) message=overview.t('仅在画布收起，未能确认已无上级和待处理事项','Hidden only. Could not verify orphan status and inactivity.');
+        if (!state.overview.partial && !original.archived && original.lastActivityAt &&
+            (orphan || (original.phase==='done' && ['ticket','session'].includes(original.kind)))) {
           dismissing.add(target);
+          let result;
           try {
-            const result=await callTool('flow_overview',{action:'dismiss',target,id:String(original.lastActivityAt)});
+            result=await callTool('flow_overview',{action:'dismiss',target,id:String(original.lastActivityAt)});
             if (['archived','handled'].includes(result?.mode)) mode=result.mode;
           } catch {} finally { dismissing.delete(target); }
-          message=mode==='archived' ? txt.archivedToast : mode==='handled' ? txt.handledToast : txt.localToast;
+          if (mode==='archived') message=orphan ? overview.t('已收起并自动归档无主停摆任务','Hidden and archived the stopped orphan task.') : txt.archivedToast;
+          else if (mode==='handled') message=txt.handledToast;
+          else if (result?.code==='HOST_REFUSED') message=overview.t('已收起，宿主未确认归档','Hidden. Host did not confirm archival.');
+          else if (!orphan || result?.code!=='UNVERIFIED') message=txt.localToast;
         }
-        dismissStore.dismissNode(GLOBAL_KEY,original,at,mode,true);
+        const record=dismissStore.dismissNode(GLOBAL_KEY,original,at,mode,true);
+        void syncCanvas({dismissed:{[nid]:record}});
         if (!state.global) return;
         if (state.selectedNodeId===nid) { clearDetail(); state.selectedNodeId=null; }
         render();
@@ -3439,6 +3472,7 @@ export function createFlowViewController({
       if (state.global) {
         const archived=dismissStore.readMap(GLOBAL_KEY)[nid]?.card?.archived;
         if (dismissStore.restoreNode(GLOBAL_KEY,nid)) {
+          void syncCanvas({dismissed:{[nid]:dismissStore.readMap(GLOBAL_KEY)[nid]}});
           revealAncestors(nid,state.overview?.links || [],state.globalExpanded);
           state.wrappedDrawerOpen=false;
           render();
@@ -4073,6 +4107,7 @@ export function createFlowViewController({
   listen(document, 'keydown', onGlobalKeydown);
 
   function onVisibilityOrFocus() {
+    watchCanvas();
     if (!state.active || document.hidden) return;
     resetPollBackoff({ immediate: true, force: false });
   }
@@ -4082,6 +4117,7 @@ export function createFlowViewController({
   return {
     setActive(isActive) {
       state.active = Boolean(isActive);
+      watchCanvas();
       stageEl.hidden = !state.active;
       if (!state.active) {
         overview.clear();
@@ -4104,6 +4140,7 @@ export function createFlowViewController({
       if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
       if (changed) {
         state.global=false;
+        watchCanvas();
         overview.clear();
         state.selectedSessionId = '';
         state.activeRootSessionId = '';
@@ -4138,6 +4175,7 @@ export function createFlowViewController({
       if (changed || (nextDir && !state.selectedSessionId)) state.workingDir = nextDir;
       if (changed) {
         state.global=false;
+        watchCanvas();
         overview.clear();
         state.selectedNodeId = null;
         state.selectedDetail = null;
@@ -4189,6 +4227,7 @@ export function createFlowViewController({
       render();
     },
     dispose() {
+      clearInterval(canvasTimer);
       state.active = false;
       listeners.abort();
       invalidateContext();

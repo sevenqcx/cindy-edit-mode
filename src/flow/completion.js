@@ -51,3 +51,33 @@ export function completionReceipt(raw, sid) {
       !['handled', 'archived'].includes(row.mode)) return { code: 'UNKNOWN' };
   return { mode: row.mode };
 }
+
+// Separate from successful completion. Only an explicit global dismissal can
+// request this check. Idle alone (including a missing runtime) never qualifies.
+const stopped = new Set(['errored','error','failed','stopped','interrupted','terminated','aborted','cancelled','canceled']);
+function unsafe(r) {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return true;
+  return r.remote || r.orcaRemoteLead || r.orcaRemoteWorker || r.deviceId || r.isCanonicalCompanion || r.companion?.role==='canonical' || r.taskKind==='companion' ||
+    r.task_kind==='companion' || r.kind==='companion' || r.isCurrent || r.is_current ||
+    r.isCurrentSession || r.archived || r.deleted || r.shared_task || r.running || r.active ||
+    r.currentTurnActive || r.current_turn_active || r.toolInFlight || r.tool_in_flight || r.waiting || r.pending_question || r.pendingQuestion ||
+    r.pendingApprovals?.length || r.pending_approvals?.length || r.pendingApproval || r.pending_approval || r.pendingInteractions?.length || r.pending_interactions?.length ||
+    r.queue_block || r.queue_stall || r.queue_paused || r.queuePaused || r.graceful_stop_state ||
+    (r.status && !['active','idle'].includes(r.status) && !stopped.has(r.status)) ||
+    r.hasChildren || r.children?.length || r.active_children || r.queuedCount || r.queued_count ||
+    [r.phase,r.ownPhase,r.own_phase,r.runtimeState,r.runtime_state].some(p=>p && p!=='idle' && !stopped.has(p)) ||
+    [r.activity,r.state].some(x=>x && unsafe(x));
+}
+
+export function safeOrphanRuntime(id, digest, queue) {
+  return digest?.session_id===id && queue?.session_id===id &&
+    stopped.has(digest.phase) && digest.pending_question===null &&
+    digest.queued_count===0 && queue.active===false && !!queue.phase && queue.queued_count===0 &&
+    Array.isArray(queue.queue) && !queue.queue.length && !unsafe(digest) && !unsafe(queue);
+}
+
+export function safeOrphanIdentity(row) {
+  return !unsafe(row) && row.status==='active' && !row.remote && !row.deviceId &&
+    !['scheduler','plugin-page','shared'].includes(row.source) &&
+    !(row.source==='bot' && row.companion?.role!=='clone');
+}

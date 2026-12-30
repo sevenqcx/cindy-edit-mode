@@ -1,13 +1,13 @@
 import { parseWorkerTitle } from './workerName.js';
 // Only host identity metadata establishes a link. Never parse a title or message body.
-import { completionReceipt, isFinishedNode } from './completion.js';
+import { safeOrphanIdentity, safeOrphanRuntime, completionReceipt, isFinishedNode } from './completion.js';
 
 const local = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
 const available = x => x && !x.archived && !['deleted','archived'].includes(x.status);
 const key = n => 'global-' + n;
 const workerSession = t => t.orcaRole==='worker' || (t.taskKind || t.task_kind)==='orca_worker';
 const stampMs = value => typeof value==='number' ? value : Date.parse(value) || 0;
-const live = p => ['running','queued','waiting','error','needs_fix'].includes(p);
+const live = p => ['running','queued','waiting','error','needs_fix','stopped','interrupted'].includes(p);
 
 export function dispatchSource(message) {
   const meta = message?.agentMeta, o = meta?.origin;
@@ -66,7 +66,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ orphanProtected, completionConflict, partnerName, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -339,6 +339,75 @@ export function createOverview({ completionConflict, partnerName, overviewRounds
     return {target,choices,stamp:index.get(target).lastActivityAt};
   }
 
+  async function dismissOrphan(node) {
+    const target=node.sessionId, epoch=generation();
+    const blocked={code:'UNVERIFIED'};
+    const args={session_id:target};
+    const current=()=>local(foreground()) && foreground()!==target && generation()===epoch;
+    if (!current() || node.groupedApproval || node.pendingInteractions?.length ||
+        node.isCoordinating || cached.view.links.some(pair=>pair.includes(node.id))) return blocked;
+    // Use the unfiltered host indexes, including quiet parents and hidden
+    // children. The digest on some hosts omits the archived flag.
+    const [sessions,tasks,children,history]=await Promise.all([
+      list('list_sessions','sessions',sessionQuery),
+      list('list_tasks','tasks',{view:'all',limit:100}),
+      list('list_tasks','tasks',{view:'all',origin_session_id:target,limit:100}),
+      list('get_chat_history','messages',{session_ids:[target],roles:['user'],
+        order:'asc',limit:100,include_rewound:false,include_full_history:false}),
+      refresh(true)
+    ]);
+    const matches=sessions.filter(x=>x.id===target);
+    const t=matches[0], task=tasks.find(x=>x.id===target);
+    if (matches.length!==1 || !safeOrphanIdentity(t) || orphanProtected(t) || pending(t).length ||
+        (task && (!safeOrphanIdentity({...t,...task}) || pending(task).length || partnerName(task))) ||
+        Math.max(stampMs(t.lastActivityAt),stampMs(task?.lastActivityAt))!==node.lastActivityAt ||
+        children.some(available) || tasks.filter(x=>x.id===target).length>1) return blocked;
+    const parents=x=>[x?.parentSessionId,x?.parent_session_id,x?.orcaLeadSessionId,
+      x?.originSessionId,x?.origin_session_id,x?.leadSessionId].filter(Boolean);
+    const ids=new Set([...parents(t),...parents(task)]);
+    // A later hand-off cannot establish ownership. Conflicting dispatches
+    // anywhere between the opening and latest user turn veto the write.
+    if (!ids.size && !dispatchSource(history[0])) return blocked;
+    for (const msg of history) {
+      if (msg?.role!=='user' || (msg.sessionId && msg.sessionId!==target)) return blocked;
+      const origin=msg.agentMeta?.origin;
+      const sender=dispatchSource(msg);
+      if (sender) ids.add(sender);
+      else if (origin?.senderSessionId || origin?.leadSessionId) return blocked;
+      if (origin?.leadSessionId) ids.add(origin.leadSessionId);
+    }
+    const [parent]=ids;
+    if (ids.size!==1 || !local(parent) || [target,foreground()].includes(parent)) return blocked;
+    const all=[...sessions,...tasks];
+    if (all.some(x=>available(x) && (x.id===parent || parents(x).includes(target)))) return blocked;
+    // list_tasks omits Workers. Check a missing parent link against their
+    // opening dispatch even if the child is folded or currently idle.
+    const unlinked=sessions.filter(x=>x.id!==target && available(x) && workerSession(x) && !parents(x).length);
+    const linked=await limited(unlinked,async x=>{
+      const h=await must('get_chat_history',{session_ids:[x.id],roles:['user'],order:'asc',
+        limit:1,include_rewound:false,include_full_history:false});
+      return !Array.isArray(h.messages) || dispatchSource(h.messages[0])===target;
+    });
+    if (linked.some(Boolean)) return blocked;
+    const parentResult=await read('get_task_digest',{session_id:parent});
+    const d=parentResult?.data;
+    const gone=parentResult?.ok===false && parentResult.errorCode==='NOT_FOUND';
+    const archived=parentResult?.ok && d?.ok!==false && d?.session_id===parent &&
+      !d.active && !d.running && !d.waiting && !d.queued_count && !d.pending_question &&
+      !['running','waiting','queued'].includes(phase(d.phase)) && d.archived!==false &&
+      (!d.status || d.status==='archived') &&
+      (d.archived===true || d.status==='archived' ||
+       (d.archived==null && !d.status && sessions.some(x=>x.id===parent && x.status==='archived')));
+    if (!gone && !archived) return blocked;
+    const [digest,q]=await Promise.all([must('get_task_digest',args),must('list_session_queue',args)]);
+    if (!safeOrphanRuntime(target,digest,q) || parents(digest).some(x=>x!==parent) ||
+        !current() || orphanProtected(t) || pending(t).length) return blocked;
+    try {
+      const receipt=completionReceipt(await write('complete_sessions',{session_ids:[target]}),target);
+      return receipt.mode ? receipt : {code:'HOST_REFUSED'};
+    } catch { return {code:'NO_RECEIPT'}; }
+  }
+
   async function handle(args = {}) {
     const {action,target,id} = args;
     const reply = payload => ({ok:true,payload});
@@ -371,12 +440,23 @@ export function createOverview({ completionConflict, partnerName, overviewRounds
       if (updating) await updating;
       if (action === 'dismiss') {
         const node=cached?.view.nodes.find(n=>n.sessionId===target);
-        if (!node || cached.view.partial || node.phase!=='done' || !['ticket','session'].includes(node.kind) ||
-            !node.lastActivityAt || String(node.lastActivityAt)!==id) return fail();
+        if (!node || cached.view.partial || !node.lastActivityAt || String(node.lastActivityAt)!==id) return fail();
+        if (['error','stopped','interrupted'].includes(node.phase) &&
+            ['ticket','session','worker'].includes(node.kind)) {
+          const result=await dismissOrphan(node);
+          // A rejected card must not invalidate the other visible cards.
+          if (result.mode) {
+            cached.at=-Infinity;
+            cached.view.nodes=cached.view.nodes.filter(n=>n!==node);
+          }
+          return reply(result);
+        }
+        if (node.phase!=='done' || !['ticket','session'].includes(node.kind)) return fail();
         const epoch=generation();
         const plan=await safePlan(target,target,true);
         if (plan.choices.length!==1 || generation()!==epoch || foreground()===target ||
             protectedRoot(plan.choices[0]) || stampMs(plan.stamp)!==node.lastActivityAt) return fail();
+        cached=null;
         return reply(completionReceipt(await write('complete_sessions',{session_ids:[target]}),target));
       }
       if (action === 'preview' || action === 'complete') {
@@ -421,7 +501,7 @@ export function createOverview({ completionConflict, partnerName, overviewRounds
       return !raw?.isError && result.ok!==false && result.cancelled===true
         ? reply({changed:true}) : fail();
     } catch { return fail(); }
-    finally { busy=false; cached=null; }
+    finally { busy=false; if (action!=='dismiss') cached=null; }
   }
   return handle;
 }

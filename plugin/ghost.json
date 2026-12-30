@@ -6,10 +6,10 @@
   "mainView": { "title": "中书省", "icon": "chart-column", "navIcon": "assets/nav.svg", "html": "ui/chancery.html" },
   "description": "左侧「中书省」直达全局工作流。全局常驻右侧边栏工作台，合体实时多智能体工作流画布与 Word、Markdown、TXT、SRT、HTML、PDF 多格式文档编辑及可控 AI 局部改稿。",
   "whenToUse": "需要在右侧边栏实时查看协同团队、独立工单、子任务与跨会话派单进展、直达关联文档，或阅读、编辑 Word、Markdown、TXT、SRT 字幕、HTML 单页报告、只读审阅 PDF、划词原地局部 AI 改写与暂存批量改稿时使用协同编辑台。",
-  "version": "3.15.0",
+  "version": "3.15.1",
   "icon": "assets/icon.png",
   "launch": "resident",
-  "releaseNotes": "左侧导航新增「中书省」，直接查看全局协作与待拍板事项，外观跟随 Cindy。两个全局视图都隐藏无事可处理的空闲伙伴，默认伙伴在前，保留手动排序。右侧协同编辑台保留工作流与文档，权限不变。",
+  "releaseNotes": "中书省与右侧全局画布同步收起、恢复和排序。手动收起报错或停止的任务时，核实原上级已删除或归档且没有待处理事项、活跃子任务后才尝试归档。",
   "entry": "main.js",
   "command": "edit",
   "sessionContext": true,
@@ -183,12 +183,13 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "action": { "type": "string", "enum": ["read", "cancel", "preview", "complete", "dismiss"] },
+          "action": { "type": "string", "enum": ["read", "cancel", "preview", "complete", "dismiss", "canvas"] },
           "force": { "type": "boolean" },
           "target": { "type": "string" },
           "source": { "type": "string" },
           "id": { "type": "string" },
           "rank": { "type": "integer" },
+          "canvas": { "type": "object" },
           "choices": { "type": "array", "items": { "type": "object" } }
         },
         "required": ["action"],

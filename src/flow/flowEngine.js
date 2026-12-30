@@ -1,3 +1,4 @@
+import { createCanvasState } from './canvasState.js';
 import { parseWorkerTitle } from './workerName.js';
 import { safeBase, toolInput, visibleText } from './feedText.js';
 import { createOverview, dispatchSource } from './overview.js';
@@ -154,7 +155,7 @@ function unpackHostCall(raw) {
   if (!raw) return { ok: false, data: null, error: 'Empty host response' };
   if (raw.isError) {
     const text = raw.content?.find((b) => b?.type === 'text')?.text || 'Host call failed';
-    return { ok: false, data: null, error: text };
+    return { ok: false, data: null, error: text, errorCode: (raw.structuredContent || safeJsonParse(text))?.errorCode };
   }
   if (raw.structuredContent && typeof raw.structuredContent === 'object') {
     return { ok: true, data: raw.structuredContent };
@@ -1262,6 +1263,7 @@ export function createFlowEngine(deps = {}) {
     companionsState.listInFlight = (async () => {
       try {
         const res = await c.companions.list();
+        companionsState.verified = Array.isArray(res?.companions) && res.ok!==false;
         const rawList = Array.isArray(res?.companions) ? res.companions : [];
         const nextMap = new Map();
         const normalized = [];
@@ -1300,6 +1302,7 @@ export function createFlowEngine(deps = {}) {
         }
         return false;
       } catch (err) {
+        companionsState.verified = false;
         const code = parseCompanionErrorCode(err);
         if (code === 'PERMISSION_DENIED') {
           companionsState.denied = true;
@@ -5690,8 +5693,12 @@ export function createFlowEngine(deps = {}) {
     return result;
   }
 
-  const handleFlowOverview = createOverview({
+  const canvasState=createCanvasState(readKv,patchKv);
+  const handleFlowOverview=args=>args?.action==='canvas' ? canvasState(args) : overviewHandler(args);
+  const overviewHandler = createOverview({
     overviewRounds, completionConflict,
+    orphanProtected: t => deps.isVisible?.(t.id) || isCompanionRoot(t) ||
+      !hasCompanionsApi() || companionsState.denied || !companionsState.verified,
     partnerName(t) {
       if (isOrcaMember(t) || t.companion?.role==='clone') return '';
       if (!isCompanionRoot(t) && !(t.kind==='companion' && !t.parentSessionId)) return '';

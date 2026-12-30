@@ -14,7 +14,7 @@ export function serveChancery(engine, channel) {
     const {type, id, tool, args} = data || {};
     if (type !== 'request' || typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id) ||
         !routes.has(tool) || !args || Object.getPrototypeOf(args) !== Object.prototype ||
-        (tool === 'flow_overview' && !['read','preview','dismiss','cancel','complete'].includes(args.action))) return;
+        (tool === 'flow_overview' && !['read','canvas','preview','dismiss','cancel','complete'].includes(args.action))) return;
     const now = Date.now();
     for (const [key, expiry] of seen) if (expiry < now) seen.delete(key);
     channel.postMessage({type:'ack', id});
