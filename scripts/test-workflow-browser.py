@@ -302,6 +302,106 @@ with sync_playwright() as pw:
     assert '视觉伙伴' in c.locator('.wf-upstream-bar').inner_text()
     assert c.locator('.wf-card[data-feed-session="dream"]').count()==0
     print('Parent view, current ticket, sibling and middle tier PASS')
+    # v3.11.0 Browser Regression: new status capsules, roundCountAtLeast, degraded banner, archived clearing & incremental DOM preservation (node ref, scroll, focus, selection, SVG stability)
+    b.evaluate("""() => {
+      const make=(id,role,phase,n,cardSummary,extra={})=>({id,role,sessionId:id,sessionUrl:'cindy://session/'+id,kind:'worker',stage:1,
+        roundCount:n,phase,cardSummary,startedAt:Date.now()-60000,lastActivityAt:Date.now()-10000,...extra});
+      window.v311Snap = {
+        sessionId: 'v311-main',
+        revision: 10,
+        degraded: true,
+        indexRetryPending: true,
+        lead: { ...make('v311-main','主控','running',16,''), kind:'lead', title:'v3.11 增量回归验证', roundCountAtLeast: true },
+        workers: [
+          make('n1','待返修审查','needs_fix',2,'发现边界问题需返修。',{reviewStatus:'needs_fix',outcome:'succeeded',runtimeState:'idle'}),
+          make('n2','终审驳回','needs_fix',1,'回归用例未通过。',{reviewStatus:'rejected',outcome:'succeeded',runtimeState:'idle'}),
+          make('n3','已中断任务','interrupted',1,'需求变更已中断。',{outcome:'interrupted',runtimeState:'interrupted'}),
+          make('n4','已停止任务','stopped',2,'已手动停止。',{runtimeState:'stopped'}),
+          make('n5','排队任务','queued',1,'等待空闲槽位。',{runtimeState:'queued',queuedCount:1}),
+          make('n6','已归档清等待','done',2,'已归档收尾。',{archived:true,pendingInteractions:[{companionId:'c1',ref:'r1',kind:'permission'}]}),
+        ],
+        wrappedWorkers: [],
+        stats: { workerCount: 6, wrappedCount: 0, waitingWorkers: 0, needsFixWorkers: 2, doneWorkers: 1 },
+      };
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(window.v311Snap);
+    }""")
+    # Assert new status capsules, roundCountAtLeast ("至少 16 轮"), degraded banner, and archived clearing approval seal
+    assert b.locator('.wf-degraded-banner').is_visible()
+    assert b.locator('.wf-lead-card .wf-meta-pill').inner_text() == '至少 16 轮'
+    assert b.locator('[data-node-id="n1"] .wf-state-pill').inner_text() == '待返修'
+    assert b.locator('[data-node-id="n2"] .wf-state-pill').inner_text() == '未通过'
+    assert b.locator('[data-node-id="n3"] .wf-state-pill').inner_text() == '已中断'
+    assert b.locator('[data-node-id="n4"] .wf-state-pill').inner_text() == '已停止'
+    assert b.locator('[data-node-id="n5"] .wf-state-pill').inner_text() == '排队中'
+    assert b.locator('[data-node-id="n6"] .wf-approve-seal').count() == 0
+    assert b.locator('[data-node-id="n6"] .wf-state-pill').inner_text() == '已交付'
+    assert '待返修' in b.locator('.wf-lead-card .wf-lead-sub').inner_text()
+    # Incremental DOM update checks: preserve exact card DOM reference, viewport scrollTop, keyboard focus, text selection, and avoid SVG redraw on text-only same-size update
+    inc_res = b.evaluate("""() => {
+      const vp = document.querySelector('.wf-viewport');
+      const card1 = document.querySelector('[data-node-id="n1"]');
+      const card2 = document.querySelector('[data-node-id="n2"]');
+      const svg = document.querySelector('.wf-wires-svg');
+      const firstPath = svg.querySelector('path');
+      // Force scrollable height & set non-zero scrollTop
+      vp.style.maxHeight = '220px';
+      vp.style.overflowY = 'auto';
+      vp.scrollTop = 95;
+      // Set focus on card2 and text selection inside card1 summary
+      card2.tabIndex = 0;
+      card2.focus();
+      const summaryEl = card1.querySelector('.wf-card-summary');
+      summaryEl.style.userSelect = 'text';
+      const range = document.createRange();
+      range.selectNodeContents(summaryEl.firstChild);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const selectedBefore = sel.toString();
+
+      // Update n3 summary (same line length/phase -> same size & wire tone) and clear degraded banner
+      const nextSnap = structuredClone(window.v311Snap);
+      nextSnap.revision = 11;
+      nextSnap.degraded = false;
+      nextSnap.indexRetryPending = false;
+      nextSnap.workers[2].cardSummary = '已按新版要求中断。';
+      nextSnap.workers[2].roundCount = 2;
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(nextSnap);
+
+      const pathCountBeforeAdd = document.querySelectorAll('.wf-wires-svg path').length;
+      const resultSame = {
+        sameCard1: document.querySelector('[data-node-id="n1"]') === card1,
+        sameCard2: document.querySelector('[data-node-id="n2"]') === card2,
+        sameSvgPath: document.querySelector('.wf-wires-svg path') === firstPath,
+        scrollTopAfter: vp.scrollTop,
+        focusKept: document.activeElement === card2,
+        selectionKept: window.getSelection().toString() === selectedBefore && selectedBefore.length > 0 && window.getSelection().getRangeAt(0).startContainer === summaryEl.firstChild,
+        updatedText: document.querySelector('[data-node-id="n3"] .wf-card-summary').textContent,
+        updatedRound: document.querySelector('[data-node-id="n3"] .wf-meta-pill').textContent,
+        degradedGone: !document.querySelector('.wf-degraded-banner'),
+      };
+
+      // Adding a 7th worker MUST trigger SVG wire recalculation & repaint while still reusing n1..n6!
+      const addedSnap = structuredClone(nextSnap);
+      addedSnap.revision = 12;
+      addedSnap.workers.push({
+        id:'n7',role:'新增成员7',sessionId:'n7',sessionUrl:'cindy://session/n7',kind:'worker',stage:1,
+        roundCount:1,phase:'running',cardSummary:'并行推进第7路任务。',startedAt:Date.now()-5000,lastActivityAt:Date.now()-1000
+      });
+      __SIDECAR_STUDIO_TEST__.injectFlowSnapshot(addedSnap);
+      resultSame.addedReusedCard1 = document.querySelector('[data-node-id="n1"]') === card1;
+      resultSame.wiresUpdatedOnAdd = document.querySelectorAll('.wf-wires-svg path').length > pathCountBeforeAdd;
+      return resultSame;
+    }""")
+    assert inc_res['sameCard1'] and inc_res['sameCard2'], f"Card DOM nodes must be reused in place: {inc_res}"
+    assert inc_res['sameSvgPath'], f"SVG wires must NOT redraw when geometry and tones are unchanged: {inc_res}"
+    assert inc_res['scrollTopAfter'] == 95, f"Viewport scrollTop must be preserved: {inc_res}"
+    assert inc_res['focusKept'], f"Keyboard focus must be preserved across incremental updates: {inc_res}"
+    assert inc_res['selectionKept'], f"Text selection must be preserved across incremental updates: {inc_res}"
+    assert inc_res['updatedText'] == '已按新版要求中断。' and inc_res['updatedRound'] == '第 2 轮'
+    assert inc_res['degradedGone'], f"Degraded banner must clear upon recovery: {inc_res}"
+    assert inc_res['addedReusedCard1'] and inc_res['wiresUpdatedOnAdd'], f"Adding node must reuse existing cards and repaint SVG wires: {inc_res}"
+    print('v3.11.0 Browser Regression PASS: new state capsules, roundCountAtLeast, degraded banner, archived cleanup & incremental DOM (node refs/scroll/focus/selection/SVG)')
     assert not errors, errors
     print('Chromium',browser.version,'PASS: six states, four jump routes, isError + throw, retry, stale response, narrow dark view, Markdown')
     browser.close()

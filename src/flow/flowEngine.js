@@ -16,7 +16,8 @@ import {
 
 const ORCA_ACTIONS = new Set([
   'start_team', 'end_team', 'create_worker', 'create_workers',
-  'send_to_worker', 'interrupt_worker', 'list_workers', 'read_worker',
+  'send_to_worker', 'interrupt_worker', 'stop_worker', 'cancel_worker', 'kill_worker',
+  'list_workers', 'read_worker',
   'worker_status', 'update_worker', 'set_worker_runtime', 'get_workspace_info',
   'archive_worker', 'delete_worker', 'remove_worker',
   'get_worker_queue_status', 'update_queued_message', 'cancel_queued_message', 'merge_queued_messages',
@@ -39,6 +40,8 @@ const FEED_IDLE_CACHE_TTL_MS = 6000;
 const RECENT_ARCHIVE_GRACE_MS = 3 * 60 * 1000;
 const CROSS_SESSION_GRACE_MS = 15 * 60 * 1000;
 const MAX_ACTIVE_ENRICH_CONCURRENCY = 6;
+const INDEX_BACKOFF_STEPS_MS = [2000, 4000, 8000, 15000];
+const MAX_TURN_COUNT_PAGES = 12;
 
 export const DEFAULT_FLOW_PRESETS = [
   {
@@ -168,24 +171,72 @@ function parseWorkerTitle(title) {
 }
 
 function mapPhaseString(phase) {
-  const p = String(phase || '').toLowerCase();
+  const p = String(phase || '').toLowerCase().trim();
   if (p === 'running' || p === 'working' || p === 'streaming' || p === 'active' || p === 'provisioning') return 'running';
-  if (p === 'waiting-permission' || p === 'waiting-answer' || p === 'waiting' || p === 'approval' || p === 'needs-interaction') return 'waiting';
+  if (p === 'queued' || p === 'pending' || p === 'enqueued') return 'queued';
+  if (p === 'waiting-permission' || p === 'waiting-answer' || p === 'waiting' || p === 'approval' || p === 'needs-interaction' || p === 'awaiting') return 'waiting';
+  if (p === 'interrupted' || p === 'cancelled' || p === 'canceled' || p === 'aborted') return 'interrupted';
+  if (p === 'stopped' || p === 'halted' || p === 'terminated' || p === 'paused') return 'stopped';
   if (p === 'error' || p === 'failed' || p === 'errored' || p === 'usage-limit') return 'error';
-  if (p === 'done' || p === 'completed' || p === 'finished') return 'done';
-  if (p === 'idle' || p === 'stopped') return 'idle';
+  if (p === 'done' || p === 'completed' || p === 'finished' || p === 'succeeded') return 'done';
+  if (p === 'idle' || p === 'ready') return 'idle';
+  return '';
+}
+
+function extractExplicitPhaseFromRecord(rec) {
+  if (!rec || typeof rec !== 'object') return '';
+  const act = rec.activity && typeof rec.activity === 'object' ? rec.activity : null;
+  const fromAct = mapPhaseString(act?.phase || act?.status || '');
+  if (fromAct) return fromAct;
+  const fromPhase = mapPhaseString(rec.phase || '');
+  if (fromPhase) return fromPhase;
+  // Never confuse session lifecycle status="active" (meaning unarchived) with runtime phase="running".
+  const st = String(rec.status || '').toLowerCase().trim();
+  if (st && st !== 'active') {
+    return mapPhaseString(st);
+  }
   return '';
 }
 
 function normalizePhase(rawPhase, liveStateEntry) {
   if (liveStateEntry && liveStateEntry.state) {
-    const s = liveStateEntry.state;
-    const act = s.activity && typeof s.activity === 'object' ? s.activity : null;
-    const cand = (act && (act.phase || act.status)) || s.phase || s.status || '';
-    const norm = mapPhaseString(cand);
+    const norm = extractExplicitPhaseFromRecord(liveStateEntry.state);
     if (norm) return norm;
   }
   return mapPhaseString(rawPhase) || 'idle';
+}
+
+function normalizeExplicitOutcome(raw) {
+  const s = String(raw || '').toLowerCase().trim();
+  if (s === 'failed' || s === 'error' || s === 'errored') return 'failed';
+  if (s === 'cancelled' || s === 'canceled' || s === 'aborted') return 'cancelled';
+  if (s === 'interrupted') return 'interrupted';
+  if (s === 'succeeded' || s === 'done' || s === 'completed' || s === 'finished' || s === 'ok' || s === 'passed') return 'succeeded';
+  return null;
+}
+
+function classifyReportReview(text, receiptStatus = '', explicitReview = '') {
+  const rev = String(explicitReview || '').toLowerCase().trim();
+  if (rev === 'passed' || rev === 'approved') return 'passed';
+  if (rev === 'needs_fix' || rev === 'changes_requested') return 'needs_fix';
+  if (rev === 'rejected') return 'rejected';
+
+  const st = String(receiptStatus || '').toLowerCase().trim();
+  if (st === 'rejected') return 'rejected';
+  if (st === 'needs_fix' || st === 'changes_requested') return 'needs_fix';
+  if (st === 'passed' || st === 'approved') return 'passed';
+
+  const head = String(text || '').slice(0, 500);
+  if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:驳回|拒绝|否决|REJECTED\b)/i.test(head)) {
+    return 'rejected';
+  }
+  if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:需修复|待修复|待返修|不通过|未通过|打回)|^[^\n]{0,48}(?:需修复|待修复|待返修|不通过|未通过|打回返修|REJECTED\b|CHANGES_REQUESTED\b)/im.test(head)) {
+    return 'needs_fix';
+  }
+  if (/(?:复审|最终|审查|复查|验收)?结论[：:]\s*(?:通过|验收通过|审查通过|批准|PASSED\b|APPROVED\b|LGTM\b)/i.test(head)) {
+    return 'passed';
+  }
+  return null;
 }
 
 function extractNormalizedToolCall(content) {
@@ -362,8 +413,21 @@ function extractWorkerReportInfos(msg) {
     const senderSessionId = parseScopedSessionId(rawSenderSid).rawSessionId;
     const senderLabel = (origin && typeof origin.senderLabel === 'string' && origin.senderLabel.trim())
       || (headerMatch?.[1] ? headerMatch[1].trim() : '');
+    const explicitStatus = String(
+      structuredReceiptStatus(msg)
+      || origin?.outcome
+      || contentObj?.outcome
+      || msg.agentMeta?.outcome
+      || origin?.status
+      || ''
+    ).toLowerCase();
+    const explicitReview = String(
+      origin?.reviewStatus || origin?.review_status || contentObj?.reviewStatus || contentObj?.review_status || msg.agentMeta?.reviewStatus || msg.agentMeta?.review_status || ''
+    ).toLowerCase();
     const failed = Boolean(msg.isError || contentObj?.isError)
-      || [origin?.outcome, contentObj?.outcome, msg.agentMeta?.outcome].some((v) => v === 'failed' || v === 'error');
+      || ['failed', 'error'].includes(explicitStatus);
+    const interrupted = ['interrupted', 'cancelled', 'canceled'].includes(explicitStatus);
+    const blocked = explicitStatus === 'blocked';
 
     return [{
       senderSessionId,
@@ -371,9 +435,11 @@ function extractWorkerReportInfos(msg) {
       senderLabel,
       text: text || wireText,
       failed,
-      blocked: false,
+      interrupted,
+      blocked,
       hasReceipt: true,
-      receiptStatus: failed ? 'failed' : 'done',
+      receiptStatus: explicitStatus || (failed ? 'failed' : 'done'),
+      reviewStatus: explicitReview || '',
       reportKind: 'worker',
       stamp: flowStamp(text) || flowStamp(wireText),
     }];
@@ -408,7 +474,11 @@ function extractWorkerReportInfos(msg) {
     const receiptStatus = String(
       receipt?.status || statusField || origin?.status || receiptTextMatch?.[1] || ''
     ).toLowerCase();
+    const explicitReview = String(
+      receipt?.reviewStatus || receipt?.review_status || origin?.reviewStatus || origin?.review_status || msg.agentMeta?.reviewStatus || msg.agentMeta?.review_status || ''
+    ).toLowerCase();
     const failed = Boolean(msg.isError || contentObj?.isError) || receiptStatus === 'failed' || receiptStatus === 'error';
+    const interrupted = ['interrupted', 'cancelled', 'canceled'].includes(receiptStatus);
     const blocked = receiptStatus === 'blocked';
     const displayText = (typeof msg.agentMeta?.displayText === 'string' && msg.agentMeta.displayText.trim())
       ? msg.agentMeta.displayText.trim()
@@ -421,10 +491,12 @@ function extractWorkerReportInfos(msg) {
       senderLabel,
       text: displayText,
       failed,
+      interrupted,
       blocked,
       hasReceipt: Boolean(receipt || receiptTextMatch || statusField),
       hasPartnerTag: Boolean(partnerMatch),
       receiptStatus: receiptStatus || (failed ? 'failed' : 'done'),
+      reviewStatus: explicitReview || '',
       reportKind: 'session',
       stamp: flowStamp(displayText),
     }];
@@ -502,18 +574,28 @@ function isRealHumanUserMessage(msg) {
 
 function isNodeWrappedUp(node, { lastRealUserTurnAt = 0, nowMs = Date.now() } = {}) {
   if (!node || node.kind === 'lead') return false;
-  // Iron Rule 0: a newer dispatch has been sent without a newer report back -> NEVER wrapped up (unless already archived)
-  if (!node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)) {
+  // Iron Rule 0: a newer active dispatch has been sent without a newer report/interrupt back -> NEVER wrapped up (unless already archived)
+  const hasNewerActiveDispatch = !node.archived
+    && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)
+    && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0)
+    && !['stopped', 'interrupted', 'error'].includes(node.phase);
+  if (hasNewerActiveDispatch) {
     return false;
   }
-  // Rule 1: actively running, queued, waiting, errored, blocked, needs_fix, pending interactions, or currently viewed -> NEVER wrapped up
-  if (node.phase === 'running' || (!node.archived && Number(node.queuedCount || 0) > 0)) return false;
-  if (Array.isArray(node.pendingInteractions) && node.pendingInteractions.length > 0) return false;
+  // Rule 1: actively running, queued, waiting, errored, blocked, needs_fix, rejected, interrupted, stopped, pending interactions, or currently viewed -> NEVER wrapped up
+  if (!node.archived && (node.phase === 'running' || node.phase === 'queued' || Number(node.queuedCount || 0) > 0)) return false;
+  if (!node.archived && Array.isArray(node.pendingInteractions) && node.pendingInteractions.length > 0) return false;
   if (
-    node.phase === 'waiting'
+    (!node.archived && node.phase === 'waiting')
     || node.phase === 'error'
-    || node.lastReportStatus === 'blocked'
+    || node.phase === 'needs_fix'
+    || (!node.archived && (node.phase === 'interrupted' || node.phase === 'stopped'))
+    || node.outcome === 'failed'
+    || node.reviewStatus === 'needs_fix'
+    || node.reviewStatus === 'rejected'
+    || (!node.archived && node.lastReportStatus === 'blocked')
     || node.lastReportStatus === 'needs_fix'
+    || node.lastReportStatus === 'rejected'
   ) {
     return false;
   }
@@ -567,7 +649,7 @@ function partnerHeader(text) {
 // Instructions often describe how to send receipt_status: "done" later.
 // Only structured receipts and a leading receipt header establish direction.
 function receiptHeader(text) {
-  return String(text || '').match(/^\s*(?:〔来自伙伴「[^」\n]+」〕\s*)?receipt_status\s*[:=]\s*["']?(done|failed|blocked|error)\b/i);
+  return String(text || '').match(/^\s*(?:〔来自伙伴「[^」\n]+」〕\s*)?receipt_status\s*[:=]\s*["']?(done|failed|blocked|error|needs_fix|rejected|cancelled|interrupted|passed)\b/i);
 }
 
 function companionKey(name) {
@@ -684,13 +766,17 @@ function detectUpstreamParent(messages, digest, self, historyHasMore, scope, ind
   return inferred((partner && parent(partner.id, label || partner.title)) || creatorHit);
 }
 
-function classifyReportStatus(text, isError) {
-  if (isError) return 'error';
+function classifyReportStatus(text, isError, receiptStatus = '', explicitReview = '') {
+  const st = String(receiptStatus || '').toLowerCase().trim();
+  if (isError || st === 'failed' || st === 'error') return 'error';
+  if (st === 'cancelled' || st === 'canceled') return 'cancelled';
+  if (st === 'interrupted') return 'interrupted';
+  if (st === 'blocked') return 'blocked';
   const head = String(text || '').slice(0, 400);
   if (/\[Auto-bridged:\s*worker\s*异常终止\]|FAILED_PRECONDITION|status is now error/i.test(head)) return 'error';
-  if (/(?:复审|最终|审查|复查)?结论[：:]\s*(?:需修复|不通过|打回)|^[^\n]{0,40}(?:需修复|待修复|不通过|打回返修|REJECTED|CHANGES_REQUESTED)/i.test(head)) {
-    return 'needs_fix';
-  }
+  const review = classifyReportReview(text, st, explicitReview);
+  if (review === 'rejected') return 'rejected';
+  if (review === 'needs_fix') return 'needs_fix';
   return 'ok';
 }
 
@@ -749,11 +835,18 @@ class BoundedMap extends Map {
   }
 }
 
-async function mapLimited(items, fn) {
+async function mapLimited(items, fn, concurrency = MAX_ACTIVE_ENRICH_CONCURRENCY) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const results = new Array(items.length);
   let cursor = 0;
-  await Promise.all(Array.from({ length: Math.min(items.length, MAX_ACTIVE_ENRICH_CONCURRENCY) }, async () => {
-    while (cursor < items.length) await fn(items[cursor++]);
+  const width = Math.max(1, Math.min(items.length, concurrency));
+  await Promise.all(Array.from({ length: width }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx], idx);
+    }
   }));
+  return results;
 }
 
 export function createFlowEngine(deps = {}) {
@@ -767,6 +860,7 @@ export function createFlowEngine(deps = {}) {
   const childToParentMap = new BoundedMap();
   const openingBySession = new BoundedMap();
   const roundsBySession = new BoundedMap();
+  const roundsAtLeastBySession = new BoundedMap();
   const reads = new BoundedMap(128);
   let serial = getNow();
   let droppedAt = ++serial;
@@ -779,8 +873,20 @@ export function createFlowEngine(deps = {}) {
   const liveTaskState = new BoundedMap();
   const liveWorkerTrail = new BoundedMap();
   let indexGeneration = 0;
-  function invalidateIndex() { indexGeneration++; sessionIndexCache.fetchedAt = 0; }
-  let sessionIndexCache = { map: new Map(), fetchedAt: 0 };
+  let sessionIndexCache = {
+    map: new Map(),
+    fetchedAt: 0,
+    hasEverSucceeded: false,
+    degraded: false,
+    failCount: 0,
+    nextRetryAt: 0,
+    lastError: '',
+  };
+  function invalidateIndex() {
+    indexGeneration++;
+    sessionIndexCache.fetchedAt = 0;
+    sessionIndexCache.nextRetryAt = 0;
+  }
   // A resident bridge can restart while the global sidebar remains mounted.
   let foregroundSession = { sessionId: '', workingDir: '', seq: deps.foregroundSeqBase ?? 0, updatedAt: 0 };
   let kvWriteChain = Promise.resolve();
@@ -820,6 +926,10 @@ export function createFlowEngine(deps = {}) {
         dirty: true,
         hasInitialLoad: false,
         historyHasMore: false,
+        leadHistoryPruned: false,
+        observedHumanMsgIds: new Set(),
+        maxObservedLeadRounds: 0,
+        indexDegraded: false,
         lastLiveRefreshAt: 0,
         messagesById: new Map(),
         lastSnapshot: null,
@@ -1271,12 +1381,28 @@ export function createFlowEngine(deps = {}) {
     return cached || null;
   }
 
-  async function fetchSessionIndexMap(force = false) {
+  async function fetchSessionIndexResult(force = false) {
     const now = getNow();
     const generation = indexGeneration;
-    if (!force && sessionIndexCache.fetchedAt > 0 && (now - sessionIndexCache.fetchedAt) < SESSION_INDEX_TTL_MS) {
-      return sessionIndexCache.map;
+    if (!force && !sessionIndexCache.degraded && sessionIndexCache.fetchedAt > 0 && (now - sessionIndexCache.fetchedAt) < SESSION_INDEX_TTL_MS) {
+      return {
+        map: sessionIndexCache.map,
+        degraded: false,
+        indexRetryPending: false,
+        nextRetryAt: 0,
+        error: '',
+      };
     }
+    if (!force && sessionIndexCache.degraded && sessionIndexCache.nextRetryAt > now) {
+      return {
+        map: sessionIndexCache.map,
+        degraded: true,
+        indexRetryPending: true,
+        nextRetryAt: sessionIndexCache.nextRetryAt,
+        error: sessionIndexCache.lastError || 'list_sessions failed',
+      };
+    }
+    let lastErr = '';
     try {
       const res = await hostCall('cindy_helper', 'list_sessions', {
         include_deleted: false,
@@ -1284,54 +1410,100 @@ export function createFlowEngine(deps = {}) {
         limit: 80,
       });
       if (res.ok && res.data) {
-        const nextMap = new Map();
-        const groups = Array.isArray(res.data.groups)
-          ? res.data.groups
-          : (Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: 'local', sessions: res.data.sessions }] : []);
-        for (const grp of groups) {
-          if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
-          if (grp.local && grp.deviceId && grp.deviceId !== 'local') localDeviceId = grp.deviceId;
-          const devId = grp.local || grp.deviceId === "local" ? null : (grp.deviceId || null);
-          for (const s of grp.sessions) {
-            if (!s || !s.id) continue;
-            const parsed = parseScopedSessionId(s.id);
-            const rawId = parsed.rawSessionId;
-            if (!rawId) continue;
-            const status = String(s.status || '').toLowerCase();
-            const liveCompName = resolveCompanionDisplayName(s);
-            const entry = {
-              id: scopeSessionId(devId, rawId),
-              queuedCount: Number(s.queuedCount || s.queued_count || 0),
-              rawId,
-              rawTitle: s.title || '',
-              title: liveCompName || s.title || '',
-              status,
-              archived: status === 'archived' || s.archived === true,
-              phase: s.phase || '',
-              source: s.source || '',
-              companion: s.companion || null,
-              companionId: s.companionId || s.botId || '',
-              companionName: liveCompName || s.companionName || s.botName || s.companion?.name || '',
-              creatorBotId: s.creator_bot_id || s.creatorBotId || '',
-              orcaRole: s.orcaRole || '',
-              taskKind: s.task_kind || s.taskKind || '',
-              parentSessionId: s.parentSessionId || s.parent_session_id || s.leadSessionId || '',
-              sessionUrl: buildSessionUrl(s.id, devId, s.sessionUrl),
-              model: s.model || s.currentModel || s.current_route?.model || s.route?.model || '',
-              workingDir: s.workingDir || s.workdir || '',
-              userSendAt: s.userSendAt || s.user_send_at || '',
-              isLocal: !devId,
-              deviceId: devId,
-              lastActivityAt: s.lastActivityAt || s.updatedAt || s.createdAt || '',
-            };
-            nextMap.set(entry.id, entry);
+        const rawGroups = Array.isArray(res.data.groups) ? res.data.groups : null;
+        const allGroupsFailed = Boolean(rawGroups && rawGroups.length > 0 && rawGroups.every((g) => !g || g.ok === false));
+        if (!allGroupsFailed) {
+          const nextMap = new Map();
+          const groups = rawGroups
+            ? rawGroups
+            : (Array.isArray(res.data.sessions) ? [{ ok: true, local: true, deviceId: 'local', sessions: res.data.sessions }] : []);
+          for (const grp of groups) {
+            if (!grp || grp.ok === false || !Array.isArray(grp.sessions)) continue;
+            if (grp.local && grp.deviceId && grp.deviceId !== 'local') localDeviceId = grp.deviceId;
+            const devId = grp.local || grp.deviceId === 'local' ? null : (grp.deviceId || null);
+            for (const s of grp.sessions) {
+              if (!s || !s.id) continue;
+              const parsed = parseScopedSessionId(s.id);
+              const rawId = parsed.rawSessionId;
+              if (!rawId) continue;
+              const status = String(s.status || '').toLowerCase();
+              const liveCompName = resolveCompanionDisplayName(s);
+              const entry = {
+                id: scopeSessionId(devId, rawId),
+                queuedCount: Number(s.queuedCount || s.queued_count || 0),
+                rawId,
+                rawTitle: s.title || '',
+                title: liveCompName || s.title || '',
+                status,
+                archived: status === 'archived' || s.archived === true,
+                phase: s.phase || '',
+                source: s.source || '',
+                companion: s.companion || null,
+                companionId: s.companionId || s.botId || '',
+                companionName: liveCompName || s.companionName || s.botName || s.companion?.name || '',
+                creatorBotId: s.creator_bot_id || s.creatorBotId || '',
+                orcaRole: s.orcaRole || '',
+                taskKind: s.task_kind || s.taskKind || '',
+                parentSessionId: s.parentSessionId || s.parent_session_id || s.leadSessionId || '',
+                sessionUrl: buildSessionUrl(s.id, devId, s.sessionUrl),
+                model: s.model || s.currentModel || s.current_route?.model || s.route?.model || '',
+                workingDir: s.workingDir || s.workdir || '',
+                userSendAt: s.userSendAt || s.user_send_at || '',
+                isLocal: !devId,
+                deviceId: devId,
+                lastActivityAt: s.lastActivityAt || s.updatedAt || s.createdAt || '',
+              };
+              nextMap.set(entry.id, entry);
+            }
           }
+          if (indexGeneration === generation) {
+            sessionIndexCache = {
+              map: nextMap,
+              fetchedAt: now,
+              hasEverSucceeded: true,
+              degraded: false,
+              failCount: 0,
+              nextRetryAt: 0,
+              lastError: '',
+            };
+          }
+          return {
+            map: nextMap,
+            degraded: false,
+            indexRetryPending: false,
+            nextRetryAt: 0,
+            error: '',
+          };
         }
-        if (indexGeneration === generation) sessionIndexCache = { map: nextMap, fetchedAt: now };
-        return nextMap;
+        lastErr = 'All session index groups unavailable';
+      } else {
+        lastErr = res?.error || 'list_sessions unavailable';
       }
-    } catch {}
-    return sessionIndexCache.map;
+    } catch (err) {
+      lastErr = err?.message || 'list_sessions failed';
+    }
+    const failCount = sessionIndexCache.failCount + 1;
+    const delayMs = INDEX_BACKOFF_STEPS_MS[Math.min(failCount - 1, INDEX_BACKOFF_STEPS_MS.length - 1)];
+    const nextRetryAt = now + delayMs;
+    sessionIndexCache = {
+      ...sessionIndexCache,
+      degraded: true,
+      failCount,
+      nextRetryAt,
+      lastError: lastErr || 'list_sessions failed',
+    };
+    return {
+      map: sessionIndexCache.map,
+      degraded: true,
+      indexRetryPending: true,
+      nextRetryAt,
+      error: sessionIndexCache.lastError,
+    };
+  }
+
+  async function fetchSessionIndexMap(force = false) {
+    const res = await fetchSessionIndexResult(force);
+    return res.map;
   }
 
   async function syncLeadHistory(cache, forceRefresh) {
@@ -1359,9 +1531,14 @@ export function createFlowEngine(deps = {}) {
     if (forceRefresh) cache.messagesById.clear();
     if (res.ok) {
       const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
-      cache.historyHasMore = Boolean(res.data?.hasMore);
+      const pageHasMore = Boolean(res.data?.hasMore);
+      if (pageHasMore) cache.historyHasMore = true;
+      else if (forceRefresh || !cache.leadHistoryPruned) cache.historyHasMore = false;
       for (const row of rows) {
         if (!row || !row.id) continue;
+        if (isRealHumanUserMessage(row)) {
+          cache.observedHumanMsgIds.add(String(row.id));
+        }
         if (row.role === 'tool_result') {
           if (row.toolUseId && !receipts.has(row.toolUseId)) receipts.set(row.toolUseId, row);
           continue;
@@ -1379,7 +1556,10 @@ export function createFlowEngine(deps = {}) {
     if (cache.messagesById.size > 600) {
       const recent = [...cache.messagesById.values()].sort((a,b) => parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt)).slice(0, 480);
       cache.messagesById = new Map(recent.map(m => [m.id, m]));
+      cache.leadHistoryPruned = true;
     }
+    const windowHumanCount = [...cache.messagesById.values()].filter(isRealHumanUserMessage).length;
+    cache.maxObservedLeadRounds = Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size, windowHumanCount);
     cache.hasInitialLoad = true;
     cache.revision = ++serial;
   }
@@ -1492,7 +1672,8 @@ export function createFlowEngine(deps = {}) {
     sessionIndexMap = null,
     viewerSessionId = '',
     injectedChildren = [],
-    upstream = undefined
+    upstream = undefined,
+    leadRoundMeta = null
   ) {
     const scopeInfo = parseScopedSessionId(scopedLeadId);
     const viewerScope = viewerSessionId ? parseScopedSessionId(viewerSessionId) : null;
@@ -1657,15 +1838,22 @@ export function createFlowEngine(deps = {}) {
           title: title || meta?.title || cleanFinalRole,
           stage: 1,
           phase: 'idle',
+          runtimeState: 'idle',
+          outcome: null,
+          reviewStatus: null,
           syntheticPhase: '',
+          syntheticRuntimeState: '',
+          syntheticOutcome: null,
           queuedCount: 0,
           dispatchCount: 0,
           reportCount: 0,
           reworkCount: 0,
           lastReportStatus: 'ok',
+          lastReviewStatus: null,
           latestDispatchRaw: '',
           latestOutputRaw: '',
           reworkReasonRaw: '',
+          interruptReasonRaw: '',
           errorText: '',
           docPaths: [],
           relatedDocPath: null,
@@ -1680,6 +1868,7 @@ export function createFlowEngine(deps = {}) {
           startedAt: 0,
           lastDispatchAt: 0,
           lastReportAt: 0,
+          lastInterruptAt: 0,
           lastActivityAt: 0,
         };
         node.stage = classifyNodeStage(node);
@@ -1770,7 +1959,7 @@ export function createFlowEngine(deps = {}) {
               leadNode.dispatchCount += 1;
               events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(brief), text: brief });
             }
-          } else if (action === 'send_to_worker' || action === 'interrupt_worker') {
+          } else if (action === 'send_to_worker') {
             const rec = extractWorkerRecordFields(payload || {}) || {};
             const rawTarget = input.target_session_id || payload?.target_session_id || '';
             const wid = rec.workerId || input.worker_id || '';
@@ -1803,8 +1992,57 @@ export function createFlowEngine(deps = {}) {
             }
             node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
             if (body) node.latestDispatchRaw = body;
+            if (resMsg?.isError || payload?.ok === false) {
+              node.syntheticPhase = 'error';
+              node.syntheticOutcome = 'failed';
+              node.errorText = extractResultText(payload) || '派单执行失败';
+            } else {
+              node.syntheticPhase = '';
+              node.syntheticRuntimeState = '';
+              node.syntheticOutcome = null;
+              node.lastReviewStatus = null;
+            }
             leadNode.dispatchCount += 1;
             events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp, text: body });
+          } else if (action === 'interrupt_worker' || action === 'stop_worker' || action === 'cancel_worker' || action === 'kill_worker') {
+            const rec = extractWorkerRecordFields(payload || {}) || {};
+            const rawTarget = input.target_session_id || payload?.target_session_id || '';
+            const wid = rec.workerId || input.worker_id || '';
+            const sid = rec.sessionId || aliasToCanonical.get(wid) ||
+              (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : '');
+            if (!sid && !wid) continue;
+            const node = ensureWorker({
+              sessionId: sid,
+              workerId: wid,
+              role: rec.role || parseWorkerTitle(rec.title || payload?.target_title || '').role,
+              label: rec.label,
+              title: rec.title || payload?.target_title || '',
+            });
+            // Control actions MUST NOT increment dispatchCount / roundCount or lastDispatchAt!
+            const reasonText = typeof input.reason === 'string'
+              ? input.reason
+              : (typeof input.message === 'string' ? input.message : '');
+            if (tsMs > 0) {
+              node.lastInterruptAt = Math.max(node.lastInterruptAt || 0, tsMs);
+              node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
+            }
+            if (reasonText) node.interruptReasonRaw = reasonText;
+            const isStopOnly = action === 'stop_worker' || action === 'kill_worker';
+            const isCancel = action === 'cancel_worker';
+            node.syntheticRuntimeState = isStopOnly ? 'stopped' : 'interrupted';
+            node.syntheticOutcome = isCancel ? 'cancelled' : 'interrupted';
+            node.syntheticPhase = isStopOnly ? 'stopped' : 'interrupted';
+            events.push({ kind: 'interrupt', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, text: reasonText });
+          } else if (action === 'archive_worker' || action === 'delete_worker' || action === 'remove_worker') {
+            const rec = extractWorkerRecordFields(payload || {}) || {};
+            const rawTarget = input.target_session_id || payload?.target_session_id || '';
+            const wid = rec.workerId || input.worker_id || '';
+            const sid = rec.sessionId || aliasToCanonical.get(wid) ||
+              (isSessionIdLike(rawTarget) ? parseScopedSessionId(rawTarget).rawSessionId : '');
+            const existing = (sid && nodesMap.get(aliasToCanonical.get(sid) || sid)) || (wid && nodesMap.get(aliasToCanonical.get(wid) || wid));
+            if (existing && !(resMsg?.isError || payload?.ok === false)) {
+              existing.archived = true;
+            }
           }
         } else if (channel === 'session') {
           const sid = sessionTarget(input, payload, sessionIndexMap, scopeInfo);
@@ -1837,9 +2075,12 @@ export function createFlowEngine(deps = {}) {
           if (String(payload?.status || '').toLowerCase() === 'archived') node.archived = true;
           if (resMsg?.isError || payload?.ok === false) {
             node.syntheticPhase = 'error';
+            node.syntheticOutcome = 'failed';
             node.errorText = extractResultText(payload) || '派单执行失败';
           } else {
             node.syntheticPhase = 'running';
+            node.syntheticOutcome = null;
+            node.lastReviewStatus = null;
           }
           leadNode.dispatchCount += 1;
           events.push({ kind: 'dispatch', fromId: leadNode.id, toId: node.id, workerId: node.id, tsMs, stamp: flowStamp(dispatchBody), text: dispatchBody });
@@ -1871,13 +2112,16 @@ export function createFlowEngine(deps = {}) {
               node.reportCount += 1;
               if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
               node.syntheticPhase = 'error';
+              node.syntheticOutcome = 'failed';
               node.errorText = resText || '工作流执行失败';
             } else if (payload?.background === true || st === 'running' || st === 'started') {
               node.syntheticPhase = 'running';
+              node.syntheticOutcome = null;
             } else {
               node.reportCount += 1;
               if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
               node.syntheticPhase = 'done';
+              node.syntheticOutcome = 'succeeded';
               if (resText) {
                 node.latestOutputRaw = resText;
                 for (const dp of extractDocPathsFromText(resText, workingDir)) {
@@ -1960,11 +2204,13 @@ export function createFlowEngine(deps = {}) {
               node.reportCount += 1;
               if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
               node.syntheticPhase = 'error';
+              node.syntheticOutcome = 'failed';
               node.errorText = resText || '子任务执行失败';
             } else if (!looksLikeLaunchAck) {
               node.reportCount += 1;
               if (resTs > 0) node.lastReportAt = Math.max(node.lastReportAt, resTs);
               node.syntheticPhase = 'done';
+              node.syntheticOutcome = 'succeeded';
               if (resText) {
                 node.latestOutputRaw = resText;
                 for (const dp of extractDocPathsFromText(resText, workingDir)) {
@@ -2000,28 +2246,47 @@ export function createFlowEngine(deps = {}) {
             role: rep.senderLabel || (rep.reportKind === 'session' ? '独立工单' : '成员'),
             kind: rep.reportKind || 'worker',
           });
-          const rStatus = rep.blocked ? 'blocked' : classifyReportStatus(rep.text, rep.failed);
+          const rStatus = rep.blocked ? 'blocked' : classifyReportStatus(rep.text, rep.failed, rep.receiptStatus, rep.reviewStatus);
+          const revStatus = classifyReportReview(rep.text, rep.receiptStatus, rep.reviewStatus);
           node.reportCount += 1;
           node.lastReportStatus = rStatus;
+          node.lastReviewStatus = revStatus;
           node.latestOutputRaw = rep.text;
           if (tsMs > 0) node.lastReportAt = Math.max(node.lastReportAt, tsMs);
           node.lastActivityAt = Math.max(node.lastActivityAt, tsMs);
           if (rStatus === 'error') {
             node.syntheticPhase = 'error';
+            node.syntheticOutcome = 'failed';
             node.errorText = rep.text;
+          } else if (rStatus === 'cancelled') {
+            node.syntheticPhase = 'interrupted';
+            node.syntheticRuntimeState = 'interrupted';
+            node.syntheticOutcome = 'cancelled';
+          } else if (rStatus === 'interrupted') {
+            node.syntheticPhase = 'interrupted';
+            node.syntheticRuntimeState = 'interrupted';
+            node.syntheticOutcome = 'interrupted';
           } else if (rStatus === 'blocked') {
             node.syntheticPhase = 'waiting';
+            node.syntheticOutcome = null;
+          } else if (rStatus === 'needs_fix' || rStatus === 'rejected') {
+            node.syntheticPhase = 'needs_fix';
+            node.syntheticOutcome = 'succeeded';
           } else {
             node.syntheticPhase = 'done';
+            node.syntheticOutcome = 'succeeded';
+            node.errorText = '';
           }
           for (const dp of extractDocPathsFromText(rep.text, workingDir)) {
             if (!node.docPaths.includes(dp)) node.docPaths.push(dp);
           }
-          if (rStatus === 'needs_fix') {
+          if (rStatus === 'needs_fix' || rStatus === 'rejected') {
             needsFixByWorker.set(node.id, rep.text);
+          } else if (rStatus === 'ok') {
+            needsFixByWorker.delete(node.id);
           }
           leadNode.reportCount += 1;
-          events.push({ kind: 'report', fromId: node.id, toId: leadNode.id, workerId: node.id, tsMs, stamp: rep.stamp, text: rep.text, status: rStatus });
+          events.push({ kind: 'report', fromId: node.id, toId: leadNode.id, workerId: node.id, tsMs, stamp: rep.stamp, text: rep.text, status: rStatus, reviewStatus: revStatus });
         }
       }
     }
@@ -2157,35 +2422,180 @@ export function createFlowEngine(deps = {}) {
       }
 
       if (isOrcaMember(dg) || isOrcaMember(idxMeta)) node.kind = 'worker';
-      const rawStateSource = dg?.phase || idxMeta?.phase || '';
-      if (dg || liveSt || rawStateSource) {
-        node.phase = normalizePhase(rawStateSource, node.archived ? null : liveSt);
-        if (node.archived && (node.phase === 'idle' || node.phase === 'running')) {
-          node.phase = 'done';
-        }
-        if (!node.archived && node.syntheticPhase === 'waiting' && node.phase === 'idle') {
-          node.phase = 'waiting';
-        } else if (node.syntheticPhase === 'error' && (node.phase === 'idle' || node.phase === 'done') && !liveSt) {
-          node.phase = 'error';
-        } else if (node.reportCount > 0 && node.phase === 'idle') {
-          node.phase = 'done';
-        }
-      } else if (node.archived && (node.kind === 'ticket' || node.kind === 'session' || node.kind === 'worker')) {
-        node.phase = node.syntheticPhase === 'error' ? 'error' : 'done';
-      } else {
-        node.phase = node.syntheticPhase || (node.reportCount > 0 ? 'done' : 'idle');
+
+      const liveRawPhase = !node.archived && liveSt?.state ? extractExplicitPhaseFromRecord(liveSt.state) : '';
+      const digestRawPhase = extractExplicitPhaseFromRecord(dg);
+      const indexRawPhase = extractExplicitPhaseFromRecord(idxMeta);
+      const recordedPhase = digestRawPhase || indexRawPhase;
+      const rawRuntime = liveRawPhase || recordedPhase;
+
+      const latestTerminalTs = Math.max(Number(node.lastReportAt || 0), Number(node.lastInterruptAt || 0));
+      const interruptedAfterDispatch = Number(node.lastInterruptAt || 0) > 0
+        && Number(node.lastInterruptAt || 0) >= Number(node.lastDispatchAt || 0)
+        && Number(node.lastInterruptAt || 0) >= Number(node.lastReportAt || 0);
+      const awaitingFollowUp = !node.archived
+        && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0)
+        && Number(node.lastDispatchAt || 0) > Number(node.lastInterruptAt || 0);
+      const liveStartedNewTurn = Boolean(
+        !node.archived
+        && (
+          liveRawPhase === 'running'
+          || (liveTool && liveTool.inFlight)
+          || (liveSt?.lastRunStartedAt && liveSt.lastRunStartedAt > latestTerminalTs)
+        )
+      );
+
+      // Compute pendingInteractions BEFORE final phase so non-archived approvals elevate cleanly,
+      // and archived nodes ALWAYS strip stale waiting/approval/queue signals (P2-1).
+      node.pendingQuestion = node.archived ? '' : extractPendingQuestion(dg, liveSt);
+      const nodeCompIds = extractCompanionIdsFromMeta(idxMeta, dg);
+      const nodeCompNames = [idxMeta?.companionName, idxMeta?.title, dg?.title, node.role, node.title].filter(Boolean);
+      const directComp = (!node.archived && (node.isCanonicalCompanion || nodeCompIds.length > 0))
+        ? findCompanionMatch(nodeCompIds, nodeCompNames)
+        : null;
+      const leadComp = !node.archived
+        ? findCompanionMatch(
+          extractCompanionIdsFromMeta(leadIndex, leadDigest),
+          [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
+        )
+        : null;
+
+      // Resolve decoupled outcome, reviewStatus, runtimeState & phase (P1-11, P1-12, P2-1)
+      let outcome = null;
+      let reviewStatus = null;
+      let runtimeState = 'idle';
+
+      // 1) Derive history-level outcome & reviewStatus
+      if (interruptedAfterDispatch) {
+        outcome = node.syntheticOutcome || 'interrupted';
+      } else if (awaitingFollowUp) {
+        outcome = node.syntheticOutcome === 'failed' ? 'failed' : null;
+      } else if (node.syntheticOutcome) {
+        outcome = node.syntheticOutcome;
+      } else if (node.lastReportStatus === 'error') {
+        outcome = 'failed';
+      } else if (node.lastReportStatus === 'cancelled') {
+        outcome = 'cancelled';
+      } else if (node.lastReportStatus === 'interrupted') {
+        outcome = 'interrupted';
+      } else if (node.reportCount > 0 && node.lastReportStatus !== 'blocked') {
+        outcome = 'succeeded';
       }
 
-      const awaitingFollowUp = !node.archived && Number(node.lastDispatchAt || 0) > Number(node.lastReportAt || 0);
-      if (awaitingFollowUp && node.reportCount && ['idle', 'done'].includes(node.phase)) {
-        node.phase = 'running';
+      if (!awaitingFollowUp && !liveStartedNewTurn && !interruptedAfterDispatch) {
+        reviewStatus = node.lastReviewStatus || null;
       }
-      if (!node.archived && liveTool && liveTool.inFlight) {
-        node.liveToolHuman = liveTool.human;
-        if (node.phase === 'idle' || node.phase === 'done') node.phase = 'running';
-      } else if (!node.archived && histAct?.latestTool && node.phase === 'running') {
-        node.liveToolHuman = histAct.latestTool.human;
+
+      // 2) Merge digest / live task state without letting live `idle` overwrite `failed`/`interrupted`
+      const explicitDigestOutcome = normalizeExplicitOutcome(dg?.outcome || dg?.resultStatus || (dg?.error ? 'failed' : ''));
+      const liveStickyOutcome = (!node.archived && liveSt?.stickyOutcome && !(Number(node.lastDispatchAt || 0) > Number(liveSt.stickyOutcomeAt || 0)) && !(Number(node.lastReportAt || 0) > Number(liveSt.stickyOutcomeAt || 0) && node.lastReportStatus === 'ok'))
+        ? liveSt.stickyOutcome
+        : null;
+
+      if (rawRuntime === 'error' || liveStickyOutcome === 'failed' || explicitDigestOutcome === 'failed') {
+        outcome = 'failed';
+      } else if (rawRuntime === 'interrupted' || liveStickyOutcome === 'interrupted' || liveStickyOutcome === 'cancelled') {
+        outcome = liveStickyOutcome || explicitDigestOutcome || (outcome === 'cancelled' ? 'cancelled' : 'interrupted');
+      } else if (liveStartedNewTurn && rawRuntime === 'running') {
+        outcome = null;
+      } else if (rawRuntime === 'done' && outcome !== 'failed' && outcome !== 'interrupted' && outcome !== 'cancelled') {
+        outcome = 'succeeded';
+      } else if (liveRawPhase === 'done') {
+        outcome = 'succeeded';
       }
+
+      // 3) Resolve final runtimeState & phase with strict terminal priority over no-receipt inference
+      let nodePendingInteractions = [];
+      if (node.archived) {
+        node.queuedCount = 0;
+        node.liveToolHuman = null;
+        node.pendingQuestion = '';
+        nodePendingInteractions = [];
+        if (outcome === 'failed') {
+          runtimeState = 'stopped';
+          node.phase = 'error';
+        } else if (outcome === 'interrupted' || outcome === 'cancelled') {
+          runtimeState = 'interrupted';
+          node.phase = 'interrupted';
+        } else {
+          outcome = outcome || 'succeeded';
+          runtimeState = 'idle';
+          node.phase = (reviewStatus === 'needs_fix' || reviewStatus === 'rejected') ? 'needs_fix' : 'done';
+        }
+      } else {
+        if (directComp && directComp.interactions.length > 0) {
+          nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
+        }
+
+        const isExplicitWaiting = rawRuntime === 'waiting'
+          || (nodePendingInteractions.length > 0 && outcome !== 'failed' && rawRuntime !== 'stopped' && rawRuntime !== 'interrupted')
+          || ((!rawRuntime || rawRuntime === 'idle') && node.syntheticPhase === 'waiting' && node.lastReportStatus === 'blocked');
+
+        if (isExplicitWaiting) {
+          runtimeState = 'waiting';
+          node.phase = 'waiting';
+        } else if (rawRuntime === 'running' || (liveTool && liveTool.inFlight && !['stopped', 'interrupted', 'error'].includes(rawRuntime))) {
+          runtimeState = 'running';
+          node.phase = 'running';
+        } else if (rawRuntime === 'interrupted' || interruptedAfterDispatch || outcome === 'interrupted' || outcome === 'cancelled') {
+          runtimeState = node.syntheticRuntimeState === 'stopped' ? 'stopped' : 'interrupted';
+          outcome = outcome || 'interrupted';
+          node.phase = runtimeState === 'stopped' ? 'stopped' : 'interrupted';
+        } else if (rawRuntime === 'stopped' || node.syntheticRuntimeState === 'stopped' || node.syntheticPhase === 'stopped') {
+          runtimeState = 'stopped';
+          node.phase = outcome === 'failed' ? 'error' : 'stopped';
+        } else if (rawRuntime === 'error' || outcome === 'failed') {
+          runtimeState = rawRuntime === 'stopped' ? 'stopped' : 'idle';
+          outcome = 'failed';
+          node.phase = 'error';
+        } else if (rawRuntime === 'queued' || Number(node.queuedCount || 0) > 0) {
+          runtimeState = 'queued';
+          node.phase = 'queued';
+        } else if (reviewStatus === 'needs_fix' || reviewStatus === 'rejected') {
+          runtimeState = 'idle';
+          outcome = outcome || 'succeeded';
+          node.phase = 'needs_fix';
+        } else if (rawRuntime === 'done') {
+          // Explicit terminal 'done' outranks no-receipt active inference
+          runtimeState = 'idle';
+          outcome = 'succeeded';
+          node.phase = 'done';
+        } else if (awaitingFollowUp && (node.reportCount > 0 || node.syntheticPhase === 'running')) {
+          // Only infer running when runtime is idle/unknown (never stopped/interrupted/failed/done/archived)
+          runtimeState = 'running';
+          outcome = null;
+          node.phase = 'running';
+        } else if (node.reportCount > 0) {
+          runtimeState = 'idle';
+          outcome = outcome || 'succeeded';
+          node.phase = 'done';
+        } else if (!rawRuntime && node.syntheticPhase) {
+          node.phase = node.syntheticPhase;
+          runtimeState = node.phase === 'running' ? 'running' : 'idle';
+        } else {
+          runtimeState = 'idle';
+          node.phase = 'idle';
+        }
+
+        if (nodePendingInteractions.length === 0 && leadComp && leadComp.interactions.length > 0 && node.phase === 'waiting') {
+          nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
+        }
+        if (nodePendingInteractions.length > 0 && node.phase !== 'error' && node.phase !== 'stopped' && node.phase !== 'interrupted') {
+          runtimeState = 'waiting';
+          node.phase = 'waiting';
+        }
+
+        if (liveTool && liveTool.inFlight && node.phase === 'running') {
+          node.liveToolHuman = liveTool.human;
+        } else if (histAct?.latestTool && node.phase === 'running') {
+          node.liveToolHuman = histAct.latestTool.human;
+        }
+      }
+
+      node.runtimeState = runtimeState;
+      node.outcome = outcome;
+      node.reviewStatus = reviewStatus;
+      node.pendingInteractions = nodePendingInteractions;
 
       if (histAct) {
         if (!node.latestOutputRaw && histAct.latestAssistant) node.latestOutputRaw = histAct.latestAssistant;
@@ -2207,28 +2617,6 @@ export function createFlowEngine(deps = {}) {
       }
 
       node.relatedDocPath = node.docPaths[0] || null;
-      node.pendingQuestion = extractPendingQuestion(dg, liveSt);
-      const nodeCompIds = extractCompanionIdsFromMeta(idxMeta, dg);
-      const nodeCompNames = [idxMeta?.companionName, idxMeta?.title, dg?.title, node.role, node.title].filter(Boolean);
-      const directComp = (node.isCanonicalCompanion || nodeCompIds.length > 0)
-        ? findCompanionMatch(nodeCompIds, nodeCompNames)
-        : null;
-      const leadComp = findCompanionMatch(
-        extractCompanionIdsFromMeta(leadIndex, leadDigest),
-        [leadIndex?.companionName, leadIndex?.title, leadDigest?.title, leadNode?.title].filter(Boolean)
-      );
-      let nodePendingInteractions = [];
-      if (!node.archived) {
-        if (directComp && directComp.interactions.length > 0) {
-          nodePendingInteractions = formatPendingInteractionsForCompanion(directComp);
-        } else if (leadComp && leadComp.interactions.length > 0 && node.phase === 'waiting') {
-          nodePendingInteractions = formatPendingInteractionsForCompanion(leadComp);
-        }
-      }
-      node.pendingInteractions = nodePendingInteractions;
-      if (nodePendingInteractions.length > 0 && node.phase !== 'error') {
-        node.phase = 'waiting';
-      }
 
       node.shortStatus = buildNodeShortStatus(node, locale);
       node.cardSummary = buildNodeCardSummary(node, locale);
@@ -2236,13 +2624,21 @@ export function createFlowEngine(deps = {}) {
       node.reworkSummary = node.reworkReasonRaw ? sanitizeHumanText(node.reworkReasonRaw, 88) : '';
       const histRounds = node.isCanonicalCompanion ? 0 : (roundsBySession.get(node.sessionId) ?? histAct?.userTurnCount ?? 0);
       const roundCount = Math.max(1, node.dispatchCount || 0, histRounds);
+      const roundCountAtLeast = Boolean(
+        !node.isCanonicalCompanion && (
+          roundsAtLeastBySession.get(node.sessionId)
+          || (histAct && !histAct.complete && !roundsBySession.has(node.sessionId))
+        )
+      );
       const wrappedUp = isNodeWrappedUp(node, { lastRealUserTurnAt, nowMs });
       const isUnarchivedIndependent = !node.archived && (
         node.kind === 'ticket'
         || (node.kind === 'session' && Boolean(node.sessionIndexMatched) && !node.isCanonicalCompanion)
       );
       const needsWrapUp = !wrappedUp && isUnarchivedIndependent && !awaitingFollowUp &&
-        !node.queuedCount && node.phase === 'done' && !['blocked', 'needs_fix'].includes(node.lastReportStatus);
+        !node.queuedCount && node.phase === 'done' && node.outcome !== 'failed' &&
+        node.reviewStatus !== 'needs_fix' && node.reviewStatus !== 'rejected' &&
+        !['blocked', 'needs_fix', 'rejected', 'error'].includes(node.lastReportStatus);
       const hasReportSummary = Boolean(node.latestOutputRaw && node.latestOutputRaw.trim().length >= 8);
 
       if (wrappedUp) {
@@ -2253,8 +2649,12 @@ export function createFlowEngine(deps = {}) {
           kind: node.kind,
           role: node.role,
           phase: node.phase,
+          runtimeState: node.runtimeState,
+          outcome: node.outcome,
+          reviewStatus: node.reviewStatus,
           archived: Boolean(node.archived),
           roundCount,
+          roundCountAtLeast,
           cardSummary: node.cardSummary,
           relatedDocPath: node.relatedDocPath,
           sessionUrl: buildSessionUrl(node.sessionId, scopeInfo.deviceId, dg?.sessionUrl, idxMeta?.sessionUrl, node.sessionUrl),
@@ -2284,6 +2684,9 @@ export function createFlowEngine(deps = {}) {
         role: node.role,
         label: node.label,
         phase: node.phase,
+        runtimeState: node.runtimeState,
+        outcome: node.outcome,
+        reviewStatus: node.reviewStatus,
         modelDisplay,
         archived: Boolean(node.archived),
         isCurrentSession: Boolean(node.isCurrentSession),
@@ -2291,6 +2694,7 @@ export function createFlowEngine(deps = {}) {
         hasReportSummary,
         wrappedUp: false,
         roundCount,
+        roundCountAtLeast,
         reworkCount: node.reworkCount,
         dispatchCount: node.dispatchCount,
         reportCount: node.reportCount,
@@ -2325,32 +2729,58 @@ export function createFlowEngine(deps = {}) {
       leadNode.phase = 'waiting';
     }
 
-    const runningWorkers = workers.filter((w) => w.phase === 'running').length;
-    const waitingWorkers = workers.filter((w) => w.phase === 'waiting').length;
+    const runningWorkers = workers.filter((w) => !w.archived && w.phase === 'running').length;
+    const queuedWorkers = workers.filter((w) => !w.archived && w.phase === 'queued').length;
+    const waitingWorkers = workers.filter((w) => !w.archived && w.phase === 'waiting').length;
+    const needsFixWorkers = workers.filter((w) => w.phase === 'needs_fix' || w.reviewStatus === 'needs_fix' || w.reviewStatus === 'rejected').length;
+    const failedWorkers = workers.filter((w) => w.phase === 'error' || w.outcome === 'failed').length;
+    const interruptedWorkers = workers.filter((w) => w.phase === 'interrupted' || w.phase === 'stopped').length;
     const needsWrapCount = workers.filter((w) => w.needsWrapUp).length;
-    const doneWorkers = workers.filter((w) => w.phase === 'done' || (w.phase === 'idle' && Number(w.reportCount || 0) > 0)).length;
-    const activeWorkers = runningWorkers + waitingWorkers;
+    const doneWorkers = workers.filter((w) => (
+      w.phase === 'done'
+      && w.outcome !== 'failed'
+      && w.outcome !== 'cancelled'
+      && w.outcome !== 'interrupted'
+      && w.reviewStatus !== 'needs_fix'
+      && w.reviewStatus !== 'rejected'
+    )).length;
+    const activeWorkers = runningWorkers + waitingWorkers + queuedWorkers;
     const reworkTotal = workers.reduce((sum, w) => sum + Number(w.reworkCount || 0), 0);
 
     leadNode.workerCount = workers.length;
     leadNode.activeWorkerCount = activeWorkers;
     leadNode.runningWorkerCount = runningWorkers;
+    leadNode.queuedWorkerCount = queuedWorkers;
     leadNode.waitingWorkerCount = waitingWorkers;
+    leadNode.needsFixWorkerCount = needsFixWorkers;
+    leadNode.failedWorkerCount = failedWorkers;
+    leadNode.interruptedWorkerCount = interruptedWorkers;
     leadNode.doneWorkerCount = doneWorkers;
+    leadNode.runtimeState = ['running', 'waiting', 'stopped', 'interrupted', 'queued'].includes(leadNode.phase) ? leadNode.phase : 'idle';
+    leadNode.outcome = leadNode.phase === 'error' ? 'failed' : (leadNode.phase === 'interrupted' ? 'interrupted' : (leadNode.phase === 'done' ? 'succeeded' : null));
+    leadNode.reviewStatus = null;
     leadNode.shortStatus = buildNodeShortStatus(leadNode, locale);
     leadNode.cardSummary = leadNode.shortStatus;
     leadNode.humanSummary = buildNodeHumanSummary(leadNode, locale);
+
+    const windowHumanRounds = messages.filter(isRealHumanUserMessage).length;
+    const leadRoundCount = Math.max(1, windowHumanRounds, Number(leadRoundMeta?.minRounds || 0));
+    const leadRoundCountAtLeast = Boolean(leadRoundMeta?.atLeast);
 
     return {
       lead: {
         id: leadNode.id,
         sessionId: leadNode.sessionId,
         kind: 'lead',
-        roundCount: Math.max(1, messages.filter(isRealHumanUserMessage).length),
+        roundCount: leadRoundCount,
+        roundCountAtLeast: leadRoundCountAtLeast,
         stage: 0,
         role: leadNode.role,
         title: leadNode.title,
         phase: leadNode.phase,
+        runtimeState: leadNode.runtimeState,
+        outcome: leadNode.outcome,
+        reviewStatus: leadNode.reviewStatus,
         modelDisplay: leadNode.modelDisplay || null,
         shortStatus: leadNode.shortStatus,
         cardSummary: leadNode.cardSummary,
@@ -2361,7 +2791,11 @@ export function createFlowEngine(deps = {}) {
         workerCount: workers.length,
         activeWorkerCount: activeWorkers,
         runningWorkerCount: runningWorkers,
+        queuedWorkerCount: queuedWorkers,
         waitingWorkerCount: waitingWorkers,
+        needsFixWorkerCount: needsFixWorkers,
+        failedWorkerCount: failedWorkers,
+        interruptedWorkerCount: interruptedWorkers,
         doneWorkerCount: doneWorkers,
         wrappedCount: wrappedWorkers.length,
       },
@@ -2375,7 +2809,11 @@ export function createFlowEngine(deps = {}) {
         needsWrapCount,
         activeWorkers,
         runningWorkers,
+        queuedWorkers,
         waitingWorkers,
+        needsFixWorkers,
+        failedWorkers,
+        interruptedWorkers,
         doneWorkers,
         reworkTotal,
       },
@@ -2391,6 +2829,7 @@ export function createFlowEngine(deps = {}) {
       digestCache.clear();
       workerActCache.clear();
       roundsBySession.clear();
+      roundsAtLeastBySession.clear();
       liveTaskState.clear();
       liveWorkerTrail.clear();
       invalidateIndex();
@@ -2479,28 +2918,58 @@ export function createFlowEngine(deps = {}) {
         data.state && typeof data.state === 'object'
         && (data.state.archived === true || ['archived', 'deleted'].includes(String(data.state.status || '').toLowerCase()))
       );
-      if (data.state && typeof data.state === "object" && ('archived' in data.state || 'status' in data.state || 'deleted' in data.state)) invalidateIndex();
+      if (data.state && typeof data.state === 'object' && ('archived' in data.state || 'status' in data.state || 'deleted' in data.state)) invalidateIndex();
+      const now = getNow();
+      const ph = stateArchived ? 'done' : normalizePhase('', { state: data.state });
       if (stateArchived) {
         liveTaskState.delete(sid);
         liveToolActivity.delete(sid);
       } else {
-        liveTaskState.set(sid, { state: data.state || null, updatedAt: getNow() });
+        const prevLive = liveTaskState.get(sid);
+        let stickyOutcome = prevLive?.stickyOutcome || null;
+        let stickyOutcomeAt = prevLive?.stickyOutcomeAt || 0;
+        let lastRunStartedAt = prevLive?.lastRunStartedAt || 0;
+        if (ph === 'error') {
+          stickyOutcome = 'failed';
+          stickyOutcomeAt = now;
+        } else if (ph === 'interrupted') {
+          const rawP = String(data.state?.activity?.phase || data.state?.phase || data.state?.status || '').toLowerCase();
+          stickyOutcome = (rawP === 'cancelled' || rawP === 'canceled') ? 'cancelled' : 'interrupted';
+          stickyOutcomeAt = now;
+        } else if (ph === 'running') {
+          stickyOutcome = null;
+          stickyOutcomeAt = 0;
+          lastRunStartedAt = now;
+        } else if (ph === 'done') {
+          stickyOutcome = null;
+          stickyOutcomeAt = 0;
+        }
+        // Live `idle` or `stopped` preserves stickyOutcome (P1-11).
+        liveTaskState.set(sid, {
+          state: data.state || null,
+          updatedAt: now,
+          stickyOutcome,
+          stickyOutcomeAt,
+          lastRunStartedAt,
+        });
       }
       digestCache.delete(sid);
-      const ph = stateArchived ? 'done' : normalizePhase('', { state: data.state });
       if (ph !== 'running') {
         const prev = liveToolActivity.get(sid);
-        if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: getNow() });
+        if (prev && prev.inFlight) liveToolActivity.set(sid, { ...prev, inFlight: false, updatedAt: now });
       }
       bumpFeedRevision(sid);
-      bumpRelatedLeads(sid, ph === 'done' || ph === 'error');
+      bumpRelatedLeads(sid, ['done', 'error', 'interrupted', 'stopped'].includes(ph));
       return;
     }
 
     if (msg.name === 'did-message-created') {
       digestCache.delete(sid);
       workerActCache.delete(sid);
-      if (!data.role || data.role === 'user') roundsBySession.delete(sid);
+      if (!data.role || data.role === 'user') {
+        roundsBySession.delete(sid);
+        roundsAtLeastBySession.delete(sid);
+      }
       bumpFeedRevision(sid);
       bumpRelatedLeads(sid, true);
     }
@@ -2512,25 +2981,37 @@ export function createFlowEngine(deps = {}) {
     if (!force && !parseScopedSessionId(sid).isRemote && roundsBySession.has(sid)) return;
     const rev = revisionFor(sid);
     if (activity?.complete) {
-      roundsBySession.set(sid, activity.userTurnCount);
+      roundsBySession.set(sid, Math.max(roundsBySession.get(sid) || 0, activity.userTurnCount));
+      roundsAtLeastBySession.set(sid, false);
       return;
     }
     const seen = new Set();
-    let count = 0, cursor;
+    let count = 0, cursor, pages = 0, truncated = false;
     try {
       do {
+        pages += 1;
         const r = await hostCall('cindy_helper', 'get_chat_history', {
           session_ids: [sid], roles: ['user'], order: 'desc', limit: 200,
           include_rewound: false, include_full_history: false, ...(cursor ? { cursor } : {}),
         });
-        if (!r.ok || !Array.isArray(r.data?.messages) || rev !== revisionFor(sid)) return;
+        if (!r.ok || !Array.isArray(r.data?.messages) || rev !== revisionFor(sid)) {
+          truncated = true;
+          break;
+        }
         count += r.data.messages.filter(isDispatchTurn).length;
-        cursor = r.data.hasMore === false ? null : r.data.nextCursor;
-        if (cursor && seen.has(cursor)) return;
-        seen.add(cursor);
+        const hasMore = r.data.hasMore !== false;
+        cursor = hasMore ? (r.data.nextCursor || null) : null;
+        if (hasMore && !cursor) { truncated = true; break; }
+        if (cursor && (seen.has(cursor) || pages >= MAX_TURN_COUNT_PAGES)) { truncated = true; break; }
+        if (cursor) seen.add(cursor);
       } while (cursor);
-      roundsBySession.set(sid, Math.max(count, activity?.userTurnCount || 0));
-    } catch { /* Retain last valid count on transient history failure. */ }
+      const prevMax = roundsBySession.get(sid) || 0;
+      roundsBySession.set(sid, Math.max(prevMax, count, activity?.userTurnCount || 0));
+      roundsAtLeastBySession.set(sid, truncated);
+    } catch {
+      /* Retain last valid count on transient history failure. */
+      roundsAtLeastBySession.set(sid, true);
+    }
   }
 
   async function handleFlowSnapshot(args = {}) {
@@ -2543,9 +3024,10 @@ export function createFlowEngine(deps = {}) {
     if (!requestedSessionId && foregroundSession.sessionId) {
       requestedSessionId = foregroundSession.sessionId;
     }
+    let coldIndexRes = null;
     if (!requestedSessionId) {
-      const idxMap = await fetchSessionIndexMap(false);
-      for (const item of idxMap.values()) {
+      coldIndexRes = await fetchSessionIndexResult(Boolean(args.forceRefresh));
+      for (const item of coldIndexRes.map.values()) {
         if (!item.archived && item.source !== 'scheduler' && item.source !== 'plugin-page' && !isOrcaMember(item)) {
           requestedSessionId = item.id;
           break;
@@ -2553,7 +3035,24 @@ export function createFlowEngine(deps = {}) {
       }
     }
     if (!requestedSessionId) {
-      return { ok: true, payload: { changed: true, revision: 0, sessionId: '', foregroundSession: getForegroundSession(), lead: null, workers: [], wrappedWorkers: [], roleLinks: [], stats: { workerCount: 0, wrappedCount: 0, activeWorkers: 0, waitingWorkers: 0, reworkTotal: 0 } } };
+      return {
+        ok: true,
+        payload: {
+          changed: true,
+          revision: 0,
+          sessionId: '',
+          foregroundSession: getForegroundSession(),
+          degraded: Boolean(coldIndexRes?.degraded),
+          indexRetryPending: Boolean(coldIndexRes?.indexRetryPending),
+          indexRetryAt: coldIndexRes?.nextRetryAt || 0,
+          degradedReason: coldIndexRes?.error || '',
+          lead: null,
+          workers: [],
+          wrappedWorkers: [],
+          roleLinks: [],
+          stats: { workerCount: 0, wrappedCount: 0, activeWorkers: 0, waitingWorkers: 0, reworkTotal: 0 },
+        },
+      };
     }
     const scope = parseScopedSessionId(requestedSessionId);
     const cache = getOrCreateCache(scope.scopedId);
@@ -2566,11 +3065,13 @@ export function createFlowEngine(deps = {}) {
     const now = getNow();
 
     // Local sessions have host events. Only remote sessions need a time-based refresh.
+    // Degraded session index also auto-retries once its backoff timer elapses (P1-13).
     const variant = JSON.stringify([workingDir, locale, viewerSessionId]);
     const needsLivePoll = scope.isRemote && now - cache.lastLiveRefreshAt >= REMOTE_LIVE_POLL_BYPASS_MS;
+    const indexRetryDue = Boolean((sessionIndexCache.degraded || cache.indexDegraded) && now >= sessionIndexCache.nextRetryAt);
     const parent = !noParentHop && cache.parentView && sessionCaches.get(cache.parentView);
     const source = parent || cache;
-    if (!forceRefresh && !cache.dirty && !source.dirty && cache.hasInitialLoad && !needsLivePoll &&
+    if (!forceRefresh && !indexRetryDue && !cache.dirty && !source.dirty && cache.hasInitialLoad && !needsLivePoll &&
         cache.variant === variant && cache.lastSnapshot && cache.renderedRevision === cache.revision &&
         (!cache.parentView || (parent && parent.revision === cache.lastSnapshot.revision))) {
       if (source.recompute && now >= source.nextExpiry) {
@@ -2587,23 +3088,26 @@ export function createFlowEngine(deps = {}) {
         foregroundSession: getForegroundSession(), generatedAt: now,
       } };
     }
-    if (!forceRefresh && cache.retryAt > now) {
+    if (!forceRefresh && !indexRetryDue && cache.retryAt > now) {
       return { ok: true, payload: { changed: false, foregroundSession: getForegroundSession() } };
     }
     const requestId = cache.requestId = ++serial;
     if (cache.variant !== variant) cache.revision = ++serial;
 
-    // Parallel single-page history fetch + 1 batch list_sessions index (12s TTL)
+    // Parallel single-page history fetch + 1 batch list_sessions index (12s TTL, backoff retry on failure)
     const shouldSyncHist = forceRefresh || cache.dirty || !cache.hasInitialLoad || (scope.isRemote && needsLivePoll);
     const indexAtStart = indexGeneration;
-    const [, sessionIndexMap] = await Promise.all([
+    const [, indexResult] = await Promise.all([
       shouldSyncHist ? syncLeadHistory(cache, forceRefresh) : Promise.resolve(),
-      fetchSessionIndexMap(forceRefresh),
+      fetchSessionIndexResult(forceRefresh),
       ensureCompanionsWatch().catch(() => {}),
     ]);
+    const sessionIndexMap = indexResult.map;
     syncCompanionNamesIntoIndex(sessionIndexMap);
     if (requestId !== cache.requestId) return { ok: true, payload: { changed: false } };
-    if (!shouldSyncHist && needsLivePoll) {
+    const wasIndexDegraded = Boolean(cache.indexDegraded || cache.lastSnapshot?.degraded);
+    const isIndexDegraded = Boolean(indexResult.degraded);
+    if ((!shouldSyncHist && needsLivePoll) || (wasIndexDegraded !== isIndexDegraded) || (isIndexDegraded && indexRetryDue)) {
       cache.revision = ++serial;
     }
 
@@ -2611,6 +3115,11 @@ export function createFlowEngine(deps = {}) {
     if (!scope.isRemote && indexAtStart !== indexGeneration) cache.revision = ++serial;
     const orderedMessages = [...cache.messagesById.values()]
       .sort((a, b) => (parseTimestampMs(a.createdAt) - parseTimestampMs(b.createdAt)) || String(a.id).localeCompare(String(b.id)));
+
+    const leadRoundMeta = {
+      minRounds: Math.max(cache.maxObservedLeadRounds, cache.observedHumanMsgIds.size),
+      atLeast: Boolean(cache.historyHasMore || cache.leadHistoryPruned),
+    };
 
     const selfIndexMeta = sessionIndexMap.get(scope.scopedId) || null;
 
@@ -2637,7 +3146,7 @@ export function createFlowEngine(deps = {}) {
       workingDir,
       locale,
       sessionIndexMap,
-      viewerSessionId, [], upstream
+      viewerSessionId, [], upstream, leadRoundMeta
     );
     for (const rawChildId of prelimFromHistory._allDownstreamIds || []) {
       const scopedChild = scopeSessionId(scope.deviceId, rawChildId);
@@ -2666,7 +3175,7 @@ export function createFlowEngine(deps = {}) {
         locale,
         sessionIndexMap,
         viewerSessionId,
-        injectedChildren, upstream
+        injectedChildren, upstream, leadRoundMeta
       )
       : prelimFromHistory;
 
@@ -2713,39 +3222,58 @@ export function createFlowEngine(deps = {}) {
     }
 
     // Selective enrichment: NEVER fetch digest or chat_history for wrapped-up old nodes!
-    // Only query active/unwrapped main-canvas nodes (capped at MAX_ACTIVE_ENRICH_CONCURRENCY = 6).
+    // Cover ALL active/unwrapped main-canvas nodes via bounded concurrency queue (MAX_ACTIVE_ENRICH_CONCURRENCY = 6, P1-14).
     const digestTargets = [];
     const canvasWorkersToEnrich = [];
     for (const w of prelim.workers) {
       if (w.sessionId) {
         if (!scope.isRemote) linkWorkerToLead(parseScopedSessionId(w.sessionId).rawSessionId, scope.scopedId);
-        if (canvasWorkersToEnrich.length < MAX_ACTIVE_ENRICH_CONCURRENCY) {
-          canvasWorkersToEnrich.push(w);
-          const needsDigest = w.phase === 'running' || w.phase === 'waiting' || !w.hasReportSummary || !sessionIndexMap.has(w.rawSessionId);
-          if (needsDigest) digestTargets.push(w.sessionId);
-        }
+        canvasWorkersToEnrich.push(w);
+        const idxEntry = sessionIndexMap.get(w.sessionId) || null;
+        const needsDigest = !w.archived && (
+          w.phase === 'running'
+          || w.phase === 'waiting'
+          || w.phase === 'queued'
+          || !w.hasReportSummary
+          || !idxEntry
+          || !idxEntry.phase
+        );
+        if (needsDigest) digestTargets.push(w.sessionId);
       }
     }
 
-    const digestEntries = await Promise.all(
-      digestTargets.map(async (sid) => [sid, await fetchDigest(sid, forceRefresh)])
+    const digestEntries = await mapLimited(
+      digestTargets,
+      async (sid) => [sid, await fetchDigest(sid, forceRefresh)],
+      MAX_ACTIVE_ENRICH_CONCURRENCY
     );
     const displayDigest = args._parentTitle && !selfDigest?.title && !selfIndexMeta?.title
       ? { ...selfDigest, title: args._parentTitle } : selfDigest;
     const digestsBySession = new Map([[scope.scopedId, displayDigest], ...digestEntries]);
 
-    // Only call fetchWorkerActivity (get_chat_history) on active/waiting or summary-less main-canvas nodes!
+    // Call fetchWorkerActivity (get_chat_history) on active/waiting or summary-less main-canvas nodes via bounded queue!
     const actTargets = canvasWorkersToEnrich.filter((w) => {
+      if (w.archived) return false;
       const dg = digestsBySession.get(w.sessionId);
-      const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
-      return ph === 'running' || ph === 'waiting' || !w.hasReportSummary;
+      const ph = normalizePhase(
+        extractExplicitPhaseFromRecord(dg) || w.phase,
+        !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null
+      );
+      return ph === 'running' || ph === 'waiting' || ph === 'queued' || !w.hasReportSummary;
     });
-    const actEntries = await Promise.all(actTargets.map(async (w) => {
-      const dg = digestsBySession.get(w.sessionId);
-      const ph = normalizePhase(dg?.phase || w.phase, !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null);
-      const act = await fetchWorkerActivity(w.sessionId, ph === 'running' || ph === 'waiting', forceRefresh, workingDir);
-      return [w.sessionId, act];
-    }));
+    const actEntries = await mapLimited(
+      actTargets,
+      async (w) => {
+        const dg = digestsBySession.get(w.sessionId);
+        const ph = normalizePhase(
+          extractExplicitPhaseFromRecord(dg) || w.phase,
+          !scope.isRemote ? liveTaskState.get(parseScopedSessionId(w.sessionId).rawSessionId) : null
+        );
+        const act = await fetchWorkerActivity(w.sessionId, ph === 'running' || ph === 'waiting', forceRefresh, workingDir);
+        return [w.sessionId, act];
+      },
+      MAX_ACTIVE_ENRICH_CONCURRENCY
+    );
     const workerActBySession = new Map(actEntries);
 
     const residents = injectedChildren.filter(ch =>
@@ -2755,7 +3283,7 @@ export function createFlowEngine(deps = {}) {
     const recompute = () => {
       const result = buildFlowSnapshotModel(
         scope.scopedId, orderedMessages, digestsBySession, workerActBySession,
-        workingDir, locale, sessionIndexMap, viewerSessionId, injectedChildren, upstream
+        workingDir, locale, sessionIndexMap, viewerSessionId, injectedChildren, upstream, leadRoundMeta
       );
       const t = getNow();
       const expiries = result.workers.flatMap(w => [RECENT_ARCHIVE_GRACE_MS, CROSS_SESSION_GRACE_MS]
@@ -2765,6 +3293,25 @@ export function createFlowEngine(deps = {}) {
     };
     const model = recompute();
     delete model._allDownstreamIds;
+
+    // P1-13: If list_sessions failed and we already had valid canvas data, preserve last valid canvas rather than blanking it.
+    const preserveLastValid = Boolean(
+      isIndexDegraded
+      && cache.lastSnapshot
+      && (
+        (Array.isArray(cache.lastSnapshot.workers) && cache.lastSnapshot.workers.length > 0 && model.workers.length === 0)
+        || (Array.isArray(cache.lastSnapshot.wrappedWorkers) && cache.lastSnapshot.wrappedWorkers.length > 0 && model.workers.length === 0 && model.wrappedWorkers.length === 0)
+      )
+    );
+    const finalModel = preserveLastValid
+      ? {
+        lead: cache.lastSnapshot.lead,
+        workers: cache.lastSnapshot.workers,
+        wrappedWorkers: cache.lastSnapshot.wrappedWorkers,
+        roleLinks: cache.lastSnapshot.roleLinks,
+        stats: cache.lastSnapshot.stats,
+      }
+      : model;
 
     let upstreamSession = null;
     if (upstream) {
@@ -2777,7 +3324,7 @@ export function createFlowEngine(deps = {}) {
         sessionUrl: buildSessionUrl(upstream.parentScopedId, scope.deviceId, pIdx?.sessionUrl, pDg?.sessionUrl),
         mode: 'middle-tier',
       };
-      if (model.lead) model.lead.upstreamSession = upstreamSession;
+      if (finalModel.lead) finalModel.lead.upstreamSession = upstreamSession;
     }
 
     cache.lastLiveRefreshAt = getNow();
@@ -2788,12 +3335,16 @@ export function createFlowEngine(deps = {}) {
       foregroundSession: getForegroundSession(),
       isRemote: scope.isRemote,
       deviceId: scope.deviceId || 'local',
+      degraded: isIndexDegraded,
+      indexRetryPending: Boolean(indexResult.indexRetryPending),
+      indexRetryAt: indexResult.nextRetryAt || 0,
+      degradedReason: isIndexDegraded ? (indexResult.error || '') : '',
       generatedAt: getNow(),
       ...(upstreamSession ? { upstreamSession } : {}),
-      ...model,
+      ...finalModel,
     };
     if (cache.requestId === requestId) Object.assign(cache, {
-      lastSnapshot: payload, renderedRevision, variant, recompute, parentView: null,
+      lastSnapshot: payload, renderedRevision, variant, recompute, parentView: null, indexDegraded: isIndexDegraded,
     });
     return { ok: true, payload };
   }
@@ -2815,29 +3366,50 @@ export function createFlowEngine(deps = {}) {
     const localRaw = !scope.isRemote ? scope.rawSessionId : null;
     const liveSt = localRaw ? liveTaskState.get(localRaw) : null;
     const liveTool = localRaw ? liveToolActivity.get(localRaw) : null;
-    let phase = normalizePhase(digest?.phase, isArchived ? null : liveSt);
-    if (isArchived && (phase === 'running' || phase === 'idle')) phase = 'done';
-
-    const pseudoNode = {
-      kind: 'worker',
-      phase,
-      liveToolHuman: isArchived ? null : (liveTool?.inFlight ? liveTool.human : (act?.latestTool?.human || null)),
-      latestOutputRaw: act?.latestAssistant || '',
-      errorText: act?.latestError || (typeof digest?.error === 'string' ? digest.error : ''),
-    };
+    let phase = normalizePhase(extractExplicitPhaseFromRecord(digest) || extractExplicitPhaseFromRecord(idxMeta), isArchived ? null : liveSt);
+    let outcome = normalizeExplicitOutcome(digest?.outcome || (digest?.error ? 'failed' : '') || (!isArchived && liveSt?.stickyOutcome ? liveSt.stickyOutcome : ''));
+    let runtimeState = ['running', 'waiting', 'queued', 'stopped', 'interrupted'].includes(phase) ? phase : 'idle';
+    if (!isArchived && outcome === 'failed' && (phase === 'idle' || phase === 'done')) {
+      phase = 'error';
+    } else if (!isArchived && (outcome === 'interrupted' || outcome === 'cancelled') && phase === 'idle') {
+      phase = 'interrupted';
+      runtimeState = 'interrupted';
+    }
+    if (isArchived && ['running', 'idle', 'waiting', 'queued'].includes(phase)) {
+      phase = outcome === 'failed' ? 'error' : ((outcome === 'interrupted' || outcome === 'cancelled') ? 'interrupted' : 'done');
+      runtimeState = phase === 'error' ? 'stopped' : (phase === 'interrupted' ? 'interrupted' : 'idle');
+      if (phase === 'done') outcome = 'succeeded';
+    }
 
     const pendingQuestion = isArchived ? '' : extractPendingQuestion(digest, liveSt);
     const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, {
       role: digest?.title || '',
       title: digest?.title || '',
     });
+    const finalPhase = (!isArchived && pendingInteractions.length > 0 && phase !== 'error' && phase !== 'stopped' && phase !== 'interrupted') ? 'waiting' : phase;
+    if (finalPhase === 'waiting') runtimeState = 'waiting';
+
+    const pseudoNode = {
+      kind: 'worker',
+      archived: isArchived,
+      phase: finalPhase,
+      runtimeState,
+      outcome,
+      reviewStatus: null,
+      liveToolHuman: isArchived ? null : (liveTool?.inFlight ? liveTool.human : (act?.latestTool?.human || null)),
+      latestOutputRaw: act?.latestAssistant || '',
+      errorText: act?.latestError || (typeof digest?.error === 'string' ? digest.error : ''),
+    };
 
     return {
       ok: true,
       payload: {
         sessionId: scope.scopedId,
         archived: isArchived,
-        phase: pendingInteractions.length > 0 && phase !== 'error' ? 'waiting' : phase,
+        phase: finalPhase,
+        runtimeState,
+        outcome,
+        reviewStatus: null,
         modelDisplay: formatModelDisplay(digest?.current_route?.model || digest?.currentRoute?.model || digest?.model || ''),
         shortStatus: buildNodeShortStatus(pseudoNode, locale),
         humanSummary: buildNodeHumanSummary(pseudoNode, locale),
@@ -3033,9 +3605,14 @@ export function createFlowEngine(deps = {}) {
     const liveSt = localRaw ? (liveTaskState.get(localRaw) || null) : null;
     const liveTool = localRaw ? (liveToolActivity.get(localRaw) || null) : null;
 
-    let phase = normalizePhase(digest?.phase || idxMeta?.phase, isArchived ? null : liveSt);
-    if (!isArchived && liveTool?.inFlight && (phase === 'idle' || phase === 'done')) phase = 'running';
-    if (isArchived && (phase === 'running' || phase === 'idle')) phase = 'done';
+    let phase = normalizePhase(extractExplicitPhaseFromRecord(digest) || extractExplicitPhaseFromRecord(idxMeta), isArchived ? null : liveSt);
+    let outcome = normalizeExplicitOutcome(digest?.outcome || (digest?.error ? 'failed' : '') || (!isArchived && liveSt?.stickyOutcome ? liveSt.stickyOutcome : ''));
+    if (!isArchived && outcome === 'failed' && (phase === 'idle' || phase === 'done')) phase = 'error';
+    if (!isArchived && liveTool?.inFlight && (phase === 'idle' || phase === 'done') && outcome !== 'failed') phase = 'running';
+    if (isArchived && ['running', 'idle', 'waiting', 'queued'].includes(phase)) {
+      phase = outcome === 'failed' ? 'error' : ((outcome === 'interrupted' || outcome === 'cancelled') ? 'interrupted' : 'done');
+      if (phase === 'done') outcome = 'succeeded';
+    }
 
     const liveCompName = resolveCompanionDisplayName(idxMeta, digest);
     const rawTitle = liveCompName || digest?.title || idxMeta?.title || '';
@@ -3134,10 +3711,17 @@ export function createFlowEngine(deps = {}) {
     for (const ch of JSON.stringify(items)) contentStamp = ((contentStamp * 31) + ch.charCodeAt(0)) | 0;
     const pendingQuestion = isArchived ? '' : extractPendingQuestion(digest, liveSt);
     const pendingInteractions = isArchived ? [] : resolvePendingInteractionsForSession(scope.scopedId, { role, title: rawTitle });
-    const effectivePhase = pendingInteractions.length > 0 && phase !== 'error' ? 'waiting' : phase;
+    const effectivePhase = (!isArchived && pendingInteractions.length > 0 && phase !== 'error' && phase !== 'stopped' && phase !== 'interrupted') ? 'waiting' : phase;
+    const effectiveRuntimeState = ['running', 'waiting', 'queued', 'stopped', 'interrupted'].includes(effectivePhase) ? effectivePhase : 'idle';
+    const feedRoundCount = Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount);
+    const feedRoundCountAtLeast = Boolean(
+      roundsAtLeastBySession.get(scope.scopedId)
+      || (!roundsBySession.has(scope.scopedId) && histRes.data.hasMore === true)
+    );
     const feedSignature = [
-      role, modelDisplay?.name, userRoundCount, sessionUrl,
+      role, modelDisplay?.name, feedRoundCount, feedRoundCountAtLeast ? '1' : '0', sessionUrl,
       effectivePhase,
+      outcome || '',
       liveAction,
       items.length,
       contentStamp,
@@ -3156,7 +3740,11 @@ export function createFlowEngine(deps = {}) {
       role,
       kind: digest || idxMeta ? kind : '',
       phase: liveSt || liveTool?.inFlight || digest || idxMeta || pendingInteractions.length > 0 ? effectivePhase : '',
-      roundCount: Math.max(1, roundsBySession.get(scope.scopedId) ?? userRoundCount),
+      runtimeState: effectiveRuntimeState,
+      outcome,
+      reviewStatus: null,
+      roundCount: feedRoundCount,
+      roundCountAtLeast: feedRoundCountAtLeast,
       modelDisplay,
       startedAt,
       liveAction,

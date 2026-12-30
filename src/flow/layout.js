@@ -188,10 +188,12 @@ export function computeOrthogonalWires(tiers, boxesById) {
     for (const { node, box } of row.items) {
       const cx = box.x + box.w / 2;
       const cy = box.y;
-      const isRunning = node.phase === 'running';
-      const isWaiting = node.phase === 'waiting';
-      const isError = node.phase === 'error';
-      const tone = isRunning ? 'active' : (isWaiting ? 'warn' : (isError ? 'error' : 'calm'));
+      const isRunning = !node.archived && node.phase === 'running';
+      const isWaiting = !node.archived && node.phase === 'waiting';
+      const isError = node.phase === 'error' || node.phase === 'needs_fix' || node.outcome === 'failed' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected';
+      const isInterrupted = node.phase === 'interrupted' || node.phase === 'stopped';
+      const isQueued = !node.archived && node.phase === 'queued';
+      const tone = isRunning ? 'active' : (isWaiting ? 'warn' : (isError ? 'error' : (isInterrupted ? 'muted' : (isQueued ? 'queued' : 'calm'))));
 
       let d;
       if (rIdx === 0) {
@@ -211,7 +213,7 @@ export function computeOrthogonalWires(tiers, boxesById) {
         d,
         tone,
         flowing: isRunning,
-        dashed: isWaiting,
+        dashed: isWaiting || isError || isInterrupted || isQueued,
       });
     }
   });
@@ -252,8 +254,12 @@ export function computeOrthogonalWires(tiers, boxesById) {
       for (const { node, box } of reviewBoxes) {
         const rx = box.x + box.w / 2;
         const ry = box.y;
-        const isRunning = node.phase === 'running';
-        const isWaiting = node.phase === 'waiting';
+        const isRunning = !node.archived && node.phase === 'running';
+        const isWaiting = !node.archived && node.phase === 'waiting';
+        const isError = node.phase === 'error' || node.phase === 'needs_fix' || node.outcome === 'failed' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected';
+        const isInterrupted = node.phase === 'interrupted' || node.phase === 'stopped';
+        const isQueued = !node.archived && node.phase === 'queued';
+        const tone = isRunning ? 'active' : (isWaiting ? 'warn' : (isError ? 'error' : (isInterrupted ? 'muted' : (isQueued ? 'queued' : 'calm'))));
         wires.push({
           id: `wire_merge_to_${node.id}`,
           fromId: '__merge__',
@@ -261,9 +267,9 @@ export function computeOrthogonalWires(tiers, boxesById) {
           d: ry <= reviewTopY + 18
             ? buildOrthogonalBusPath(mergeCenterX, mergeBusY, rx, ry, reviewDropBusY, 10)
             : buildGutterDetourPath(mergeCenterX, mergeBusY, rx, ry, reviewDropBusY, gutter, ry - 18, 8),
-          tone: isRunning ? 'active' : (isWaiting ? 'warn' : 'calm'),
+          tone,
           flowing: isRunning,
-          dashed: isWaiting,
+          dashed: isWaiting || isError || isInterrupted || isQueued,
         });
       }
     }

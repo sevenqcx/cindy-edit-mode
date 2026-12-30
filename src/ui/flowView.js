@@ -45,11 +45,19 @@ const FLOW_TEXT = {
     loadingFlow: '正在同步实时工作流…',
     statusWait: '待确认',
     statusRun: '推进中',
+    statusQueued: '排队中',
     statusWrapUp: '待收尾',
     statusDone: '已交付',
+    statusNeedsFix: '待返修',
+    statusRejected: '未通过',
+    statusInterrupted: '已中断',
+    statusCancelled: '已取消',
+    statusStopped: '已停止',
     statusErr: '需处理',
     statusIdle: '待命',
     statusLead: '主控',
+    degradedNotice: '会话索引暂不可用，已保留当前画面并正在自动重试…',
+    degradedRetryBtn: '立即重试',
     kindWorker: '协同',
     kindTicket: '工单',
     kindSession: '跨会话',
@@ -61,6 +69,7 @@ const FLOW_TEXT = {
     upstreamParentView: '已回到主会话全局 · 直达主会话',
     upstreamMiddlePrefix: '来自主会话：',
     roundBadge: (n) => `第 ${n} 轮`,
+    roundBadgeAtLeast: (n) => `至少 ${n} 轮`,
     elapsedPrefix: '已跑 ',
     docTag: '文档',
     detailLink: '详情 ›',
@@ -174,11 +183,19 @@ const FLOW_TEXT = {
     loadingFlow: 'Syncing live workflow…',
     statusWait: 'Review',
     statusRun: 'Running',
+    statusQueued: 'Queued',
     statusWrapUp: 'To Wrap Up',
     statusDone: 'Delivered',
+    statusNeedsFix: 'Needs Fix',
+    statusRejected: 'Rejected',
+    statusInterrupted: 'Interrupted',
+    statusCancelled: 'Cancelled',
+    statusStopped: 'Stopped',
     statusErr: 'Blocked',
     statusIdle: 'Idle',
     statusLead: 'Lead',
+    degradedNotice: 'Session index temporarily unavailable — keeping last view and retrying…',
+    degradedRetryBtn: 'Retry Now',
     kindWorker: 'Team',
     kindTicket: 'Ticket',
     kindSession: 'Session',
@@ -190,6 +207,7 @@ const FLOW_TEXT = {
     upstreamParentView: 'Viewing Lead workflow · Open Lead',
     upstreamMiddlePrefix: 'From Lead: ',
     roundBadge: (n) => `Round ${n}`,
+    roundBadgeAtLeast: (n) => `${n}+ rounds`,
     elapsedPrefix: '',
     docTag: 'Doc',
     detailLink: 'Details ›',
@@ -455,13 +473,133 @@ function kindBadgeLabel(kind, txt) {
   return txt.kindWorker;
 }
 
+const FLOW_EXTRA_STYLE_ID = 'sidecar-flow-v311-extra-styles';
+const FLOW_EXTRA_CSS = `
+.wf-card.state-needs_fix {
+  border-color: var(--flow-rev-stroke);
+  box-shadow: inset 0 2px 0 var(--flow-rev-stroke), var(--wf-card-shadow);
+}
+.wf-state-pill.state-needs_fix {
+  background: var(--flow-rev-soft);
+  color: var(--flow-rev);
+}
+.wf-role-icon.state-needs_fix {
+  background: var(--flow-rev-soft);
+  color: var(--flow-rev);
+}
+.wf-port.state-needs_fix {
+  border-color: var(--flow-rev-stroke);
+}
+.wf-lead-dot.state-needs_fix {
+  background: var(--flow-rev-stroke);
+  box-shadow: 0 0 0 3px var(--flow-rev-soft);
+}
+.wf-card.state-interrupted,
+.wf-card.state-stopped {
+  border-style: dashed;
+  opacity: 0.92;
+}
+.wf-state-pill.state-interrupted {
+  background: var(--flow-warn-soft);
+  color: var(--flow-warn);
+}
+.wf-role-icon.state-interrupted {
+  background: var(--flow-warn-soft);
+  color: var(--flow-warn);
+}
+.wf-state-pill.state-stopped {
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--muted, #64748b);
+}
+.wf-role-icon.state-stopped {
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--muted, #64748b);
+}
+.wf-port.state-interrupted,
+.wf-port.state-stopped {
+  border-color: #94a3b8;
+}
+.wf-card.state-queued {
+  border-style: dotted;
+}
+.wf-state-pill.state-queued,
+.wf-role-icon.state-queued {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.wf-port.state-queued {
+  border-color: var(--accent);
+}
+.wf-degraded-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin: 8px 10px 0;
+  border-radius: 8px;
+  background: var(--flow-warn-soft);
+  border: 1px solid var(--flow-warn-stroke);
+  color: var(--flow-warn);
+  font-size: 12px;
+  line-height: 1.35;
+  flex-shrink: 0;
+  z-index: 4;
+}
+.wf-degraded-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wf-degraded-btn {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--flow-warn-stroke);
+  background: transparent;
+  color: var(--flow-warn);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wf-degraded-btn:hover {
+  background: var(--flow-warn-soft);
+}
+`;
+
+function ensureFlowExtraStyles() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById(FLOW_EXTRA_STYLE_ID)) return;
+  const styleEl = document.createElement('style');
+  styleEl.id = FLOW_EXTRA_STYLE_ID;
+  styleEl.textContent = FLOW_EXTRA_CSS;
+  document.head.appendChild(styleEl);
+}
+
+const POLL_BACKOFF_MS = [700, 1500, 3000, 6000, 10000];
+
+function formatRoundLabel(count, atLeast, txt) {
+  const n = Math.max(1, Number(count || 1));
+  return atLeast ? txt.roundBadgeAtLeast(n) : txt.roundBadge(n);
+}
+
 function getCalmVisualState(node) {
   if (!node) return 'done';
-  if (node.archived && node.phase === 'running') return 'done';
-  if (node.phase === 'running') return 'running';
-  if (node.phase === 'waiting') return 'waiting';
-  if (node.phase === 'error') return 'error';
-  if (node.phase === 'done' || Number(node.reportCount || 0) > 0) return 'done';
+  if (node.archived) {
+    if (node.outcome === 'failed' || node.phase === 'error') return 'error';
+    if (node.outcome === 'interrupted' || node.outcome === 'cancelled' || node.phase === 'interrupted') return 'interrupted';
+    if (node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected' || node.phase === 'needs_fix') return 'needs_fix';
+    return 'done';
+  }
+  if (node.phase === 'waiting' || node.runtimeState === 'waiting') return 'waiting';
+  if (node.phase === 'running' || node.runtimeState === 'running') return 'running';
+  if (node.phase === 'interrupted' || node.runtimeState === 'interrupted' || node.outcome === 'interrupted' || node.outcome === 'cancelled') return 'interrupted';
+  if (node.phase === 'stopped' || node.runtimeState === 'stopped') return node.outcome === 'failed' ? 'error' : 'stopped';
+  if (node.phase === 'error' || node.outcome === 'failed') return 'error';
+  if (node.phase === 'queued' || node.runtimeState === 'queued') return 'queued';
+  if (node.phase === 'needs_fix' || node.reviewStatus === 'needs_fix' || node.reviewStatus === 'rejected') return 'needs_fix';
+  if (node.phase === 'done' || (node.phase === 'idle' && Number(node.reportCount || 0) > 0 && node.outcome !== 'failed')) return 'done';
   return 'idle';
 }
 
@@ -531,9 +669,16 @@ export function createFlowViewController({
   onToast,
   getLocale,
 }) {
+  ensureFlowExtraStyles();
   const uid = `sfw_${Math.random().toString(36).slice(2, 6)}`;
   const snapshotCacheBySession = new Map();
   const feedCacheBySession = new Map();
+  const cardElById = new Map();
+  let leadCardEl = null;
+  let lastWireGeometryKey = '';
+  let lastWireStyleKey = '';
+  let lastOverlayHtml = '';
+  let wirePaintCount = 0;
   const state = {
     active: false,
     sessionId: '',
@@ -570,13 +715,19 @@ export function createFlowViewController({
     scale: 1,
     containerWidth: 400,
     pollTimer: null,
+    idleStreak: 0,
+    currentPollDelayMs: POLL_BACKOFF_MS[0],
     feedPollTimer: null,
     elapsedTimer: null,
     inFlight: false,
+    inFlightPromise: null,
+    inFlightForce: false,
+    inFlightSid: '',
     feedInFlight: false,
     feedFirstScrollPending: false,
     pendingRefresh: false,
     pendingForce: false,
+    pendingRefreshPromise: null,
     interactionDetails: new Map(), // `${companionId}:${ref}` -> { loading, detail, error, errorCode }
     interactionDrafts: new Map(),  // `${companionId}:${ref}` -> { choicesByQ, textByQ, planFeedback, submitting, allowInCindy, inlineError }
     interactionActiveIdx: new Map(), // nodeIdOrSessionId -> number
@@ -598,7 +749,13 @@ export function createFlowViewController({
     contextGeneration++;
     snapshotReqGen++;
     state.inFlight = false;
+    state.inFlightPromise = null;
+    state.inFlightForce = false;
+    state.inFlightSid = '';
     state.pendingRefresh = state.pendingForce = false;
+    state.pendingRefreshPromise = null;
+    state.idleStreak = 0;
+    state.currentPollDelayMs = POLL_BACKOFF_MS[0];
     setRefreshSpinning(false);
     lastNodeClick = { id: '', ts: 0 };
     clearDetail();
@@ -667,8 +824,11 @@ export function createFlowViewController({
   function updateHeaderIndicators() {
     const txt = tr();
     const snap = state.snapshot;
-    const waitingCnt = Number(snap?.stats?.waitingWorkers || 0);
-    if (tabAlertDotEl) tabAlertDotEl.hidden = waitingCnt <= 0;
+    const workers = Array.isArray(snap?.workers) ? snap.workers : [];
+    const activeWaitingCnt = workers.length > 0
+      ? workers.filter((w) => !w.archived && getCalmVisualState(w) === 'waiting').length
+      : Number(snap?.stats?.waitingWorkers || 0);
+    if (tabAlertDotEl) tabAlertDotEl.hidden = activeWaitingCnt <= 0;
 
     if (taskLabelEl) {
       const rootId = displayedRootSessionId();
@@ -721,7 +881,11 @@ export function createFlowViewController({
   function statusBadgeLabel(vState, node = null) {
     const txt = tr();
     if (vState === 'running') return txt.statusRun;
+    if (vState === 'queued') return txt.statusQueued;
     if (vState === 'waiting') return txt.statusWait;
+    if (vState === 'needs_fix') return node?.reviewStatus === 'rejected' ? txt.statusRejected : txt.statusNeedsFix;
+    if (vState === 'interrupted') return node?.outcome === 'cancelled' ? txt.statusCancelled : txt.statusInterrupted;
+    if (vState === 'stopped') return txt.statusStopped;
     if (vState === 'error') return txt.statusErr;
     if (vState === 'done') return node?.needsWrapUp ? txt.statusWrapUp : txt.statusDone;
     return txt.statusIdle;
@@ -856,6 +1020,7 @@ export function createFlowViewController({
   }
 
   function renderApprovalBlock(node, { inModal = false, extraSource = null, sessionUrl = '' } = {}) {
+    if (node?.archived || extraSource?.archived) return '';
     const txt = tr();
     const items = getPendingInteractionsFor(node, extraSource);
     const vState = node ? getCalmVisualState(node) : 'idle';
@@ -1032,8 +1197,8 @@ export function createFlowViewController({
   function renderMemberCard(node, hasBottomPort, isNarrow) {
     const txt = tr();
     const vState = getCalmVisualState(node);
-    const pendingList = Array.isArray(node.pendingInteractions) ? node.pendingInteractions : [];
-    const hasApproval = vState === 'waiting' || pendingList.length > 0;
+    const pendingList = node.archived ? [] : (Array.isArray(node.pendingInteractions) ? node.pendingInteractions : []);
+    const hasApproval = !node.archived && (vState === 'waiting' || pendingList.length > 0);
     const visualState = hasApproval ? 'waiting' : vState;
     const selected = state.selectedNodeId === node.id;
     const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
@@ -1041,11 +1206,24 @@ export function createFlowViewController({
     const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
     const relTime = formatFriendlyTime(node.lastActivityAt, txt);
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
+    const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
     const kindTag = kindBadgeLabel(node.kind, txt);
     const sUrl = node.sessionUrl || '';
     const sId = node.sessionId || '';
     const unlocked = !state.orderLocked;
     const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
+
+    const iconName = roleIconName(node);
+    const pillCls = `wf-state-pill state-${visualState} ${node.needsWrapUp ? 'is-wrapup' : ''}`.replace(/\s+/g, ' ').trim();
+    const pillLabel = statusBadgeLabel(visualState, node);
+    const pillKey = `${pillCls}|${isRunning ? 1 : 0}|${pillLabel}`;
+    const tagKey = [
+      node.kind || 'worker',
+      kindTag,
+      node.isCurrentSession ? '1' : '0',
+      node.archived ? '1' : '0',
+      node.modelDisplay ? `${node.modelDisplay.brand}:${node.modelDisplay.name}` : '',
+    ].join('|');
 
     return `
       <article class="wf-card state-${visualState} ${hasApproval ? 'has-approval-seal' : ''} ${selected ? 'is-selected' : ''} ${node.isCurrentSession ? 'is-current' : ''} ${unlocked ? 'is-reorderable' : ''}" data-flow-card="1" data-flow-action="select-node" data-node-id="${esc(node.id)}" ${unlocked ? 'draggable="true"' : ''} ${sId ? `data-feed-session="${esc(sId)}"` : ''} ${sUrl ? `data-session-url="${esc(sUrl)}"` : ''} ${!unlocked && (sId || sUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
@@ -1060,17 +1238,17 @@ export function createFlowViewController({
         <div class="wf-card-head">
           <div class="wf-card-identity">
             ${unlocked ? `<span class="wf-drag-grip" aria-hidden="true">${uiIcon('grip', 12)}</span>` : ''}
-            <span class="wf-role-icon state-${visualState}">${uiIcon(roleIconName(node), 13)}</span>
+            <span class="wf-role-icon state-${visualState}" data-icon-name="${esc(iconName)}">${uiIcon(iconName, 13)}</span>
             <h4 class="wf-role-name">${esc(node.role)}</h4>
           </div>
           ${hasApproval ? '' : `
-            <span class="wf-state-pill state-${visualState} ${node.needsWrapUp ? 'is-wrapup' : ''}">
+            <span class="${pillCls}" data-pill-key="${esc(pillKey)}">
               ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
-              ${esc(statusBadgeLabel(visualState, node))}
+              ${esc(pillLabel)}
             </span>
           `}
         </div>
-        <div class="wf-card-tags">
+        <div class="wf-card-tags" data-tag-key="${esc(tagKey)}">
           <span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindTag)}</span>
           ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
           ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
@@ -1081,9 +1259,9 @@ export function createFlowViewController({
           <div class="wf-foot-meta">
             ${isRunning
               ? `<span class="wf-elapsed-live" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>`
-              : (relTime ? `<span>${esc(relTime)}</span>` : '')
+              : (relTime ? `<span class="wf-rel-time">${esc(relTime)}</span>` : '')
             }
-            <span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>
+            <span class="wf-meta-pill">${esc(roundText)}</span>
           </div>
           <span class="wf-foot-more">${esc(txt.detailLink)}</span>
         </div>
@@ -1091,22 +1269,33 @@ export function createFlowViewController({
     `;
   }
 
-  function renderLeadCard(lead, tiers) {
+  function computeLeadViewProps(lead, tiers) {
     const txt = tr();
     const workers = [...tiers.primaryWorkers, ...tiers.reviewWorkers];
-    const running = workers.filter((w) => w.phase === 'running').length;
-    const waiting = workers.filter((w) => w.phase === 'waiting').length;
-    const wrapUp = workers.filter((w) => w.needsWrapUp).length;
-    const done = workers.filter((w) => !w.needsWrapUp && (w.phase === 'done' || (w.phase === 'idle' && Number(w.reportCount || 0) > 0))).length;
+    const states = workers.map((w) => ({ w, vs: getCalmVisualState(w) }));
+    const running = states.filter(({ vs }) => vs === 'running').length;
+    const queued = states.filter(({ vs }) => vs === 'queued').length;
+    const waiting = states.filter(({ w, vs }) => !w.archived && vs === 'waiting').length;
+    const needsFix = states.filter(({ vs }) => vs === 'needs_fix').length;
+    const failed = states.filter(({ vs }) => vs === 'error').length;
+    const interrupted = states.filter(({ vs }) => vs === 'interrupted' || vs === 'stopped').length;
+    const wrapUp = states.filter(({ w, vs }) => w.needsWrapUp && vs === 'done').length;
+    const done = states.filter(({ w, vs }) => !w.needsWrapUp && vs === 'done').length;
     const leadPending = Array.isArray(lead.pendingInteractions) ? lead.pendingInteractions : [];
     const leadHasApproval = leadPending.length > 0 || lead.phase === 'waiting';
-    const leadVisual = leadHasApproval ? 'waiting' : (running > 0 ? 'running' : (waiting > 0 ? 'waiting' : 'done'));
+    const leadVisual = leadHasApproval
+      ? 'waiting'
+      : (running > 0 ? 'running' : (waiting > 0 ? 'waiting' : (failed > 0 ? 'error' : (needsFix > 0 ? 'needs_fix' : 'done'))));
     const selected = state.selectedNodeId === lead.id;
 
     const isEn = String(typeof getLocale === 'function' ? getLocale() : 'zh-CN').toLowerCase().startsWith('en');
     const parts = [];
     if (running > 0) parts.push(isEn ? `${running} running` : `${running} 进行中`);
+    if (queued > 0) parts.push(isEn ? `${queued} queued` : `${queued} 排队中`);
     if (waiting > 0) parts.push(isEn ? `${waiting} to review` : `${waiting} 待确认`);
+    if (needsFix > 0) parts.push(isEn ? `${needsFix} needs fix` : `${needsFix} 待返修`);
+    if (failed > 0) parts.push(isEn ? `${failed} failed` : `${failed} 失败`);
+    if (interrupted > 0) parts.push(isEn ? `${interrupted} stopped` : `${interrupted} 已中断`);
     if (wrapUp > 0) parts.push(isEn ? `${wrapUp} to wrap up` : `${wrapUp} 待收尾`);
     if (done > 0) parts.push(isEn ? `${done} delivered` : `${done} 已交付`);
     const overview = parts.length > 0
@@ -1116,6 +1305,12 @@ export function createFlowViewController({
     const leadUrl = lead.sessionUrl || '';
     const leadSid = lead.sessionId || '';
     const leadSealText = leadPending.length > 1 ? String(leadPending.length) : txt.approveSealText;
+    const roundText = formatRoundLabel(Math.max(1, Number(lead.roundCount || 1)), Boolean(lead.roundCountAtLeast), txt);
+    return { txt, leadVisual, leadHasApproval, selected, overview, leadUrl, leadSid, leadSealText, roundText };
+  }
+
+  function renderLeadCard(lead, tiers) {
+    const { txt, leadVisual, leadHasApproval, selected, overview, leadUrl, leadSid, leadSealText, roundText } = computeLeadViewProps(lead, tiers);
     return `
       <article class="wf-lead-card state-${leadVisual} ${leadHasApproval ? 'has-approval-seal' : ''} ${selected ? 'is-selected' : ''}" data-flow-action="select-node" data-node-id="${esc(lead.id)}" ${leadSid ? `data-feed-session="${esc(leadSid)}"` : ''} ${leadUrl ? `data-session-url="${esc(leadUrl)}"` : ''} ${state.orderLocked && (leadSid || leadUrl) ? `title="${esc(txt.cardDblTip)}"` : ''}>
         ${leadHasApproval ? `
@@ -1127,15 +1322,267 @@ export function createFlowViewController({
         <div class="wf-lead-top">
           <span class="wf-role-icon state-${leadVisual}">${uiIcon('lead', 13)}</span>
           <span class="wf-lead-title">${esc(lead.title || lead.role || txt.currentTask)}</span>
-          <span class="wf-meta-pill">${esc(txt.roundBadge(Math.max(1, Number(lead.roundCount || 1))))}</span>
+          <span class="wf-meta-pill">${esc(roundText)}</span>
           <span class="wf-lead-dot state-${leadVisual}" aria-hidden="true"></span>
         </div>
-        <div class="wf-lead-sub-row">
+        <div class="wf-lead-sub-row" data-model-key="${esc(lead.modelDisplay ? `${lead.modelDisplay.brand}:${lead.modelDisplay.name}` : '')}">
           <div class="wf-lead-sub">${esc(overview)}</div>
           ${renderModelChip(lead.modelDisplay, 'in-lead')}
         </div>
       </article>
     `;
+  }
+
+  function htmlToElement(htmlStr) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = htmlStr.trim();
+    return tpl.content.firstElementChild;
+  }
+
+  function setAttrIfChanged(el, name, val) {
+    if (val === null || val === undefined || val === '') {
+      if (el.hasAttribute(name)) el.removeAttribute(name);
+    } else {
+      const s = String(val);
+      if (el.getAttribute(name) !== s) el.setAttribute(name, s);
+    }
+  }
+
+  function setTextIfChanged(el, text) {
+    if (!el) return;
+    const s = String(text ?? '');
+    if (el.textContent !== s) el.textContent = s;
+  }
+
+  function patchLeadCardEl(el, lead, tiers) {
+    const { txt, leadVisual, leadHasApproval, selected, overview, leadUrl, leadSid, leadSealText, roundText } = computeLeadViewProps(lead, tiers);
+    const nextClass = `wf-lead-card state-${leadVisual} ${leadHasApproval ? 'has-approval-seal' : ''} ${selected ? 'is-selected' : ''}`.replace(/\s+/g, ' ').trim();
+    if (el.className !== nextClass) el.className = nextClass;
+    setAttrIfChanged(el, 'data-node-id', lead.id);
+    setAttrIfChanged(el, 'data-feed-session', leadSid);
+    setAttrIfChanged(el, 'data-session-url', leadUrl);
+    setAttrIfChanged(el, 'title', state.orderLocked && (leadSid || leadUrl) ? txt.cardDblTip : '');
+
+    let seal = el.querySelector(':scope > .wf-approve-seal');
+    if (leadHasApproval) {
+      if (!seal) {
+        seal = htmlToElement(`<button type="button" class="wf-approve-seal" data-flow-action="open-approval" data-approval-node-id="${esc(lead.id)}" title="${esc(txt.approveSealTip)}" aria-label="${esc(txt.approveSealTip)}"><span class="wf-approve-seal-label">${esc(leadSealText)}</span></button>`);
+        el.insertBefore(seal, el.firstChild);
+      } else {
+        setAttrIfChanged(seal, 'data-approval-node-id', lead.id);
+        setAttrIfChanged(seal, 'title', txt.approveSealTip);
+        setAttrIfChanged(seal, 'aria-label', txt.approveSealTip);
+        setTextIfChanged(seal.querySelector('.wf-approve-seal-label'), leadSealText);
+      }
+    } else if (seal) {
+      seal.remove();
+    }
+
+    const portBottom = el.querySelector(':scope > .wf-port-bottom');
+    if (portBottom) {
+      const pCls = `wf-port wf-port-bottom state-${leadVisual}`;
+      if (portBottom.className !== pCls) portBottom.className = pCls;
+    }
+
+    const roleIcon = el.querySelector('.wf-lead-top > .wf-role-icon');
+    if (roleIcon) {
+      const iCls = `wf-role-icon state-${leadVisual}`;
+      if (roleIcon.className !== iCls) roleIcon.className = iCls;
+    }
+    setTextIfChanged(el.querySelector('.wf-lead-top > .wf-lead-title'), lead.title || lead.role || txt.currentTask);
+    setTextIfChanged(el.querySelector('.wf-lead-top > .wf-meta-pill'), roundText);
+    const dot = el.querySelector('.wf-lead-top > .wf-lead-dot');
+    if (dot) {
+      const dCls = `wf-lead-dot state-${leadVisual}`;
+      if (dot.className !== dCls) dot.className = dCls;
+    }
+
+    setTextIfChanged(el.querySelector('.wf-lead-sub-row > .wf-lead-sub'), overview);
+    const subRow = el.querySelector('.wf-lead-sub-row');
+    if (subRow) {
+      const nextModelHtml = renderModelChip(lead.modelDisplay, 'in-lead');
+      const prevModelKey = subRow.dataset.modelKey || '';
+      const nextModelKey = lead.modelDisplay ? `${lead.modelDisplay.brand}:${lead.modelDisplay.name}` : '';
+      if (prevModelKey !== nextModelKey) {
+        subRow.dataset.modelKey = nextModelKey;
+        const oldChip = subRow.querySelector('.wf-model-chip');
+        if (oldChip) oldChip.remove();
+        if (nextModelHtml) subRow.appendChild(htmlToElement(nextModelHtml));
+      }
+    }
+  }
+
+  function patchMemberCardEl(el, node, hasBottomPort) {
+    const txt = tr();
+    const vState = getCalmVisualState(node);
+    const pendingList = node.archived ? [] : (Array.isArray(node.pendingInteractions) ? node.pendingInteractions : []);
+    const hasApproval = !node.archived && (vState === 'waiting' || pendingList.length > 0);
+    const visualState = hasApproval ? 'waiting' : vState;
+    const selected = state.selectedNodeId === node.id;
+    const summary = node.cardSummary || node.humanSummary || node.shortStatus || '';
+    const isRunning = visualState === 'running';
+    const startedAt = Number(node.startedAt || node.lastActivityAt || 0) || Date.now();
+    const relTime = formatFriendlyTime(node.lastActivityAt, txt);
+    const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
+    const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
+    const kindTag = kindBadgeLabel(node.kind, txt);
+    const sUrl = node.sessionUrl || '';
+    const sId = node.sessionId || '';
+    const unlocked = !state.orderLocked;
+    const sealText = pendingList.length > 1 ? String(pendingList.length) : txt.approveSealText;
+
+    const nextClass = `wf-card state-${visualState} ${hasApproval ? 'has-approval-seal' : ''} ${selected ? 'is-selected' : ''} ${node.isCurrentSession ? 'is-current' : ''} ${unlocked ? 'is-reorderable' : ''}`.replace(/\s+/g, ' ').trim();
+    if (el.className !== nextClass) el.className = nextClass;
+    setAttrIfChanged(el, 'data-node-id', node.id);
+    setAttrIfChanged(el, 'draggable', unlocked ? 'true' : null);
+    setAttrIfChanged(el, 'data-feed-session', sId);
+    setAttrIfChanged(el, 'data-session-url', sUrl);
+    setAttrIfChanged(el, 'title', !unlocked && (sId || sUrl) ? txt.cardDblTip : '');
+
+    // Corner approval seal
+    let seal = el.querySelector(':scope > .wf-approve-seal');
+    if (hasApproval) {
+      if (!seal) {
+        seal = htmlToElement(`<button type="button" class="wf-approve-seal" data-flow-action="open-approval" data-approval-node-id="${esc(node.id)}" title="${esc(txt.approveSealTip)}" aria-label="${esc(txt.approveSealTip)}"><span class="wf-approve-seal-label">${esc(sealText)}</span></button>`);
+        el.insertBefore(seal, el.firstChild);
+      } else {
+        setAttrIfChanged(seal, 'data-approval-node-id', node.id);
+        setAttrIfChanged(seal, 'title', txt.approveSealTip);
+        setAttrIfChanged(seal, 'aria-label', txt.approveSealTip);
+        setTextIfChanged(seal.querySelector('.wf-approve-seal-label'), sealText);
+      }
+    } else if (seal) {
+      seal.remove();
+    }
+
+    // Running bar
+    let runBar = el.querySelector(':scope > .wf-running-bar');
+    if (isRunning && !runBar) {
+      runBar = htmlToElement('<span class="wf-running-bar" aria-hidden="true"></span>');
+      const topPort = el.querySelector(':scope > .wf-port-top');
+      el.insertBefore(runBar, topPort || el.firstChild);
+    } else if (!isRunning && runBar) {
+      runBar.remove();
+    }
+
+    // Ports
+    const topPort = el.querySelector(':scope > .wf-port-top');
+    if (topPort) {
+      const topCls = `wf-port wf-port-top state-${visualState}`;
+      if (topPort.className !== topCls) topPort.className = topCls;
+    }
+    let botPort = el.querySelector(':scope > .wf-port-bottom');
+    if (hasBottomPort) {
+      if (!botPort) {
+        botPort = htmlToElement(`<span class="wf-port wf-port-bottom state-${visualState}" aria-hidden="true"></span>`);
+        const head = el.querySelector(':scope > .wf-card-head');
+        el.insertBefore(botPort, head || null);
+      } else {
+        const botCls = `wf-port wf-port-bottom state-${visualState}`;
+        if (botPort.className !== botCls) botPort.className = botCls;
+      }
+    } else if (botPort) {
+      botPort.remove();
+    }
+
+    // Card header (drag grip, icon, role name, state pill)
+    const headEl = el.querySelector(':scope > .wf-card-head');
+    if (headEl) {
+      const ident = headEl.querySelector('.wf-card-identity');
+      if (ident) {
+        let grip = ident.querySelector('.wf-drag-grip');
+        if (unlocked && !grip) {
+          grip = htmlToElement(`<span class="wf-drag-grip" aria-hidden="true">${uiIcon('grip', 12)}</span>`);
+          ident.insertBefore(grip, ident.firstChild);
+        } else if (!unlocked && grip) {
+          grip.remove();
+        }
+        const iconEl = ident.querySelector('.wf-role-icon');
+        if (iconEl) {
+          const iCls = `wf-role-icon state-${visualState}`;
+          if (iconEl.className !== iCls) iconEl.className = iCls;
+          const nextIconName = roleIconName(node);
+          if (iconEl.dataset.iconName !== nextIconName) {
+            iconEl.dataset.iconName = nextIconName;
+            iconEl.innerHTML = uiIcon(nextIconName, 13);
+          }
+        }
+        setTextIfChanged(ident.querySelector('.wf-role-name'), node.role);
+      }
+      let pill = headEl.querySelector(':scope > .wf-state-pill');
+      if (hasApproval) {
+        if (pill) pill.remove();
+      } else {
+        const nextPillCls = `wf-state-pill state-${visualState} ${node.needsWrapUp ? 'is-wrapup' : ''}`.replace(/\s+/g, ' ').trim();
+        const nextPillLabel = statusBadgeLabel(visualState, node);
+        const nextPillKey = `${nextPillCls}|${isRunning ? 1 : 0}|${nextPillLabel}`;
+        if (!pill) {
+          pill = htmlToElement(`<span class="${nextPillCls}">${isRunning ? '<span class="wf-live-dot"></span>' : ''}${esc(nextPillLabel)}</span>`);
+          pill.dataset.pillKey = nextPillKey;
+          headEl.appendChild(pill);
+        } else if (pill.dataset.pillKey !== nextPillKey) {
+          pill.className = nextPillCls;
+          pill.innerHTML = `${isRunning ? '<span class="wf-live-dot"></span>' : ''}${esc(nextPillLabel)}`;
+          pill.dataset.pillKey = nextPillKey;
+        }
+      }
+    }
+
+    // Card tags (kind, current, archived, model chip)
+    const tagsEl = el.querySelector(':scope > .wf-card-tags');
+    if (tagsEl) {
+      const tagKey = [
+        node.kind || 'worker',
+        kindTag,
+        node.isCurrentSession ? '1' : '0',
+        node.archived ? '1' : '0',
+        node.modelDisplay ? `${node.modelDisplay.brand}:${node.modelDisplay.name}` : '',
+      ].join('|');
+      if (tagsEl.dataset.tagKey !== tagKey) {
+        tagsEl.dataset.tagKey = tagKey;
+        tagsEl.innerHTML = `
+          <span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindTag)}</span>
+          ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
+          ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
+          ${renderModelChip(node.modelDisplay)}
+        `;
+      }
+    }
+
+    // Summary (textContent only when changed -> preserves text selection!)
+    setTextIfChanged(el.querySelector(':scope > .wf-card-summary'), summary);
+
+    // Footer (elapsed/time + round pill + detail link)
+    const footMeta = el.querySelector(':scope > .wf-card-foot > .wf-foot-meta');
+    if (footMeta) {
+      const liveSpan = footMeta.querySelector('.wf-elapsed-live');
+      const relSpan = footMeta.querySelector('.wf-rel-time');
+      const pillSpan = footMeta.querySelector('.wf-meta-pill');
+      if (isRunning) {
+        if (relSpan) relSpan.remove();
+        if (!liveSpan) {
+          const ns = htmlToElement(`<span class="wf-elapsed-live" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>`);
+          footMeta.insertBefore(ns, pillSpan || null);
+        } else {
+          setAttrIfChanged(liveSpan, 'data-started-at', startedAt);
+          setTextIfChanged(liveSpan, formatElapsedDuration(startedAt, txt));
+        }
+      } else {
+        if (liveSpan) liveSpan.remove();
+        if (relTime) {
+          if (!relSpan) {
+            const ns = htmlToElement(`<span class="wf-rel-time">${esc(relTime)}</span>`);
+            footMeta.insertBefore(ns, pillSpan || null);
+          } else {
+            setTextIfChanged(relSpan, relTime);
+          }
+        } else if (relSpan) {
+          relSpan.remove();
+        }
+      }
+      setTextIfChanged(pillSpan, roundText);
+    }
+    setTextIfChanged(el.querySelector(':scope > .wf-card-foot > .wf-foot-more'), txt.detailLink);
   }
 
   function leadSessionId() {
@@ -1173,6 +1620,7 @@ export function createFlowViewController({
     const sessionUrl = detail?.sessionUrl || node.sessionUrl || '';
     const reworkNote = node.reworkSummary || '';
     const roundCount = Math.max(1, Number(node.roundCount || node.dispatchCount || 1));
+    const roundText = formatRoundLabel(roundCount, Boolean(node.roundCountAtLeast), txt);
 
     return `
       <div class="flow-drawer" data-flow-stop="1">
@@ -1180,7 +1628,7 @@ export function createFlowViewController({
           <div class="flow-drawer-title-row">
             <span class="flow-drawer-role">${esc(node.role)}</span>
             ${node.kind !== 'lead' ? `<span class="wf-kind-chip kind-${esc(node.kind || 'worker')}">${esc(kindBadgeLabel(node.kind, txt))}</span>` : ''}
-            <span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>
+            <span class="wf-meta-pill">${esc(roundText)}</span>
             ${node.isCurrentSession ? `<span class="wf-current-chip">${esc(txt.tagCurrent)}</span>` : ''}
             ${node.archived ? `<span class="wf-archived-chip">${esc(txt.tagArchived)}</span>` : ''}
             ${renderModelChip(detail?.modelDisplay || node.modelDisplay)}
@@ -1272,10 +1720,21 @@ export function createFlowViewController({
     const data = state.feedData;
     const role = data?.role || meta.role || txt.currentTask;
     const feedNode = { ...meta, kind: meta.kind === 'worker' || data?.kind === 'worker' ? 'worker' : meta.kind || data?.kind };
-    const phase = meta.archived || state.feedMeta?.archived || data?.archived ? 'done' : (data?.phase || meta.phase || 'idle');
+    const feedArchived = Boolean(meta.archived || state.feedMeta?.archived || data?.archived);
+    const phase = feedArchived
+      ? ((data?.outcome === 'failed' || meta.outcome === 'failed' || data?.phase === 'error' || meta.phase === 'error') ? 'error' : 'done')
+      : (data?.phase || meta.phase || 'idle');
     const roundCount = Math.max(1, Number(meta.roundCount || 1), Number(
       ['lead','session'].includes(meta.kind) ? 1 : data?.roundCount || 1));
-    const vState = getCalmVisualState({ phase, reportCount: data?.items?.length || 0 });
+    const roundAtLeast = Boolean(meta.roundCountAtLeast || data?.roundCountAtLeast);
+    const vState = getCalmVisualState({
+      archived: feedArchived,
+      phase,
+      runtimeState: data?.runtimeState || meta.runtimeState,
+      outcome: data?.outcome || meta.outcome,
+      reviewStatus: data?.reviewStatus || meta.reviewStatus,
+      reportCount: data?.items?.length || 0,
+    });
     const isRunning = vState === 'running';
     const startedAt = Number(data?.startedAt || meta.startedAt || 0) || Date.now();
     const modelDisp = data?.modelDisplay || meta.modelDisplay || null;
@@ -1360,9 +1819,9 @@ export function createFlowViewController({
               <span class="wf-feed-title">${esc(role)}</span>
               <span class="wf-state-pill state-${vState}">
                 ${isRunning ? '<span class="wf-live-dot"></span>' : ''}
-                ${esc(statusBadgeLabel(vState))}
+                ${esc(statusBadgeLabel(vState, feedNode))}
               </span>
-            <span class="wf-meta-pill">${esc(txt.roundBadge(roundCount))}</span>
+            <span class="wf-meta-pill">${esc(formatRoundLabel(roundCount, roundAtLeast, txt))}</span>
               ${isRunning ? `<span class="wf-elapsed-live wf-feed-elapsed" data-started-at="${startedAt}">${esc(formatElapsedDuration(startedAt, txt))}</span>` : ''}
               ${renderModelChip(modelDisp)}
             </div>
@@ -1474,19 +1933,46 @@ export function createFlowViewController({
     `;
   }
 
-  function paintWires(tiers) {
+  function renderDegradedBannerHtml() {
+    if (!state.snapshot?.degraded && !state.snapshot?.indexRetryPending) return '';
+    const txt = tr();
+    return `
+      <div class="wf-degraded-banner" role="status" data-flow-stop="1">
+        <span class="wf-degraded-text">${esc(txt.degradedNotice)}</span>
+        <button type="button" class="wf-degraded-btn" data-flow-action="retry-index">${esc(txt.degradedRetryBtn)}</button>
+      </div>
+    `;
+  }
+
+  function paintWires(tiers, { force = false, topologyKey = '' } = {}) {
     const world = stageEl.querySelector('.wf-world');
     const svg = stageEl.querySelector('.wf-wires-svg');
-    if (!world || !svg || !tiers || tiers.empty) return;
+    if (!world || !svg || !tiers || tiers.empty) return false;
 
     const boxesById = {};
+    const boxSigParts = [];
     world.querySelectorAll('[data-node-id]').forEach((el) => {
       const id = el.getAttribute('data-node-id');
-      if (id) boxesById[id] = measureRelativeBox(el, world);
+      if (id) {
+        const box = measureRelativeBox(el, world);
+        boxesById[id] = box;
+        boxSigParts.push(`${id}:${Math.round(box.x)},${Math.round(box.y)},${Math.round(box.w)},${Math.round(box.h)}`);
+      }
     });
 
     const w = Math.max(world.scrollWidth, world.offsetWidth, 320);
     const h = Math.max(world.scrollHeight, world.offsetHeight, 320);
+    const allWorkers = [...tiers.primaryWorkers, ...tiers.reviewWorkers];
+    const geometryKey = `${topologyKey}|${w}x${h}|${boxSigParts.join(';')}`;
+    const styleKey = allWorkers.map((n) => `${n.id}:${n.archived ? 'a' : ''}${n.phase}:${n.outcome || ''}:${n.reviewStatus || ''}`).join(';');
+
+    if (!force && svg.childNodes.length > 0 && geometryKey === lastWireGeometryKey && styleKey === lastWireStyleKey) {
+      return false;
+    }
+    lastWireGeometryKey = geometryKey;
+    lastWireStyleKey = styleKey;
+    wirePaintCount += 1;
+
     svg.setAttribute('width', String(w));
     svg.setAttribute('height', String(h));
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
@@ -1513,17 +1999,99 @@ export function createFlowViewController({
       if (wire.tone === 'error') {
         return `<path d="${wire.d}" fill="none" stroke="var(--flow-rev-stroke)" stroke-width="1.5" stroke-dasharray="4 4" stroke-opacity="0.65" stroke-linecap="round" stroke-linejoin="round"/>`;
       }
+      if (wire.tone === 'muted') {
+        return `<path d="${wire.d}" fill="none" stroke="var(--wf-wire-calm)" stroke-width="1.5" stroke-dasharray="3 4" stroke-opacity="0.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
+      if (wire.tone === 'queued') {
+        return `<path d="${wire.d}" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="2 4" stroke-opacity="0.65" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
       // Calm delivered/idle wire: clean quiet 1.5px neutral solid line, zero blinking!
       return `<path d="${wire.d}" fill="none" stroke="var(--wf-wire-calm)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`;
     }).join('');
+    return true;
   }
 
   let currentTiers = null;
+  let currentTopologyKey = '';
+
+  function resetCanvasDomRefs() {
+    cardElById.clear();
+    leadCardEl = null;
+    lastWireGeometryKey = '';
+    lastWireStyleKey = '';
+    lastOverlayHtml = '';
+  }
 
   function applyWorldTransform() {
     const world = stageEl.querySelector('.wf-world');
     if (world) {
       world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
+    }
+  }
+
+  function captureOverlayFocus(overlayHost) {
+    if (!overlayHost || typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    if (!active || !overlayHost.contains(active)) return null;
+    const field = active.getAttribute?.('data-flow-field');
+    if (!field) return null;
+    return {
+      field,
+      interactionKey: active.getAttribute('data-interaction-key') || '',
+      qIdx: active.getAttribute('data-q-idx') || '',
+      selStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+      selEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    };
+  }
+
+  function restoreOverlayFocus(overlayHost, saved) {
+    if (!overlayHost || !saved) return;
+    let selector = `[data-flow-field="${saved.field}"]`;
+    if (saved.interactionKey) selector += `[data-interaction-key="${saved.interactionKey}"]`;
+    if (saved.qIdx) selector += `[data-q-idx="${saved.qIdx}"]`;
+    const target = overlayHost.querySelector(selector);
+    if (target && typeof target.focus === 'function') {
+      target.focus({ preventScroll: true });
+      if (saved.selStart !== null && typeof target.setSelectionRange === 'function') {
+        try { target.setSelectionRange(saved.selStart, saved.selEnd ?? saved.selStart); } catch {}
+      }
+    }
+  }
+
+  function reconcileTierRows(tierEl, rowGroups, colWidthCss, hasBottomPortFn, isNarrow) {
+    while (tierEl.children.length > rowGroups.length) {
+      tierEl.lastElementChild.remove();
+    }
+    for (let rIdx = 0; rIdx < rowGroups.length; rIdx++) {
+      const rowItems = rowGroups[rIdx];
+      let rowEl = tierEl.children[rIdx];
+      if (!rowEl) {
+        rowEl = document.createElement('div');
+        tierEl.appendChild(rowEl);
+      }
+      const nextRowCls = `wf-card-row cols-${rowItems.length}`;
+      if (rowEl.className !== nextRowCls) rowEl.className = nextRowCls;
+      if (rowEl.style.getPropertyValue('--wf-card-w') !== colWidthCss) {
+        rowEl.style.setProperty('--wf-card-w', colWidthCss);
+      }
+      const hasBottom = hasBottomPortFn(rIdx, rowGroups.length);
+      for (let cIdx = 0; cIdx < rowItems.length; cIdx++) {
+        const w = rowItems[cIdx];
+        let cardEl = cardElById.get(w.id);
+        if (!cardEl) {
+          cardEl = htmlToElement(renderMemberCard(w, hasBottom, isNarrow));
+          cardElById.set(w.id, cardEl);
+        } else {
+          patchMemberCardEl(cardEl, w, hasBottom);
+        }
+        // Only move in DOM when position actually changed (preserves focus & text selection!)
+        if (rowEl.children[cIdx] !== cardEl) {
+          rowEl.insertBefore(cardEl, rowEl.children[cIdx] || null);
+        }
+      }
+      while (rowEl.children.length > rowItems.length) {
+        rowEl.lastElementChild.remove();
+      }
     }
   }
 
@@ -1545,8 +2113,9 @@ export function createFlowViewController({
     state.containerWidth = measuredW;
 
     if (state.loading && !state.snapshot) {
+      resetCanvasDomRefs();
       stageEl.innerHTML = `
-        <div class="flow-canvas-shell" data-flow-canvas="1">
+        <div class="flow-canvas-shell" data-flow-canvas="1" data-wf-mode="loading">
           <div class="flow-empty-wrap">
             <div class="flow-skeleton-card">
               <div class="flow-skel-line w-60"></div>
@@ -1569,11 +2138,13 @@ export function createFlowViewController({
     const hasDrawer = Boolean(state.selectedNodeId || state.addDrawerOpen || state.wrappedDrawerOpen || state.feedOpen);
 
     if (tiers.empty) {
+      resetCanvasDomRefs();
       const allWrapped = wrappedCount > 0;
       const isEnLoc = String(typeof getLocale === 'function' ? getLocale() : 'zh-CN').toLowerCase().startsWith('en');
       const quickCards = isEnLoc ? QUICK_LAUNCH_CARDS.en : QUICK_LAUNCH_CARDS['zh-CN'];
       stageEl.innerHTML = `
-        <div class="flow-canvas-shell" data-flow-canvas="1">
+        <div class="flow-canvas-shell" data-flow-canvas="1" data-wf-mode="empty">
+          ${renderDegradedBannerHtml()}
           <div class="flow-empty-wrap">
             <div class="flow-hero-stage">
               <div class="flow-hero-badge ${allWrapped ? 'is-calm-done' : ''}">
@@ -1624,55 +2195,140 @@ export function createFlowViewController({
     for (let i = 0; i < tiers.primaryWorkers.length; i += primaryCols) {
       primaryRows.push(tiers.primaryWorkers.slice(i, i + primaryCols));
     }
+    const reviewRows = [];
+    if (tiers.hasReviewTier) {
+      for (let i = 0; i < tiers.reviewWorkers.length; i += reviewCols) {
+        reviewRows.push(tiers.reviewWorkers.slice(i, i + reviewCols));
+      }
+    }
 
-    const widthFor = primaryCols => isNarrow
-      ? (primaryCols === 1 ? 'min(300px, calc(100% - 8px))' : 'calc((100% - 12px) / 2)')
-      : (primaryCols === 3 ? 'minmax(196px, 232px)' : (primaryCols === 2 ? 'minmax(204px, 264px)' : '288px'));
+    const widthFor = (cols) => isNarrow
+      ? (cols === 1 ? 'min(300px, calc(100% - 8px))' : 'calc((100% - 12px) / 2)')
+      : (cols === 3 ? 'minmax(196px, 232px)' : (cols === 2 ? 'minmax(204px, 264px)' : '288px'));
 
     const upstream = state.snapshot?.upstreamSession || tiers.lead?.upstreamSession || null;
     const upstreamBarHtml = upstream && upstream.sessionUrl ? `
-      <button type="button" class="wf-upstream-bar" ${jumpAttrs({sessionId: upstream.id}, upstream.sessionUrl)} title="${esc(upstream.title || '')}">
+      <button type="button" class="wf-upstream-bar" ${jumpAttrs({ sessionId: upstream.id }, upstream.sessionUrl)} title="${esc(upstream.title || '')}">
         <span class="wf-upstream-arrow" aria-hidden="true">↑</span>
         <span class="wf-upstream-text">${esc(upstream.mode === 'parent-view' ? txt.upstreamParentView : `${txt.upstreamMiddlePrefix}${upstream.title || ''}`)}</span>
         ${uiIcon('arrow', 11)}
       </button>
     ` : '';
 
-    stageEl.innerHTML = `
-      <div class="flow-canvas-shell ${isNarrow ? 'is-narrow' : 'is-wide'}" data-flow-canvas="1">
-        <div class="wf-viewport">
-          <div class="wf-world" style="transform: translate(${state.panX}px, ${state.panY}px) scale(${state.scale})">
-            <svg class="wf-wires-svg" aria-hidden="true"></svg>
-            <div class="wf-tree">
-              <div class="wf-lead-row">
-                ${upstreamBarHtml}
-                ${renderLeadCard(tiers.lead, tiers)}
+    // Incremental Canvas Shell (Optimization-3): preserve viewport, scroll, focus, text selection & card DOM refs!
+    let shell = stageEl.querySelector(':scope > .flow-canvas-shell[data-wf-mode="canvas"]');
+    if (!shell) {
+      resetCanvasDomRefs();
+      stageEl.innerHTML = `
+        <div class="flow-canvas-shell ${isNarrow ? 'is-narrow' : 'is-wide'}" data-flow-canvas="1" data-wf-mode="canvas">
+          <div class="wf-degraded-slot"></div>
+          <div class="wf-viewport">
+            <div class="wf-world">
+              <svg class="wf-wires-svg" aria-hidden="true"></svg>
+              <div class="wf-tree">
+                <div class="wf-lead-row"></div>
+                <div class="wf-tier-block" data-tier="primary"></div>
               </div>
-              <div class="wf-tier-block">
-                ${primaryRows.map((rowItems, rIdx) => {
-                  const isLastPrimaryRow = rIdx === primaryRows.length - 1;
-                  return `
-                    <div class="wf-card-row cols-${rowItems.length}" style="--wf-card-w: ${widthFor(primaryCols)}">
-                      ${rowItems.map((w) => renderMemberCard(w, tiers.hasReviewTier && isLastPrimaryRow, isNarrow)).join('')}
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-              ${tiers.hasReviewTier ? `
-                <div class="wf-tier-block wf-tier-review">
-                  ${Array.from({length: Math.ceil(tiers.reviewWorkers.length / reviewCols)}, (_, i) => {
-                    const row = tiers.reviewWorkers.slice(i * reviewCols, (i + 1) * reviewCols);
-                    return `<div class="wf-card-row cols-${row.length}" style="--wf-card-w: ${widthFor(reviewCols)}">
-                      ${row.map(w => renderMemberCard(w, false, isNarrow)).join('')}
-                    </div>`;
-                  }).join('')}
-                </div>
-              ` : ''}
             </div>
           </div>
+          <div class="flow-dock"></div>
+          <div class="wf-overlays-host"></div>
         </div>
+      `;
+      shell = stageEl.querySelector(':scope > .flow-canvas-shell[data-wf-mode="canvas"]');
+    }
 
-        <div class="flow-dock ${hasDrawer ? 'shifted' : ''}">
+    const nextShellCls = `flow-canvas-shell ${isNarrow ? 'is-narrow' : 'is-wide'}`;
+    if (shell.className !== nextShellCls) shell.className = nextShellCls;
+
+    const degradedSlot = shell.querySelector(':scope > .wf-degraded-slot');
+    if (degradedSlot) {
+      const nextDegradedHtml = renderDegradedBannerHtml();
+      if (degradedSlot.dataset.degradedHtml !== nextDegradedHtml) {
+        degradedSlot.dataset.degradedHtml = nextDegradedHtml;
+        degradedSlot.innerHTML = nextDegradedHtml;
+      }
+    }
+
+    const world = shell.querySelector('.wf-world');
+    const nextTransform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
+    if (world && world.style.transform !== nextTransform) {
+      world.style.transform = nextTransform;
+    }
+
+    // Reconcile Lead row (upstream bar + Lead card reused by ID)
+    const leadRow = shell.querySelector('.wf-lead-row');
+    if (leadRow) {
+      const prevUpKey = leadRow.dataset.upstreamKey || '';
+      const nextUpKey = upstream && upstream.sessionUrl ? `${upstream.id}|${upstream.mode || ''}|${upstream.title || ''}|${upstream.sessionUrl}` : '';
+      if (prevUpKey !== nextUpKey) {
+        leadRow.dataset.upstreamKey = nextUpKey;
+        const oldBar = leadRow.querySelector(':scope > .wf-upstream-bar');
+        if (oldBar) oldBar.remove();
+        if (upstreamBarHtml) {
+          leadRow.insertBefore(htmlToElement(upstreamBarHtml), leadRow.firstChild);
+        }
+      }
+
+      if (!leadCardEl || leadCardEl.getAttribute('data-node-id') !== tiers.lead.id || !leadRow.contains(leadCardEl)) {
+        const oldLead = leadRow.querySelector(':scope > .wf-lead-card');
+        if (oldLead) oldLead.remove();
+        leadCardEl = htmlToElement(renderLeadCard(tiers.lead, tiers));
+        leadRow.appendChild(leadCardEl);
+      } else {
+        patchLeadCardEl(leadCardEl, tiers.lead, tiers);
+      }
+    }
+
+    // Prune cardElById entries for workers removed from canvas
+    const liveWorkerIds = new Set([
+      ...tiers.primaryWorkers.map((w) => w.id),
+      ...tiers.reviewWorkers.map((w) => w.id),
+    ]);
+    for (const [id, el] of cardElById.entries()) {
+      if (!liveWorkerIds.has(id)) {
+        el.remove();
+        cardElById.delete(id);
+      }
+    }
+
+    // Reconcile Primary tier & optional Review tier cards in place
+    const treeEl = shell.querySelector('.wf-tree');
+    const primaryTierEl = treeEl?.querySelector(':scope > .wf-tier-block[data-tier="primary"]');
+    if (primaryTierEl) {
+      reconcileTierRows(
+        primaryTierEl,
+        primaryRows,
+        widthFor(primaryCols),
+        (rIdx, totalRows) => tiers.hasReviewTier && rIdx === totalRows - 1,
+        isNarrow
+      );
+    }
+
+    let reviewTierEl = treeEl?.querySelector(':scope > .wf-tier-block[data-tier="review"]');
+    if (tiers.hasReviewTier) {
+      if (!reviewTierEl && treeEl) {
+        reviewTierEl = document.createElement('div');
+        reviewTierEl.className = 'wf-tier-block wf-tier-review';
+        reviewTierEl.setAttribute('data-tier', 'review');
+        treeEl.appendChild(reviewTierEl);
+      }
+      if (reviewTierEl) {
+        reconcileTierRows(reviewTierEl, reviewRows, widthFor(reviewCols), () => false, isNarrow);
+      }
+    } else if (reviewTierEl) {
+      reviewTierEl.remove();
+    }
+
+    // Reconcile Dock in place
+    const dockEl = shell.querySelector(':scope > .flow-dock');
+    if (dockEl) {
+      const nextDockCls = `flow-dock ${hasDrawer ? 'shifted' : ''}`.trim();
+      if (dockEl.className !== nextDockCls) dockEl.className = nextDockCls;
+      const dockKey = `${txt.fitBtn}|${txt.addNodeBtn}|${wrappedCount}|${state.wrappedDrawerOpen ? 1 : 0}`;
+      if (dockEl.dataset.dockKey !== dockKey) {
+        dockEl.dataset.dockKey = dockKey;
+        dockEl.innerHTML = `
           <button type="button" class="flow-dock-btn" data-flow-action="fit-view">${uiIcon('fit', 12)}<span>${esc(txt.fitBtn)}</span></button>
           <span class="flow-dock-sep"></span>
           <button type="button" class="flow-dock-btn primary" data-flow-action="open-add">${uiIcon('plus', 12)}<span>${esc(txt.addNodeBtn)}</span></button>
@@ -1680,18 +2336,39 @@ export function createFlowViewController({
             <span class="flow-dock-sep"></span>
             <button type="button" class="flow-dock-btn subtle-wrapped ${state.wrappedDrawerOpen ? 'active' : ''}" data-flow-action="open-wrapped">${esc(txt.dockWrappedBtn(wrappedCount))}</button>
           ` : ''}
-        </div>
+        `;
+      }
+    }
 
-        ${renderSelectedDrawer(tiers)}
-        ${renderWrappedDrawer()}
-        ${renderAddDrawer()}
-        ${renderFeedModal()}
-      </div>
-    `;
+    // Reconcile Overlays (drawers & feed modal) separately without touching canvas viewport!
+    const overlayHost = shell.querySelector(':scope > .wf-overlays-host');
+    if (overlayHost) {
+      const nextOverlayHtml = `${renderSelectedDrawer(tiers)}${renderWrappedDrawer()}${renderAddDrawer()}${renderFeedModal()}`;
+      if (nextOverlayHtml !== lastOverlayHtml) {
+        const savedFocus = captureOverlayFocus(overlayHost);
+        lastOverlayHtml = nextOverlayHtml;
+        overlayHost.innerHTML = nextOverlayHtml;
+        restoreOverlayFocus(overlayHost, savedFocus);
+      }
+    }
 
-    // Measure live DOM boxes and paint zero-crossing orthogonal bus wires
-    paintWires(tiers);
-    requestAnimationFrame(() => paintWires(tiers));
+    // Only recompute & repaint SVG wires when topology, column count, card geometry or wire tone changed!
+    currentTopologyKey = [
+      tiers.lead.id,
+      primaryCols,
+      reviewCols,
+      isNarrow ? 'n' : 'w',
+      primaryRows.map((r) => r.map((w) => w.id).join(',')).join('/'),
+      reviewRows.map((r) => r.map((w) => w.id).join(',')).join('/'),
+    ].join('|');
+    paintWires(tiers, { topologyKey: currentTopologyKey });
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (currentTiers && !currentTiers.empty) {
+          paintWires(currentTiers, { topologyKey: currentTopologyKey });
+        }
+      });
+    }
     syncElapsedTicker(tiers);
     restoreFeedScroll(hadFeedBody, prevFeedNearBottom, prevFeedScrollTop);
   }
@@ -1914,75 +2591,189 @@ export function createFlowViewController({
         state.containerWidth = nextW;
         if (state.active) render();
       } else if (state.active && currentTiers && !currentTiers.empty) {
-        paintWires(currentTiers);
+        paintWires(currentTiers, { topologyKey: currentTopologyKey });
       }
     });
     resizeObserver.observe(stageEl);
   }
 
-  async function refreshSnapshot(force = false) {
-    const sid = effectiveSessionId();
-    if (state.inFlight) {
-      state.pendingRefresh = true;
-      if (force) state.pendingForce = true;
-      return;
+  function hasActiveRunningWork() {
+    const snap = state.snapshot;
+    if (!snap) return false;
+    const workers = Array.isArray(snap.workers) ? snap.workers : [];
+    return workers.some((w) => !w.archived && (w.phase === 'running' || w.phase === 'queued'));
+  }
+
+  function computeNextPollDelayMs() {
+    if (state.snapshot?.indexRetryPending && state.snapshot?.indexRetryAt) {
+      const untilRetry = Number(state.snapshot.indexRetryAt) - Date.now() + 60;
+      return Math.max(POLL_BACKOFF_MS[0], Math.min(3000, untilRetry));
     }
+    const activeWork = hasActiveRunningWork();
+    const effectiveIdx = activeWork
+      ? Math.max(0, state.idleStreak - 1)
+      : state.idleStreak;
+    return POLL_BACKOFF_MS[Math.min(effectiveIdx, POLL_BACKOFF_MS.length - 1)];
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function scheduleNextPoll(delayOverride = null) {
+    stopPolling();
+    if (!state.active) return;
+    const delay = typeof delayOverride === 'number' && delayOverride > 0
+      ? delayOverride
+      : computeNextPollDelayMs();
+    state.currentPollDelayMs = delay;
+    state.pollTimer = setTimeout(() => {
+      state.pollTimer = null;
+      if (!state.active) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        scheduleNextPoll(POLL_BACKOFF_MS[POLL_BACKOFF_MS.length - 1]);
+        return;
+      }
+      if (state.inFlight) {
+        void checkForegroundWhileBusy();
+        scheduleNextPoll(POLL_BACKOFF_MS[0]);
+      } else {
+        void refreshSnapshot(false, { isPollTick: true });
+      }
+    }, delay);
+  }
+
+  function startPolling() {
+    state.idleStreak = 0;
+    state.currentPollDelayMs = POLL_BACKOFF_MS[0];
+    scheduleNextPoll(POLL_BACKOFF_MS[0]);
+  }
+
+  function resetPollBackoff({ immediate = false, force = false } = {}) {
+    state.idleStreak = 0;
+    state.currentPollDelayMs = POLL_BACKOFF_MS[0];
+    if (!state.active || (typeof document !== 'undefined' && document.hidden)) return;
+    if (immediate) {
+      void refreshSnapshot(force);
+      scheduleNextPoll(POLL_BACKOFF_MS[0]);
+    } else {
+      scheduleNextPoll(POLL_BACKOFF_MS[0]);
+    }
+  }
+
+  function refreshSnapshot(force = false, { isPollTick = false } = {}) {
+    const sid = effectiveSessionId();
+    // In-flight dedupe: merge concurrent flow_snapshot queries for the same session!
+    if (state.inFlight && state.inFlightPromise && state.inFlightSid === sid) {
+      if (!force || state.inFlightForce) {
+        return state.inFlightPromise;
+      }
+      state.pendingRefresh = true;
+      state.pendingForce = true;
+      if (!state.pendingRefreshPromise) {
+        state.pendingRefreshPromise = state.inFlightPromise.then(() => {
+          state.pendingRefreshPromise = null;
+          if (!state.active) return undefined;
+          return refreshSnapshot(true);
+        });
+      }
+      return state.pendingRefreshPromise;
+    }
+
     const reqGen = ++snapshotReqGen;
     state.inFlight = true;
+    state.inFlightForce = Boolean(force);
+    state.inFlightSid = sid;
     state.pendingRefresh = false;
     state.pendingForce = false;
-    if (force) setRefreshSpinning(true);
+    if (force) {
+      state.idleStreak = 0;
+      setRefreshSpinning(true);
+    }
     if (!state.snapshot) {
       state.loading = true;
       render();
     }
-    try {
-      const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
-      const data = await callTool('flow_snapshot', {
-        sessionId: sid,
-        workingDir: state.workingDir || '',
-        knownRevision: force ? -1 : state.revision,
-        knownForegroundSeq: getForegroundSeq?.() ?? 0,
-        forceRefresh: force,
-        locale: loc,
-      });
-      if (reqGen !== snapshotReqGen || (sid && effectiveSessionId() !== sid)) return;
-      if (data?.foregroundSession && typeof onForegroundSession === 'function') {
-        onForegroundSession(data.foregroundSession);
-      }
-      if (reqGen !== snapshotReqGen) return;
-      if (sid && effectiveSessionId() !== sid) return;
-      if (!sid && data?.sessionId && !state.sessionId) {
-        state.sessionId = data.sessionId;
-      }
-      if (data && data.changed !== false && (data.lead !== undefined || Array.isArray(data.workers))) {
-        const activeSid = effectiveSessionId() || data.sessionId || '';
-        state.snapshot = data;
-        state.revision = typeof data.revision === 'number' ? data.revision : state.revision + 1;
-        if (activeSid) cacheSnapshotFor(activeSid, state.snapshot, state.revision);
-        render();
-        if (state.selectedNodeId) {
-          const selNode = findNodeMetaById(state.selectedNodeId);
-          if (selNode) ensureNodeInteractionsLoaded(selNode, state.selectedDetail);
-        } else if (state.feedOpen && state.feedSessionId) {
-          const modalNode = [data.lead, ...(data.workers || [])].find((w) => w?.sessionId === state.feedSessionId) || state.feedMeta;
-          if (modalNode) ensureNodeInteractionsLoaded(modalNode, state.feedData);
+
+    const runPromise = (async () => {
+      try {
+        const loc = typeof getLocale === 'function' ? getLocale() : 'zh-CN';
+        const data = await callTool('flow_snapshot', {
+          sessionId: sid,
+          workingDir: state.workingDir || '',
+          knownRevision: force ? -1 : state.revision,
+          knownForegroundSeq: getForegroundSeq?.() ?? 0,
+          forceRefresh: force,
+          locale: loc,
+        });
+        if (reqGen !== snapshotReqGen || (sid && effectiveSessionId() !== sid)) return data;
+        if (data?.foregroundSession && typeof onForegroundSession === 'function') {
+          onForegroundSession(data.foregroundSession);
+        }
+        if (reqGen !== snapshotReqGen) return data;
+        if (sid && effectiveSessionId() !== sid) return data;
+        if (!sid && data?.sessionId && !state.sessionId) {
+          state.sessionId = data.sessionId;
+        }
+        if (data && data.changed !== false && (data.lead !== undefined || Array.isArray(data.workers))) {
+          const activeSid = effectiveSessionId() || data.sessionId || '';
+          const prevRev = state.revision;
+          const nextRev = typeof data.revision === 'number' ? data.revision : state.revision + 1;
+          state.snapshot = data;
+          state.revision = nextRev;
+          if (nextRev !== prevRev || force) {
+            state.idleStreak = 0;
+          }
+          if (activeSid) cacheSnapshotFor(activeSid, state.snapshot, state.revision);
+          render();
+          if (state.selectedNodeId) {
+            const selNode = findNodeMetaById(state.selectedNodeId);
+            if (selNode) ensureNodeInteractionsLoaded(selNode, state.selectedDetail);
+          } else if (state.feedOpen && state.feedSessionId) {
+            const modalNode = [data.lead, ...(data.workers || [])].find((w) => w?.sessionId === state.feedSessionId) || state.feedMeta;
+            if (modalNode) ensureNodeInteractionsLoaded(modalNode, state.feedData);
+          }
+        } else if (data && data.changed === false && !force) {
+          if (isPollTick) {
+            state.idleStreak = Math.min(state.idleStreak + 1, POLL_BACKOFF_MS.length + 2);
+          } else {
+            state.idleStreak = 0;
+          }
+        }
+        return data;
+      } catch {
+        if (reqGen === snapshotReqGen) {
+          if (!state.snapshot) { state.loading = false; render(); }
+          state.idleStreak = Math.min(state.idleStreak + 1, POLL_BACKOFF_MS.length + 2);
+        }
+        return null;
+      } finally {
+        if (reqGen === snapshotReqGen) {
+          state.loading = false;
+          state.inFlight = false;
+          state.inFlightPromise = null;
+          state.inFlightForce = false;
+          state.inFlightSid = '';
+          if (force) setRefreshSpinning(false);
+          if (state.pendingRefresh && state.active) {
+            const nextForce = state.pendingForce;
+            state.pendingRefresh = false;
+            state.pendingForce = false;
+            if (!state.pendingRefreshPromise) {
+              void refreshSnapshot(nextForce);
+            }
+          } else if (state.active) {
+            scheduleNextPoll();
+          }
         }
       }
-    } catch {
-      if (reqGen === snapshotReqGen && !state.snapshot) { state.loading = false; render(); }
-    } finally {
-      if (reqGen !== snapshotReqGen) return;
-      state.loading = false;
-      state.inFlight = false;
-      if (force) setRefreshSpinning(false);
-      if (state.pendingRefresh && state.active) {
-        const nextForce = state.pendingForce;
-        state.pendingRefresh = false;
-        state.pendingForce = false;
-        void refreshSnapshot(nextForce);
-      }
-    }
+    })();
+
+    state.inFlightPromise = runPromise;
+    return runPromise;
   }
 
   async function refreshSessions() {
@@ -2037,22 +2828,6 @@ export function createFlowViewController({
       if (gen === contextGeneration && state.active && data?.foregroundSession) onForegroundSession?.(data.foregroundSession);
     } catch { /* The next visible tick retries. */ }
     finally { checkingForeground = false; }
-  }
-
-  function startPolling() {
-    stopPolling();
-    state.pollTimer = setInterval(() => {
-      if (!state.active || document.hidden) return;
-      if (state.inFlight) void checkForegroundWhileBusy();
-      else void refreshSnapshot(false);
-    }, 700);
-  }
-
-  function stopPolling() {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
   }
 
   // Smooth pan & zoom
@@ -2183,6 +2958,12 @@ export function createFlowViewController({
     if (act !== 'select-node') {
       lastNodeClick = { id: '', ts: 0 };
     }
+    if (act === 'retry-index') {
+      resetPollBackoff({ immediate: true, force: true });
+      return;
+    }
+    // Any explicit user interaction resets idle poll backoff to high-responsiveness mode
+    resetPollBackoff({ immediate: false });
 
     if (act === 'close-feed' || act === 'close-feed-backdrop') {
       closeFeedModal();
@@ -2740,7 +3521,7 @@ export function createFlowViewController({
       invalidateContext();
       const hadCache = restoreCachedSnapshot(nextSid);
       render();
-      void refreshSnapshot(!hadCache);
+      resetPollBackoff({ immediate: true, force: !hadCache });
     });
   }
 
@@ -2788,7 +3569,7 @@ export function createFlowViewController({
 
   function onVisibilityOrFocus() {
     if (!state.active || document.hidden) return;
-    void refreshSnapshot(false);
+    resetPollBackoff({ immediate: true, force: false });
   }
   listen(document, 'visibilitychange', onVisibilityOrFocus);
   listen(window, 'focus', onVisibilityOrFocus);
@@ -2806,8 +3587,7 @@ export function createFlowViewController({
         return;
       }
       render();
-      void refreshSnapshot(false);
-      startPolling();
+      resetPollBackoff({ immediate: true, force: false });
     },
     setContext(sessionId, workingDir) {
       const nextSid = typeof sessionId === 'string' ? sessionId.trim() : '';
@@ -2831,7 +3611,7 @@ export function createFlowViewController({
         const hadCache = restoreCachedSnapshot(nextSid);
         if (state.active) {
           render();
-          void refreshSnapshot(!hadCache);
+          resetPollBackoff({ immediate: true, force: !hadCache });
         }
       }
       updateHeaderIndicators();
@@ -2860,13 +3640,30 @@ export function createFlowViewController({
         const hadCache = restoreCachedSnapshot(nextSid);
         if (state.active) {
           render();
-          void refreshSnapshot(!hadCache);
+          resetPollBackoff({ immediate: true, force: !hadCache });
         }
       }
       updateHeaderIndicators();
     },
     refresh(force = true) {
-      return refreshSnapshot(force);
+      state.idleStreak = 0;
+      state.currentPollDelayMs = POLL_BACKOFF_MS[0];
+      const p = refreshSnapshot(force);
+      if (state.active) scheduleNextPoll(POLL_BACKOFF_MS[0]);
+      return p;
+    },
+    getPollStateForTest() {
+      return {
+        delayMs: state.currentPollDelayMs,
+        idleStreak: state.idleStreak,
+        inFlight: state.inFlight,
+      };
+    },
+    getRenderStatsForTest() {
+      return {
+        wirePaintCount,
+        cachedCardCount: cardElById.size,
+      };
     },
     injectSnapshotForTest(snapshot, opts = {}) {
       state.snapshot = snapshot;
@@ -2886,6 +3683,7 @@ export function createFlowViewController({
       stopPolling();
       stopFeedPolling();
       stopElapsedTicker();
+      resetCanvasDomRefs();
       document.removeEventListener('keydown', onGlobalKeydown);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       window.removeEventListener('focus', onVisibilityOrFocus);
