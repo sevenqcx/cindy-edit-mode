@@ -52,7 +52,7 @@ host=r"""()=>{
         ...(!a.cursor?{nextCursor:'workers',hasMore:true}:{})});
       if(name==='get_task_digest'){
         window.onDigest?.(id);
-        return reply({session_id:id,phase:byId(id).phase==='completed'?'finished':byId(id).phase,queued_count:0});
+        return reply({session_id:id,phase:byId(id).phase==='completed'?'finished':byId(id).phase,queued_count:0,...byId(id).digest});
       }
       if(name==='complete_sessions'){
         writes.push([name,id]);
@@ -541,6 +541,22 @@ def worker_names(browser,width,theme):
     f.locator('[data-restore-node-id=global-jianying]').click()
     assert f.locator('[data-node-id=global-jianying]').is_visible()
     assert f.evaluate('!writes.length')
+    for idx,conflict in enumerate([{'activity':{'reviewStatus':'rejected'}},
+            {'state':{'pendingQuestion':'是否同意？'}},{'activity':{'status':'running'}},
+            {'pending_question':'是否确认？'},{'waiting':True},{'errored':True}]):
+        sid='conflict'+str(idx)
+        f.evaluate("""([id,digest])=>{meta.push({id,digest,title:id,phase:'running',kind:'task',
+            source:'desktop',lastActivityAt:new Date().toISOString()})}""",[sid,conflict])
+        f.locator('#flow-refresh-btn').click()
+        selector='[data-node-id=global-'+sid+']'
+        f.locator(selector+' .wf-role-name').click()
+        f.evaluate("id=>{meta.find(t=>t.id===id).phase='completed'}",sid)
+        f.locator('#flow-refresh-btn').click()
+        f.locator(selector+'.state-done').wait_for()
+        f.locator('.wf-drawer-dismiss-btn').click()
+        f.locator('.wf-drawer-dismiss-btn').wait_for(state='detached')
+        assert f.evaluate('writes')==[],conflict
+    print('Conflicting digest zero writes PASS',width,theme)
     f.evaluate("meta.push({id:'single',title:'独立对话',phase:'running',kind:'task',source:'desktop',lastActivityAt:new Date().toISOString()})")
     f.locator('#flow-refresh-btn').click()
     chat=f.locator('[data-node-id=global-single]')

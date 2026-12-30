@@ -286,3 +286,34 @@ import {createDismissStore} from '../src/flow/dismissStore.js';
   }
 }
 console.log('Global DAG, shared descendants, order, timestamp and heartbeat guards PASS');
+
+// A finished outer phase must never mask conflicting activity or pending work.
+for (const conflict of [
+  {activity:{reviewStatus:'rejected'}}, {state:{pendingQuestion:'是否同意？'}},
+  {activity:{status:'running'}}, {pending_question:'确认？'}, {waiting:true}, {errored:true},
+  {reviewStatus:'passed',activity:{review_status:'needs_fix'}},
+  {activity:{phase:'finished',status:'running'}}, {state:{activity:{status:'queued'}}},
+  {state:{pending_interactions:[{ref:'new'}]}}, {activity:{error:'failed'}},
+  {state:{queued_count:1}}, {state:{question:'同意？'}}, {activity:{phase:'blocked'}},
+]) {
+  for (const id of ['fresh','sub','leaf']) {
+    const f=setup(), t={...f.get('other'),id:'fresh'};
+    f.tasks.push(t,{...t,id:'sub',parentSessionId:'fresh',phase:'completed'},
+      {...t,id:'leaf',parentSessionId:'sub',phase:'completed'});
+    await f.run('read');
+    t.phase='completed';
+    const view=await f.run('read',{force:true,id:'global-fresh'});
+    const n=view.nodes.find(n=>n.sessionId==='fresh');
+    f.digest={[id]:conflict};
+    const result=await f.run('dismiss',{target:'fresh',id:String(n.lastActivityAt)});
+    assert.deepEqual(f.writes,[],JSON.stringify({id,conflict}));
+    assert.equal(result.code,'UNVERIFIED');
+  }
+  const f=setup();
+  await f.finish();
+  const {choices}=await f.run('preview');
+  f.digest={child:conflict};
+  await f.run('complete',{choices});
+  assert.deepEqual(f.writes,[]);
+}
+console.log('Completion conflicts PASS: root, child, grandchild and shared queue');

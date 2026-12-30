@@ -1110,6 +1110,31 @@ export function createFlowEngine(deps = {}) {
     return '';
   }
 
+  // The host may send a finished phase alongside a newer activity or state.
+  // Check every signal independently, including both spellings when present.
+  function completionConflict(record) {
+    const records = new Set([record]);
+    for (const r of records) {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) return true;
+      for (const nested of [r.activity, r.state]) {
+        if (nested && typeof nested === 'object') records.add(nested);
+      }
+      const status = r === record && r.status === 'active' ? '' : r.status;
+      const phases = [r.phase, status, r.ownPhase, r.own_phase];
+      if (r.waiting || r.errored || r.error || r.queue_paused || r.queuePaused ||
+          r.pendingInteractions?.length || r.pending_interactions?.length ||
+          r.pendingQuestion || r.pending_question || extractPendingQuestion(r) ||
+          (r !== record && r.question) ||
+          [r.queuedCount, r.queued_count].some(n=>n!=null && Number(n)!==0) ||
+          [r.runtimeState, r.runtime_state].some(v=>v && !['idle','done'].includes(mapPhaseString(v))) ||
+          (r.outcome && normalizeExplicitOutcome(r.outcome)!=='succeeded') ||
+          phases.some(v=>v && mapPhaseString(v)!=='done') ||
+          [r.reviewStatus, r.review_status].some(v=>v && !['passed','approved'].includes(v)) ||
+          ['needs_fix','rejected'].includes(extractExplicitReviewStatusFromRecord(r))) return true;
+    }
+    return false;
+  }
+
   function buildCompanionsSignature(list) {
     return list
       .map((item) => {
@@ -4393,10 +4418,8 @@ export function createFlowEngine(deps = {}) {
             ![sid, id.rawSessionId].includes(d.session_id)) return 'UNVERIFIED';
         if (d.archived || ['archived', 'deleted'].includes(d.status) ||
             (sid === target && (isOrcaMember(d) || isCompanionRoot(d))) ||
-            mapPhaseString(d.phase) !== 'done' || extractExplicitPhaseFromRecord(d) !== 'done' || d.error ||
-            Number(d.queued_count ?? d.queuedCount ?? 0) !== 0 || index.get(sid)?.queuedCount ||
-            d.pendingInteractions?.length || d.pending_interactions?.length || extractPendingQuestion(d) ||
-            ['needs_fix', 'rejected'].includes(extractExplicitReviewStatusFromRecord(d))) return 'PRECONDITION_FAILED';
+            mapPhaseString(d.phase) !== 'done' || extractExplicitPhaseFromRecord(d) !== 'done' ||
+            index.get(sid)?.queuedCount || completionConflict(d)) return 'PRECONDITION_FAILED';
         return '';
       });
       if (checks.includes('PRECONDITION_FAILED') || generation !== indexGeneration ||
@@ -5668,7 +5691,7 @@ export function createFlowEngine(deps = {}) {
   }
 
   const handleFlowOverview = createOverview({
-    overviewRounds,
+    overviewRounds, completionConflict,
     partnerName(t) {
       if (isOrcaMember(t) || t.companion?.role==='clone') return '';
       if (!isCompanionRoot(t) && !(t.kind==='companion' && !t.parentSessionId)) return '';

@@ -314,7 +314,7 @@
     }
     return { groups, links };
   }
-  function createOverview({ partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+  function createOverview({ completionConflict, partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
     let cached, updating, busy = false;
     const recent = /* @__PURE__ */ new Map(), approvals = /* @__PURE__ */ new Map();
     const must = async (tool, args) => {
@@ -549,8 +549,8 @@
           if (!["idle", "done"].includes(t.workerPhase) || phase(d.phase) !== "done") return false;
           t.phase = "done";
         }
-        if (d.pinned || d.isCurrent || d.is_current) return false;
-        if (single && id === target && (workerSession(d) || partnerName(d) || d.waiting || d.errored)) return false;
+        if (d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
+        if (single && id === target && (workerSession(d) || partnerName(d))) return false;
         if (![t, d].every((n) => isFinishedNode({
           ...n,
           phase: phase(n.phase),
@@ -575,7 +575,7 @@
         const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: id, limit: 100 });
         const descendants = new Set([...index.values()].filter((c) => c.parentSessionId === id).map((c) => c.id));
         for (const c of children.filter(available)) {
-          if (!index.has(c.id) || phase(c.phase) !== "done" || c.waiting || c.errored) return false;
+          if (!index.has(c.id) || phase(c.phase) !== "done" || completionConflict(c)) return false;
           descendants.add(c.id);
         }
         for (const child of descendants) if (!await safe(child, /* @__PURE__ */ new Set([...path, id]))) return false;
@@ -595,13 +595,13 @@
         const finalIndex = new Map(finalRows.filter(available).map((s) => [s.id, s]));
         for (const id of checked) {
           const s = finalIndex.get(id);
-          if (!s || single && id === target && (partnerName(s) || protectedRoot(s) || s.isCurrent) || s.pinned || s.queuedCount || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId) throw Error("Session changed");
+          if (!s || single && id === target && (partnerName(s) || protectedRoot(s) || s.isCurrent) || s.pinned || completionConflict(s) || s.lastActivityAt !== index.get(id).sessionStamp || s.parentSessionId !== index.get(id).parentSessionId) throw Error("Session changed");
         }
         for (const s of finalIndex.values()) {
           if (checked.has(s.parentSessionId) && !checked.has(s.id)) throw Error("New child");
         }
         const children = await list("list_tasks", "tasks", { view: "all", origin_session_id: lastId, limit: 100 });
-        if (children.some((c) => available(c) && (!checked.has(c.id) || phase(c.phase) !== "done" || c.waiting || c.errored || c.queuedCount))) throw Error("Children changed");
+        if (children.some((c) => available(c) && (!checked.has(c.id) || phase(c.phase) !== "done" || completionConflict(c)))) throw Error("Children changed");
       }
       if (generation() !== epoch) throw Error("Session state changed");
       return { target, choices, stamp: index.get(target).lastActivityAt };
@@ -2055,6 +2055,19 @@
         }
       }
       return "";
+    }
+    function completionConflict(record) {
+      const records = /* @__PURE__ */ new Set([record]);
+      for (const r of records) {
+        if (!r || typeof r !== "object" || Array.isArray(r)) return true;
+        for (const nested of [r.activity, r.state]) {
+          if (nested && typeof nested === "object") records.add(nested);
+        }
+        const status = r === record && r.status === "active" ? "" : r.status;
+        const phases = [r.phase, status, r.ownPhase, r.own_phase];
+        if (r.waiting || r.errored || r.error || r.queue_paused || r.queuePaused || r.pendingInteractions?.length || r.pending_interactions?.length || r.pendingQuestion || r.pending_question || extractPendingQuestion(r) || r !== record && r.question || [r.queuedCount, r.queued_count].some((n) => n != null && Number(n) !== 0) || [r.runtimeState, r.runtime_state].some((v) => v && !["idle", "done"].includes(mapPhaseString(v))) || r.outcome && normalizeExplicitOutcome(r.outcome) !== "succeeded" || phases.some((v) => v && mapPhaseString(v) !== "done") || [r.reviewStatus, r.review_status].some((v) => v && !["passed", "approved"].includes(v)) || ["needs_fix", "rejected"].includes(extractExplicitReviewStatusFromRecord(r))) return true;
+      }
+      return false;
     }
     function buildCompanionsSignature(list) {
       return list.map((item) => {
@@ -5015,7 +5028,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
           const d = res.data;
           const id = parseScopedSessionId(sid);
           if (!res.ok || !d || d.ok === false || !d.session_id || ![sid, id.rawSessionId].includes(d.session_id)) return "UNVERIFIED";
-          if (d.archived || ["archived", "deleted"].includes(d.status) || sid === target && (isOrcaMember(d) || isCompanionRoot(d)) || mapPhaseString(d.phase) !== "done" || extractExplicitPhaseFromRecord(d) !== "done" || d.error || Number(d.queued_count ?? d.queuedCount ?? 0) !== 0 || index.get(sid)?.queuedCount || d.pendingInteractions?.length || d.pending_interactions?.length || extractPendingQuestion(d) || ["needs_fix", "rejected"].includes(extractExplicitReviewStatusFromRecord(d))) return "PRECONDITION_FAILED";
+          if (d.archived || ["archived", "deleted"].includes(d.status) || sid === target && (isOrcaMember(d) || isCompanionRoot(d)) || mapPhaseString(d.phase) !== "done" || extractExplicitPhaseFromRecord(d) !== "done" || index.get(sid)?.queuedCount || completionConflict(d)) return "PRECONDITION_FAILED";
           return "";
         });
         if (checks.includes("PRECONDITION_FAILED") || generation !== indexGeneration || cache.lastSnapshot !== snap || cache.dirty || source.dirty || !completionCandidate(snap, args)) return stale();
@@ -6165,6 +6178,7 @@ ${String(tasks[i] || "")}`.trim() : brief;
     }
     const handleFlowOverview = createOverview({
       overviewRounds,
+      completionConflict,
       partnerName(t) {
         if (isOrcaMember(t) || t.companion?.role === "clone") return "";
         if (!isCompanionRoot(t) && !(t.kind === "companion" && !t.parentSessionId)) return "";

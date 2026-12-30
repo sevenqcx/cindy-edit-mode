@@ -66,7 +66,7 @@ export function overviewLayout(nodes, edges) {
   return { groups, links };
 }
 
-export function createOverview({ partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
+export function createOverview({ completionConflict, partnerName, visible: isOpen, overviewRounds, firstDispatch, read, write, phase, pending, refresh, limited, foreground, generation, protectedRoot, now }) {
   let cached, updating, busy = false;
   // A short-lived association survives draining the queue, never a restart or a new unrelated turn.
   const recent = new Map(), approvals = new Map();
@@ -279,8 +279,8 @@ export function createOverview({ partnerName, visible: isOpen, overviewRounds, f
         if (!['idle','done'].includes(t.workerPhase) || phase(d.phase)!=='done') return false;
         t.phase='done';
       }
-      if (d.pinned || d.isCurrent || d.is_current) return false;
-      if (single && id===target && (workerSession(d) || partnerName(d) || d.waiting || d.errored)) return false;
+      if (d.pinned || d.isCurrent || d.is_current || completionConflict(d) || completionConflict(t)) return false;
+      if (single && id===target && (workerSession(d) || partnerName(d))) return false;
       if (![t,d].every(n=>isFinishedNode({...n, phase:phase(n.phase), queuedCount:n.queuedCount ?? n.queued_count,
           reviewStatus:n.reviewStatus || n.review_status, pendingQuestion:n.pendingQuestion || n.pending_question,
           pendingInteractions:n.pendingInteractions || n.pending_interactions}))) return false;
@@ -297,7 +297,7 @@ export function createOverview({ partnerName, visible: isOpen, overviewRounds, f
       // A child outside the verified group must be checked, even when it was hidden on the canvas.
       const descendants = new Set([...index.values()].filter(c=>c.parentSessionId===id).map(c=>c.id));
       for (const c of children.filter(available)) {
-        if (!index.has(c.id) || phase(c.phase)!=='done' || c.waiting || c.errored) return false;
+        if (!index.has(c.id) || phase(c.phase)!=='done' || completionConflict(c)) return false;
         descendants.add(c.id);
       }
       for (const child of descendants) if (!await safe(child,new Set([...path,id]))) return false;
@@ -321,7 +321,7 @@ export function createOverview({ partnerName, visible: isOpen, overviewRounds, f
       for (const id of checked) {
         const s=finalIndex.get(id);
         if (!s || (single && id===target && (partnerName(s) || protectedRoot(s) || s.isCurrent)) ||
-            s.pinned || s.queuedCount || s.lastActivityAt!==index.get(id).sessionStamp ||
+            s.pinned || completionConflict(s) || s.lastActivityAt!==index.get(id).sessionStamp ||
             s.parentSessionId!==index.get(id).parentSessionId) throw Error('Session changed');
       }
       for (const s of finalIndex.values()) {
@@ -329,7 +329,7 @@ export function createOverview({ partnerName, visible: isOpen, overviewRounds, f
       }
       const children=await list('list_tasks','tasks',{view:'all',origin_session_id:lastId,limit:100});
       if (children.some(c=>available(c) && (!checked.has(c.id) || phase(c.phase)!=='done' ||
-          c.waiting || c.errored || c.queuedCount))) throw Error('Children changed');
+          completionConflict(c)))) throw Error('Children changed');
     }
     if (generation()!==epoch) throw Error('Session state changed');
     return {target,choices,stamp:index.get(target).lastActivityAt};
